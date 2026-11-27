@@ -5,9 +5,10 @@
 //!   stackshot --bots                watch two bots
 //!   stackshot --stress 50000        stress scene (chaos projectiles, invulnerable players)
 //!   stackshot --novsync             uncapped frame rate
+//!   stackshot --theme ice           map skin: slate-pink (default), ice, sand   [T cycles]
 //!   stackshot --shot out.png [--ticks 600] [--size 1920x1080]   headless screenshot
 //!
-//! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/Shift block, F3 overlay, Esc quit.
+//! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/Shift block, F3 overlay, T theme, Esc quit.
 
 mod hud;
 
@@ -18,6 +19,7 @@ use glam::Vec2;
 use ss_core::dmath;
 use ss_core::time::FixedTimestep;
 use ss_render::capture::Capture;
+use ss_render::color::Theme;
 use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
 use ss_sim::bot::Bot;
 use ss_sim::{PlayerInput, SimConfig, StressConfig, World, button};
@@ -37,10 +39,21 @@ struct Args {
     size: (u32, u32),
     seed: u64,
     quit_after: Option<f32>,
+    theme: Theme,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { bots: false, stress: None, vsync: true, shot: None, ticks: 600, size: (1920, 1080), seed: 0x5eed, quit_after: None };
+    let mut a = Args {
+        bots: false,
+        stress: None,
+        vsync: true,
+        shot: None,
+        ticks: 600,
+        size: (1920, 1080),
+        seed: 0x5eed,
+        quit_after: None,
+        theme: Theme::DEFAULT,
+    };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -48,6 +61,13 @@ fn parse_args() -> Args {
             "--novsync" => a.vsync = false,
             "--stress" => a.stress = it.next().and_then(|v| v.parse().ok()).or(Some(50_000)),
             "--shot" => a.shot = it.next(),
+            "--theme" => {
+                let name = it.next().unwrap_or_default();
+                match Theme::by_name(&name) {
+                    Some(t) => a.theme = t,
+                    None => eprintln!("unknown theme {name:?}; try slate-pink, ice or sand"),
+                }
+            }
             "--ticks" => a.ticks = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             "--quit-after" => a.quit_after = it.next().and_then(|v| v.parse().ok()),
             "--seed" => a.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.seed),
@@ -192,6 +212,7 @@ impl ApplicationHandler for App {
         let surface = WindowSurface::configure(&gpu, surface, size.width, size.height, self.args.vsync).expect("configure surface");
         let world = make_world(&self.args);
         let mut renderer = Renderer::new(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world);
+        renderer.set_theme(&gpu.queue, &world, self.args.theme);
         if gpu.timestamps {
             renderer.timer = Some(ss_render::timer::GpuTimer::new(&gpu.device, &gpu.queue));
         }
@@ -263,6 +284,10 @@ impl ApplicationHandler for App {
                         KeyCode::KeyW | KeyCode::Space | KeyCode::ArrowUp => g.local.jump = down,
                         KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::KeyS => g.local.block = down,
                         KeyCode::F3 if down && !event.repeat => g.show_perf = !g.show_perf,
+                        KeyCode::KeyT if down && !event.repeat => {
+                            let next = g.renderer.theme.next();
+                            g.renderer.set_theme(&g.gpu.queue, &g.world, next);
+                        }
                         KeyCode::Escape => el.exit(),
                         _ => {}
                     }
@@ -287,6 +312,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut world = make_world(args);
     let mut renderer = Renderer::new(&gpu.device, &gpu.queue, format, w, h, &world);
+    renderer.set_theme(&gpu.queue, &world, args.theme);
     let mut visuals = Visuals::new();
     let mut bots = [Bot::new(args.seed ^ 1), Bot::new(args.seed ^ 2)];
     let t0 = Instant::now();

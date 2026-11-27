@@ -22,6 +22,16 @@ struct Palette {
     outline: vec4<f32>,
     bg_a: vec4<f32>,
     bg_b: vec4<f32>,
+    // rgb = streak colour, a = streak amount
+    map_fx: vec4<f32>,
+    // rgb = light shaft colour, a = shaft strength
+    bg_shaft: vec4<f32>,
+    // x = shadow strength, y = shadow length (m), z = dust mote strength, w = caster count
+    style: vec4<f32>,
+    // x, y = map size (m), z = total rect count
+    info: vec4<f32>,
+    // Map rects (min.xy, max.xy): shadow casters first, then the arena shell.
+    rects: array<vec4<f32>, 32>,
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
