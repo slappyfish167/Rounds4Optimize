@@ -8,11 +8,24 @@ It's built for **massive performance and stability** (bullet hell that never cra
 
 **Status: M1 + M2 done.** Next up is M3 (GPU particles & juice).
 
-| Duel (Neon Ink) | Kill burst |
+## Art direction (blob pass)
+
+Neon Ink evolved toward simple, friendly, readable shapes. Render-side only: the sim, collision and determinism are untouched.
+
+| Duel | Kill burst |
 |---|---|
-| ![duel](docs/media/m2-duel.jpg) | ![kill](docs/media/m2-kill.jpg) |
-| **50,000 projectiles** (bounce + homing + hits) | **250,000 projectiles**: players stay readable |
-| ![50k](docs/media/m2-stress-50k.jpg) | ![250k](docs/media/m2-stress-250k.jpg) |
+| ![duel](docs/media/art-duel.jpg) | ![kill](docs/media/art-kill.jpg) |
+| **Block** (theme `ice`) | **50,000 projectiles**: players and bullets stay readable |
+| ![block](docs/media/art-block-ice.jpg) | ![50k](docs/media/art-stress.jpg) |
+
+- **Blob players:** wobbly flat neon bodies with faceted translucent shards (seeded per player), big oval eyes that follow the aim, a tiny mouth that reacts (neutral, "o" when firing, wavy when hurt, flat and narrowed when blocking, worried at low HP), a stubby hand with a simple gun, a jelly squash spring, and a thin ink outline. They are still drawn again after tonemapping so chaos never washes them out.
+- **Chunky flat blocks:** one solid colour per map with a lighter top face, soft inner shading, chamfered free corners and cheap-noise streaks. Collision remains plain AABBs. Three themes (`slate-pink`, `ice`, `sand`) are data in `engine/render/src/color.rs`; add one by adding a `Theme` const.
+- **Navy backdrop with light:** diagonal light shafts, analytic shadow wedges cast by the blocks (no extra pass), drifting dust motes. The dot grid is gone.
+- **Rocket bullets:** capsule with a white-hot nose and a flickering owner-coloured flame. They collapse to plain dots when tiny or when the screen is crowded.
+- **Explosions as blob clusters:** bursts are overlapping soft discs fading white-hot, yellow, owner colour, plus hair-thin streak sparks. Kills add a second cluster, a hot core, a streak spray and a shockwave ring.
+- **Calmer post:** less bloom (only neon blooms), almost no grain, half the chromatic aberration. ACES and a slight vignette stay.
+
+Everything is original: the shapes, faces, palette and names are ours; the references only informed the qualities (simplicity, blob silhouettes, circle-cluster explosions).
 
 ## Run it
 
@@ -24,10 +37,11 @@ cargo run --release -- --bots               # watch two bots
 cargo run --release -- --stress 50000       # stress scene, perf overlay on
 cargo run --release -- --stress 250000 --novsync
 cargo run --release -- --shot out.png --ticks 900 --size 1920x1080   # headless screenshot
+cargo run --release -- --theme ice          # map skin: slate-pink (default), ice, sand
 ```
 
 **Controls:** `A`/`D` move · `W`/`Space` jump (hold for height, wall-jump off walls) · mouse aim · `LMB` fire ·
-`RMB`/`Shift` block · `F3` perf overlay · `Esc` quit.
+`RMB`/`Shift` block · `F3` perf overlay · `T` cycle map theme · `Esc` quit.
 
 ## Test & benchmark
 
@@ -55,6 +69,14 @@ Rendering ran on **llvmpipe** (Mesa's CPU software rasterizer). CPU/sim numbers 
 **GPU numbers are not**: llvmpipe is roughly 100× slower than a GTX 1660, so the GPU targets still need verifying on real hardware.
 To check them, run `--stress 50000 --novsync` and read the overlay's `gpu` line, which comes from timestamp queries.
 
+**M2 screenshots (first Neon Ink pass, before the blob pass):**
+
+| Duel (Neon Ink) | Kill burst |
+|---|---|
+| ![duel](docs/media/m2-duel.jpg) | ![kill](docs/media/m2-kill.jpg) |
+| **50,000 projectiles** (bounce + homing + hits) | **250,000 projectiles**: players stay readable |
+| ![50k](docs/media/m2-stress-50k.jpg) | ![250k](docs/media/m2-stress-250k.jpg) |
+
 ### Sim performance (criterion, release, 4 threads)
 
 | Scenario | Target | Measured |
@@ -71,6 +93,8 @@ To check them, run `--stress 50000 --novsync` and read the overlay's `gpu` line,
 - 20 draws per frame: background, map, trails, projectiles, flashes, players (HDR); 11 bloom passes; composite, players (LDR), text.
 - Projectile data goes to the GPU as **6 raw `memcpy` uploads of the sim's SoA columns**, with no per-frame repacking (about 2 MB at 50k).
 - llvmpipe (software) at 1600×900: duel ≈ 45 ms/frame, 50k ≈ 190 ms, 250k ≈ 470 ms. This only shows correctness. It is not a GPU result.
+  After the blob pass (richer fragment shaders, same 20 draws) llvmpipe measures roughly duel ≈ 55-70 ms and 50k ≈ 250-300 ms (best of several runs on a noisy shared VM, so ±20%).
+  Software rasterisation is ALU-bound, so this is the pessimistic view; the extra cost is analytic shading, not draw calls or uploads.
 
 ### What's in
 

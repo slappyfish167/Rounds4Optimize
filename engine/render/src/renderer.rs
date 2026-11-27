@@ -9,7 +9,7 @@ use glam::Vec2;
 use ss_sim::world::World;
 use wgpu::util::DeviceExt;
 
-use crate::color::{NeonInk, hex, scale};
+use crate::color::{Style, Theme, hex};
 use crate::text::TextBatch;
 use crate::visuals::Visuals;
 
@@ -37,7 +37,22 @@ struct Palette {
     outline: [f32; 4],
     bg_a: [f32; 4],
     bg_b: [f32; 4],
+    // Blob-pass theme data (see color.rs).
+    // rgb = streak colour, a = streak amount
+    map_fx: [f32; 4],
+    // rgb = light shaft colour, a = shaft strength
+    bg_shaft: [f32; 4],
+    // x = shadow strength, y = shadow length (m), z = dust mote strength, w = shadow caster count
+    style: [f32; 4],
+    // x, y = map size (m), z = total rect count in `rects`
+    info: [f32; 4],
+    // Map rects (min.xy, max.xy): shadow casters first (those not touching the
+    // arena edge), then the shell. Used for backdrop shadows and corner chamfers.
+    rects: [[f32; 4]; MAX_RECTS],
 }
+
+/// Max map rects mirrored into the palette for cosmetic shading.
+const MAX_RECTS: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -71,12 +86,12 @@ pub struct PostSettings {
 impl Default for PostSettings {
     fn default() -> Self {
         Self {
-            chromatic_aberration: 0.0025,
-            bloom_intensity: 0.9,
+            chromatic_aberration: 0.0012,
+            bloom_intensity: 0.5,
             exposure: 1.0,
-            grain: 0.025,
-            vignette: 0.45,
-            bloom_threshold: 0.75,
+            grain: 0.008,
+            vignette: 0.38,
+            bloom_threshold: 1.0,
             bloom_knee: 0.5,
         }
     }
@@ -116,6 +131,8 @@ struct Targets {
 pub struct Renderer {
     pub output_format: wgpu::TextureFormat,
     pub post: PostSettings,
+    /// Map skin; change with [`Renderer::set_theme`].
+    pub theme: Theme,
     pub stats: RenderStats,
     globals_buf: wgpu::Buffer,
     palette_buf: wgpu::Buffer,
@@ -256,7 +273,8 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let palette = Self::build_palette(world);
+        let theme = Theme::DEFAULT;
+        let palette = Self::build_palette(world, &theme);
         let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("palette"),
             contents: bytemuck::bytes_of(&palette),
@@ -478,6 +496,7 @@ impl Renderer {
             stats: RenderStats::default(),
             globals_buf,
             palette_buf,
+            theme,
             globals_group,
             tex_bgl,
             composite_bgl,
@@ -512,9 +531,9 @@ impl Renderer {
         }
     }
 
-    fn build_palette(world: &World) -> Palette {
+    fn build_palette(world: &World, theme: &Theme) -> Palette {
         let mut owner = [[1.0; 4]; 8];
-        for (i, c) in NeonInk::OWNERS.iter().enumerate() {
+        for (i, c) in Style::OWNERS.iter().enumerate() {
             owner[i] = hex(*c);
             owner[i + 4] = hex(*c);
         }
@@ -522,20 +541,48 @@ impl Renderer {
         for (i, a) in world.archetypes.iter().take(MAX_ARCH).enumerate() {
             arch[i] = [a.trail, a.glow, a.radius, 0.0];
         }
+        // The arena shell is lit from outside, so only interior rects cast shadows:
+        // they are listed first, the shell after them.
+        let size = world.map.size;
+        let mut rects = [[0.0; 4]; MAX_RECTS];
+        let touches_edge =
+            |r: &ss_sim::map::Rect| r.min.x <= 0.01 || r.min.y <= 0.01 || r.max.x >= size.x - 0.01 || r.max.y >= size.y - 0.01;
+        let (mut n, mut casters) = (0, 0);
+        for pass_edges in [false, true] {
+            for r in world.map.rects.iter().filter(|r| touches_edge(r) == pass_edges) {
+                if n < MAX_RECTS {
+                    rects[n] = [r.min.x, r.min.y, r.max.x, r.max.y];
+                    n += 1;
+                    casters += !pass_edges as usize;
+                }
+            }
+        }
+        let with_a = |c: [f32; 4], a: f32| [c[0], c[1], c[2], a];
         Palette {
             owner,
             arch,
-            map_fill: hex(NeonInk::MAP_FILL),
-            map_rim: scale(hex(NeonInk::MAP_RIM), 1.6),
-            outline: hex(NeonInk::OUTLINE),
-            bg_a: hex(NeonInk::BG_CENTER),
-            bg_b: hex(NeonInk::BG_EDGE),
+            map_fill: hex(theme.block),
+            map_rim: hex(theme.block_top),
+            outline: hex(Style::INK),
+            bg_a: hex(theme.bg_center),
+            bg_b: hex(theme.bg_edge),
+            map_fx: with_a(hex(theme.block_streak), theme.streaks),
+            bg_shaft: with_a(hex(theme.shaft), theme.shaft_strength),
+            style: [theme.shadow_strength, 7.0, 1.0, casters as f32],
+            info: [size.x, size.y, n as f32, 0.0],
+            rects,
         }
     }
 
     /// Re-upload archetype visual traits (call after cards change archetypes).
     pub fn refresh_palette(&self, queue: &wgpu::Queue, world: &World) {
-        queue.write_buffer(&self.palette_buf, 0, bytemuck::bytes_of(&Self::build_palette(world)));
+        queue.write_buffer(&self.palette_buf, 0, bytemuck::bytes_of(&Self::build_palette(world, &self.theme)));
+    }
+
+    /// Re-skin the map (blocks, backdrop, light) by data.
+    pub fn set_theme(&mut self, queue: &wgpu::Queue, world: &World, theme: Theme) {
+        self.theme = theme;
+        self.refresh_palette(queue, world);
     }
 
     fn create_targets(
@@ -673,7 +720,7 @@ impl Renderer {
             let a = &vis.players[pl.index as usize & 3];
             let pos = pl.prev.lerp(pl.pos, alpha);
             let sc = a.scale();
-            let col = hex(NeonInk::OWNERS[pl.index as usize & 3]);
+            let col = hex(Style::OWNERS[pl.index as usize & 3]);
             let block_cd = (pl.block_cooldown / ss_sim::player::BLOCK_COOLDOWN).clamp(0.0, 1.0);
             players[np] = PlayerInst {
                 a: [pos.x, pos.y, sc.x, sc.y],
