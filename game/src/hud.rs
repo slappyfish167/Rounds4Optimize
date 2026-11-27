@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use ss_render::Renderer;
-use ss_render::color::{NeonInk, hex};
+use ss_render::color::{Style, hex};
 use ss_sim::World;
 use ss_sim::world::RoundPhase;
 
@@ -47,15 +47,15 @@ pub fn build(r: &mut Renderer, world: &World, perf: &PerfStats, show_perf: bool,
     r.text.clear();
 
     // Scores.
-    let pink = hex(NeonInk::OWNERS[0]);
-    let cyan = hex(NeonInk::OWNERS[1]);
+    let pink = hex(Style::OWNERS[0]);
+    let cyan = hex(Style::OWNERS[1]);
     if world.players.len() >= 2 {
         let s0 = world.players[0].score;
         let s1 = world.players[1].score;
         line.clear();
         let _ = write!(line, "ROUND {}", world.round);
         let rw = ss_render::text::TextBatch::width(line, ui);
-        r.text.draw(w as f32 * 0.5 - rw * 0.5, 8.0 * ui, ui, [0.6, 0.62, 0.7, 1.0], line);
+        r.text.draw(w as f32 * 0.5 - rw * 0.5, 8.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], line);
         line.clear();
         let _ = write!(line, "{s0}");
         r.text.draw(w as f32 * 0.5 - 40.0 * ui, 20.0 * ui, ui * 2.0, pink, line);

@@ -5,7 +5,7 @@ use glam::Vec2;
 use ss_sim::events::{VisualEvent, VisualKind};
 use ss_sim::world::World;
 
-use crate::color::{NeonInk, hex};
+use crate::color::{Style, hex};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Flash {
@@ -44,8 +44,8 @@ pub struct PlayerAnim {
 impl PlayerAnim {
     /// (x, y) body scale. Roughly volume-preserving.
     pub fn scale(&self) -> Vec2 {
-        let s = self.squash.clamp(-0.45, 0.45);
-        Vec2::new(1.0 - s * 0.55, 1.0 + s)
+        let s = self.squash.clamp(-0.5, 0.5);
+        Vec2::new(1.0 - s * 0.7, 1.0 + s)
     }
 }
 
@@ -69,7 +69,7 @@ impl Default for Visuals {
 
 impl Visuals {
     pub fn new() -> Self {
-        let owner_colors = NeonInk::OWNERS.map(|c| {
+        let owner_colors = Style::OWNERS.map(|c| {
             let l = hex(c);
             [l[0], l[1], l[2]]
         });
@@ -157,13 +157,14 @@ impl Visuals {
                     }
                 }
                 VisualKind::Hit => {
+                    // Thin streaks plus a cluster of soft blobs.
                     self.push(Flash {
                         pos: e.pos,
                         dir: e.dir,
                         color: c,
-                        radius: 1.3,
+                        radius: 2.0,
                         age: 0.0,
-                        life: 0.18,
+                        life: 0.28,
                         kind: flash_kind::SPARK,
                         intensity: 3.0,
                         seed,
@@ -172,12 +173,12 @@ impl Visuals {
                         pos: e.pos,
                         dir: e.dir,
                         color: c,
-                        radius: 0.9,
+                        radius: 1.2,
                         age: 0.0,
-                        life: 0.22,
+                        life: 0.3,
                         kind: flash_kind::BURST,
                         intensity: 2.5,
-                        seed,
+                        seed: seed * 0.71 + 0.13,
                     }
                 }
                 VisualKind::Muzzle => {
@@ -207,37 +208,63 @@ impl Visuals {
                     seed,
                 },
                 VisualKind::Kill => {
+                    // Kill: a big cluster of owner-colour blobs, a hot white cluster
+                    // inside it, a shockwave ring and a spray of streak sparks.
+                    let s2 = self.rand();
+                    let s3 = self.rand();
                     self.push(Flash {
                         pos: e.pos,
-                        dir: Vec2::Y,
+                        dir: Vec2::ZERO,
                         color: c,
-                        radius: 6.0,
+                        radius: 6.5,
                         age: 0.0,
-                        life: 0.6,
+                        life: 0.75,
                         kind: flash_kind::RING,
                         intensity: 3.5,
                         seed,
                     });
                     self.push(Flash {
                         pos: e.pos,
-                        dir: Vec2::Y,
+                        dir: Vec2::ZERO,
+                        color: c,
+                        radius: 4.2,
+                        age: 0.0,
+                        life: 0.7,
+                        kind: flash_kind::BURST,
+                        intensity: 3.5,
+                        seed: s2,
+                    });
+                    self.push(Flash {
+                        pos: e.pos,
+                        dir: Vec2::ZERO,
                         color: c,
                         radius: 3.0,
                         age: 0.0,
-                        life: 0.45,
+                        life: 0.55,
+                        kind: flash_kind::BURST,
+                        intensity: 3.5,
+                        seed: s3,
+                    });
+                    self.push(Flash {
+                        pos: e.pos,
+                        dir: Vec2::ZERO,
+                        color: c,
+                        radius: 5.5,
+                        age: 0.0,
+                        life: 0.6,
                         kind: flash_kind::SPARK,
                         intensity: 4.0,
-                        seed,
+                        seed: s3 * 0.5 + 0.2,
                     });
                     Flash {
                         pos: e.pos,
-                        dir: Vec2::Y,
+                        dir: Vec2::ZERO,
                         color: [1.0, 1.0, 1.0],
                         radius: 2.2,
                         age: 0.0,
-                        life: 0.35,
+                        life: 0.4,
                         kind: flash_kind::BURST,
-                        intensity: 5.0,
+                        intensity: 4.0,
                         seed,
                     }
                 }
@@ -280,8 +307,9 @@ impl Visuals {
             let mut a = self.players[i];
             // Stretch with vertical speed while airborne; spring back to neutral.
             let target = if p.grounded { 0.0 } else { (p.vel.y * 0.012).clamp(-0.18, 0.22) };
-            let k = 320.0;
-            let damp = 16.0;
+            // Underdamped spring: the blob jiggles for a moment after every landing or hit.
+            let k = 280.0;
+            let damp = 10.0;
             let acc = (target - a.squash) * k - a.squash_vel * damp;
             a.squash_vel += acc * dt;
             a.squash += a.squash_vel * dt;
@@ -289,9 +317,12 @@ impl Visuals {
             let lean_target = (-p.vel.x * 0.025).clamp(-0.3, 0.3);
             a.lean += (lean_target - a.lean) * (1.0 - (-dt * 12.0).exp());
             a.recoil *= (-dt * 18.0).exp();
-            a.hit_flash *= (-dt * 14.0).exp();
+            // Slow decay: the face stays "ouch" for ~0.4 s, the white flash (shader
+            // uses flash^3) is gone much sooner.
+            a.hit_flash *= (-dt * 5.0).exp();
             if a.last_hp >= 0.0 && p.hp < a.last_hp - 0.01 {
                 a.hit_flash = 1.0;
+                a.squash_vel -= 3.5;
             }
             a.last_hp = p.hp;
             let shield_target = if p.blocking() { 1.0 } else { 0.0 };
