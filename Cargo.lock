@@ -1940,6 +1940,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ss_vfx"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "pollster",
+ "ss_sim",
+ "wgpu",
+]
+
+[[package]]
 name = "stackshot"
 version = "0.1.0"
 dependencies = [

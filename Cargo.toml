@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["engine/core", "engine/sim", "engine/render", "game"]
+members = ["engine/core", "engine/sim", "engine/render", "engine/vfx", "game"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ license = "MIT OR Apache-2.0"
 ss_core = { path = "engine/core" }
 ss_sim = { path = "engine/sim" }
 ss_render = { path = "engine/render" }
+ss_vfx = { path = "engine/vfx" }
 glam = { version = "0.30", features = ["bytemuck"] }
 bytemuck = { version = "1", features = ["derive"] }
 libm = "0.2"
