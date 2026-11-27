@@ -69,6 +69,8 @@ pub struct GpuFrameStats {
 /// The particle pool. The big storage buffers are kept alive by the bind
 /// groups, so only the indirect-args buffer needs a handle of its own.
 struct SimBuffers {
+    #[cfg(feature = "debug-readback")]
+    counters: wgpu::Buffer,
     args: wgpu::Buffer,
     sim_group: wgpu::BindGroup,
     fin_group: wgpu::BindGroup,
@@ -503,7 +505,7 @@ impl VfxGpu {
         let particles = buf("vfx particles", cap * PARTICLE_BYTES, st);
         let alive = buf("vfx alive", cap * 8, st);
         let free_list = buf("vfx free", cap * 4, st);
-        let counters = buf("vfx counters", 16, st | wgpu::BufferUsages::COPY_DST);
+        let counters = buf("vfx counters", 16, st | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
         let args = buf("vfx args", 32, st | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST);
         // draw(6 verts, 0 instances) + dispatch(0, 1, 1)
         queue.write_buffer(&args, 0, bytemuck::cast_slice(&[6u32, 0, 0, 0, 0, 1, 1, 0]));
@@ -522,7 +524,15 @@ impl VfxGpu {
             layout: bgl_draw,
             entries: &[e(0, &particles), e(1, &alive)],
         });
-        SimBuffers { args, sim_group, fin_group, draw_group, capacity: cap as u32 }
+        SimBuffers {
+            #[cfg(feature = "debug-readback")]
+            counters: counters.clone(),
+            args,
+            sim_group,
+            fin_group,
+            draw_group,
+            capacity: cap as u32,
+        }
     }
 
     fn make_dist(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::TextureView, (u32, u32)) {
@@ -774,6 +784,26 @@ impl VfxGpu {
             table[i] = *e;
         }
         queue.write_buffer(&self.emitter_buf, 0, bytemuck::cast_slice(&table));
+    }
+
+    /// Diagnostic only (feature `debug-readback`): blocking readback of
+    /// `[free, alive_a, alive_b]`. The game never calls this; the pool
+    /// invariant `free + alive(out) == capacity` is what the GPU smoke test checks.
+    #[cfg(feature = "debug-readback")]
+    pub fn debug_counters(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> [u32; 3] {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx counters readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.sim.counters, 0, &staging, 0, 16);
+        queue.submit([enc.finish()]);
+        staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+        let v: Vec<u32> = bytemuck::cast_slice(&staging.slice(..).get_mapped_range().expect("range")).to_vec();
+        [v[0], v[1], v[2]]
     }
 
     pub fn decal_texture(&self) -> &wgpu::Texture {

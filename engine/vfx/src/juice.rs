@@ -135,6 +135,16 @@ impl Juice {
         self.trauma = (self.trauma + amount * self.shake_scale).clamp(0.0, 1.0);
     }
 
+    /// Like [`Juice::add_trauma`] but never pushes trauma above `cap`, so a
+    /// flood of small events (a stress scene's hundreds of hits per second)
+    /// cannot pin the camera at maximum shake.
+    pub fn add_trauma_capped(&mut self, amount: f32, cap: f32) {
+        let cap = cap.clamp(0.0, 1.0);
+        if self.trauma < cap {
+            self.trauma = (self.trauma + amount * self.shake_scale).min(cap.max(self.trauma));
+        }
+    }
+
     /// Request a freeze of `secs`. Normal requests respect the cooldown;
     /// `force` (kills) does not. Returns true if a freeze was (re)armed.
     pub fn hit_stop(&mut self, secs: f32, force: bool) -> bool {
@@ -163,9 +173,12 @@ impl Juice {
         self.focus = focus;
     }
 
-    /// Short chromatic-aberration / flash pulse.
-    pub fn add_pulse(&mut self, amount: f32) {
-        self.pulse = (self.pulse + amount * self.pulse_scale).min(1.5);
+    /// Short chromatic-aberration / flash pulse, capped at `cap` (<= 1).
+    pub fn add_pulse_capped(&mut self, amount: f32, cap: f32) {
+        let cap = cap.clamp(0.0, 1.0);
+        if self.pulse < cap {
+            self.pulse = (self.pulse + amount * self.pulse_scale).min(cap.max(self.pulse));
+        }
     }
 
     /// Advance by real frame time. While frozen, only the freeze timer runs:
@@ -262,6 +275,27 @@ mod tests {
         }
         assert_eq!(j.trauma(), 0.0);
         assert_eq!(j.shake_offset(), Vec2::ZERO);
+    }
+
+    #[test]
+    fn capped_trauma_cannot_exceed_its_cap() {
+        let mut j = Juice::new();
+        for _ in 0..1000 {
+            j.add_trauma_capped(0.3, 0.4);
+        }
+        assert!((j.trauma() - 0.4).abs() < 1e-6);
+        // A bigger event can still raise it further.
+        j.add_trauma_capped(0.5, 1.0);
+        assert!(j.trauma() > 0.4);
+    }
+
+    #[test]
+    fn capped_pulse_is_bounded() {
+        let mut j = Juice::new();
+        for _ in 0..100 {
+            j.add_pulse_capped(0.5, 0.6);
+        }
+        assert!(j.pulse() <= 0.6 + 1e-6);
     }
 
     #[test]

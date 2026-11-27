@@ -895,7 +895,10 @@ impl Renderer {
 
         let mut draws = 0u32;
         // ---- VFX compute (spawn/update/compact), decal stamps, light + shockwave lists.
-        let fp = FrameParams { view, width: w, height: h, ppm, time: vis.time, dt: self.vfx.dt(), density: dens };
+        // Particles fade/shrink/desaturate with the bullet density *and* with how many
+        // particles are alive (CPU estimate; the GPU never reports back).
+        let particle_dens = (60_000.0 / self.vfx.live_estimate().max(1) as f32).sqrt().clamp(0.15, 1.0);
+        let fp = FrameParams { view, width: w, height: h, ppm, time: vis.time, dt: self.vfx.dt(), density: dens.min(particle_dens) };
         self.vfx_gpu.prepare(device, queue, encoder, &mut self.vfx, &fp);
         upload += self.vfx_gpu.stats.uploaded_bytes;
         // ---- HDR scene pass.

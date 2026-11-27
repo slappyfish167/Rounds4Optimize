@@ -351,7 +351,7 @@ impl Vfx {
     /// Round just ended: gentle camera punch toward the winner/arena.
     pub fn on_round_end(&mut self, focus: Vec2) {
         self.juice.punch(0.7, focus);
-        self.juice.add_pulse(0.5);
+        self.juice.add_pulse_capped(0.5, 0.8);
     }
 
     // ------------------------------------------------------------ queries for the renderer
@@ -472,7 +472,8 @@ impl Vfx {
         };
         // Adapt the wall-impact sampling stride to last frame's pressure.
         self.low_ema = self.low_ema * 0.5 + self.low_seen as f32 * 0.5;
-        let want = self.low_ema / (self.params.impact_budget as f32 * self.budget.spawn_factor()).max(1.0);
+        let allowed = self.params.impact_budget as f32 * self.budget.spawn_factor() * (0.25 + 0.75 * self.density);
+        let want = self.low_ema / allowed.max(1.0);
         self.low_stride = (want.ceil() as u32).clamp(1, 4096);
         self.low_seen = 0;
         self.low_counter = 0;
@@ -493,44 +494,41 @@ impl Vfx {
     /// Consume a slice of sim visual events (one tick or many).
     pub fn consume(&mut self, events: &[VisualEvent]) {
         let effects = std::mem::take(&mut self.effects);
+        let spawn_budget = (self.params.max_spawn_per_frame as f32 * self.budget.spawn_factor()) as u32;
         for ev in events {
+            let fx = &effects[ev.kind as usize];
+            // Cheap budget / sampling gate first, so a flood of wall impacts costs a
+            // few ns per dropped event instead of a hash insert.
+            if !self.admit(fx.priority, spawn_budget) {
+                self.frame_dropped += 1;
+                continue;
+            }
             if !self.dedupe.insert(ev.id) {
                 continue;
             }
             self.frame_events += 1;
-            self.handle(&effects[ev.kind as usize], ev);
+            self.handle(fx, ev);
         }
         self.effects = effects;
     }
 
-    fn handle(&mut self, fx: &EffectDef, ev: &VisualEvent) {
-        let spawn_budget = (self.params.max_spawn_per_frame as f32 * self.budget.spawn_factor()) as u32;
-        // Priority gating: low-priority events are stride-sampled, and everything
-        // but `High` stops once the frame's particle budget is spent.
-        match fx.priority {
+    /// Priority gating: low-priority events are stride-sampled, and everything
+    /// but `High` stops once the frame's particle budget is spent.
+    #[inline]
+    fn admit(&mut self, prio: Priority, spawn_budget: u32) -> bool {
+        match prio {
             Priority::Low => {
                 self.low_seen += 1;
                 self.low_counter += 1;
-                if !self.low_counter.is_multiple_of(self.low_stride) || self.spawn_total >= spawn_budget {
-                    self.frame_dropped += 1;
-                    return;
-                }
+                self.low_counter.is_multiple_of(self.low_stride) && self.spawn_total < spawn_budget
             }
-            Priority::Normal => {
-                if self.spawn_total >= spawn_budget {
-                    self.frame_dropped += 1;
-                    return;
-                }
-            }
-            Priority::High => {
-                // Important events may exceed the budget by 50%.
-                if self.spawn_total >= spawn_budget + spawn_budget / 2 {
-                    self.frame_dropped += 1;
-                    return;
-                }
-            }
+            Priority::Normal => self.spawn_total < spawn_budget,
+            // Important events may exceed the budget by 50%.
+            Priority::High => self.spawn_total < spawn_budget + spawn_budget / 2,
         }
+    }
 
+    fn handle(&mut self, fx: &EffectDef, ev: &VisualEvent) {
         let mag = (ev.magnitude / fx.mag_ref).clamp(fx.mag_clamp[0], fx.mag_clamp[1]);
         let dens = self.density;
         let owner = (ev.owner & 3) as usize;
@@ -542,7 +540,9 @@ impl Vfx {
 
         // Particle bursts.
         let density_k = 0.45 + 0.55 * dens;
-        let k = self.params.spawn_mult * self.budget.spawn_factor() * self.sliders.particles * density_k;
+        // Wall impacts / fizzles are the highest-volume events: in dense scenes they fade out almost entirely.
+        let low_k = if fx.priority == Priority::Low { dens } else { 1.0 };
+        let k = self.params.spawn_mult * self.budget.spawn_factor() * self.sliders.particles * density_k * low_k;
         let life_mul = self.params.lifetime_mult * self.budget.lifetime_factor();
         for r in &fx.emits {
             let want = (r.count + r.per_mag * mag) * k;
@@ -608,7 +608,9 @@ impl Vfx {
 
         // Juice. Fewer, softer effects in dense scenes keeps chaos readable.
         if fx.trauma > 0.0 {
-            self.juice.add_trauma(fx.trauma * (0.7 + 0.3 * mag.min(2.0)) * dens);
+            // Kills always get their full cap; everything else is held back in dense scenes.
+            let cap = if fx.hitstop_force { fx.trauma_cap } else { fx.trauma_cap * dens };
+            self.juice.add_trauma_capped(fx.trauma * (0.7 + 0.3 * mag.min(2.0)) * dens.max(0.3), cap);
         }
         if fx.hitstop > 0.0 && (fx.hitstop_force || dens > 0.5) {
             self.juice.hit_stop(fx.hitstop * (0.8 + 0.2 * mag.min(2.0)), fx.hitstop_force);
@@ -617,7 +619,7 @@ impl Vfx {
             self.juice.punch(fx.punch * dens, ev.pos);
         }
         if fx.pulse > 0.0 {
-            self.juice.add_pulse(fx.pulse * dens);
+            self.juice.add_pulse_capped(fx.pulse * dens, if fx.hitstop_force { 1.0 } else { 0.5 * dens });
         }
     }
 

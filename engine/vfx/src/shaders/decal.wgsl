@@ -63,11 +63,13 @@ fn fs_stamp(i: StampOut) -> @location(0) vec4<f32> {
     let dir = vec2<f32>(cos(ang), sin(ang));
     var a = 0.0;
     if (kind < 0.5) {
-        // Ink blot: lumpy outline plus a few spikes.
-        let n = value_noise(dir * 2.1 + vec2<f32>(seed * 37.0, seed * 11.0));
-        let spikes = pow(max(sin(ang * 5.0 + seed * 6.283), 0.0), 5.0) * 0.38;
-        let edge = 0.42 + 0.3 * n + spikes;
-        a = 1.0 - smoothstep(edge - 0.06, edge + 0.04, r);
+        // Ink blot: lumpy two-octave outline plus a few short, round-ended splashes.
+        let n1 = value_noise(dir * 1.6 + vec2<f32>(seed * 37.0, seed * 11.0));
+        let n2 = value_noise(dir * 4.3 + vec2<f32>(seed * 13.0, seed * 71.0));
+        let arms = 3.0 + floor(seed * 4.0);
+        let splash = pow(max(sin(ang * arms + seed * 6.283), 0.0), 6.0) * 0.26;
+        let edge = 0.34 + 0.2 * n1 + 0.1 * n2 + splash;
+        a = 1.0 - smoothstep(edge - 0.05, edge + 0.03, r);
         // A few tiny satellite flecks just outside the blot.
         let fleck = value_noise(l * 6.0 + vec2<f32>(seed * 91.0, 3.0));
         a = max(a, step(0.86, fleck) * (1.0 - smoothstep(0.55, 0.95, r)) * 0.8);

@@ -8,6 +8,7 @@
 //!   stackshot --shot out.png [--ticks 600] [--size 1920x1080] [--shot-frames 24]   headless screenshot
 //!   stackshot --quality low|medium|high|insane      VFX quality preset (F4 cycles at runtime)
 //!   stackshot --particles 1000000                   particle soak test (keeps ~N particles alive)
+//!   stackshot --vfx-off lights,decals,distortion,particles,shake   disable effect categories (A/B costs)
 //!   stackshot --legacy-flashes                      also feed wall-impact events to the CPU flash system
 //!
 //! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/Shift block, F3 overlay,
@@ -48,6 +49,7 @@ struct Args {
     particles: Option<u32>,
     legacy_flashes: bool,
     reduced: bool,
+    vfx_off: Vec<SliderKind>,
 }
 
 fn parse_args() -> Args {
@@ -65,6 +67,7 @@ fn parse_args() -> Args {
         particles: None,
         legacy_flashes: false,
         reduced: false,
+        vfx_off: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -83,6 +86,18 @@ fn parse_args() -> Args {
             "--particles" => a.particles = it.next().and_then(|v| v.parse().ok()).or(Some(1_000_000)),
             "--legacy-flashes" => a.legacy_flashes = true,
             "--reduced" => a.reduced = true,
+            "--vfx-off" => {
+                for name in it.next().unwrap_or_default().split(',') {
+                    match name {
+                        "particles" => a.vfx_off.push(SliderKind::Particles),
+                        "decals" => a.vfx_off.push(SliderKind::Decals),
+                        "lights" => a.vfx_off.push(SliderKind::Lights),
+                        "distortion" => a.vfx_off.push(SliderKind::Distortion),
+                        "shake" => a.vfx_off.push(SliderKind::Shake),
+                        other => eprintln!("--vfx-off: unknown effect {other}"),
+                    }
+                }
+            }
             "--seed" => a.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.seed),
             "--size" => {
                 if let Some((w, h)) = it.next().as_deref().and_then(|s| s.split_once('x')) {
@@ -252,6 +267,9 @@ impl ApplicationHandler for App {
             Renderer::new_with_quality(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world, self.args.quality);
         renderer.vfx.set_reduced(self.args.reduced);
         renderer.vfx.set_soak(self.args.particles);
+        for k in &self.args.vfx_off {
+            renderer.vfx.toggle(*k);
+        }
         if gpu.timestamps {
             renderer.timer = Some(ss_render::timer::GpuTimer::new(&gpu.device, &gpu.queue));
         }
@@ -375,6 +393,9 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let mut renderer = Renderer::new_with_quality(&gpu.device, &gpu.queue, format, w, h, &world, args.quality);
     renderer.vfx.set_reduced(args.reduced);
     renderer.vfx.set_soak(args.particles);
+    for k in &args.vfx_off {
+        renderer.vfx.toggle(*k);
+    }
     let mut visuals = Visuals::new();
     let mut flash_events = Vec::with_capacity(4096);
     let mut bots = [Bot::new(args.seed ^ 1), Bot::new(args.seed ^ 2)];

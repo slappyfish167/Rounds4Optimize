@@ -416,6 +416,9 @@ pub struct EffectDef {
     pub light: Option<LightDef>,
     pub shock: Option<ShockDef>,
     pub trauma: f32,
+    /// Highest trauma this effect may raise the camera to (floods of small
+    /// events must not pin it at maximum shake). Scaled by density in dense scenes.
+    pub trauma_cap: f32,
     /// Hit-stop seconds (0 = none). Kills pass `force`.
     pub hitstop: f32,
     pub hitstop_force: bool,
@@ -434,6 +437,7 @@ impl EffectDef {
             light: None,
             shock: None,
             trauma: 0.0,
+            trauma_cap: 1.0,
             hitstop: 0.0,
             hitstop_force: false,
             punch: 0.0,
@@ -484,6 +488,7 @@ pub fn default_effects() -> Vec<EffectDef> {
         light: Some(LightDef { radius: 3.4, intensity: 1.4, life: 0.16, per_mag: 0.0, white: 0.5 }),
         shock: Some(ShockDef { radius: 2.2, strength: 0.1, life: 0.3, per_mag: 0.05, min_mag: 0.6 }),
         trauma: 0.3,
+        trauma_cap: 0.5,
         hitstop: 0.035,
         pulse: 0.3,
         punch: 0.15,
@@ -498,6 +503,7 @@ pub fn default_effects() -> Vec<EffectDef> {
         light: Some(LightDef { radius: 3.6, intensity: 1.2, life: 0.2, per_mag: 0.0, white: 0.2 }),
         shock: Some(ShockDef { radius: 3.2, strength: 0.2, life: 0.35, per_mag: 0.08, min_mag: 0.0 }),
         trauma: 0.15,
+        trauma_cap: 0.35,
         hitstop: 0.02,
         pulse: 0.2,
         priority: Priority::High,
@@ -521,6 +527,7 @@ pub fn default_effects() -> Vec<EffectDef> {
         light: Some(LightDef { radius: 7.5, intensity: 3.2, life: 0.6, per_mag: 0.4, white: 0.45 }),
         shock: Some(ShockDef { radius: 8.0, strength: 0.5, life: 0.6, per_mag: 0.15, min_mag: 0.0 }),
         trauma: 0.85,
+        trauma_cap: 1.0,
         hitstop: 0.1,
         hitstop_force: true,
         punch: 1.0,
@@ -533,6 +540,7 @@ pub fn default_effects() -> Vec<EffectDef> {
         mag_ref: 12.0,
         mag_clamp: [0.4, 2.5],
         trauma: 0.05,
+        trauma_cap: 0.25,
         priority: Priority::Normal,
         ..EffectDef::empty()
     });
