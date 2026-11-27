@@ -53,7 +53,7 @@ pub struct JuiceParams {
 
 impl Default for JuiceParams {
     fn default() -> Self {
-        Self { max_shake: 0.55, shake_freq: 24.0, trauma_decay: 1.6, max_hitstop: 0.12, hitstop_cooldown: 0.09, max_zoom: 0.07 }
+        Self { max_shake: 0.55, shake_freq: 24.0, trauma_decay: 1.6, max_hitstop: 0.12, hitstop_cooldown: 0.09, max_zoom: 0.05 }
     }
 }
 

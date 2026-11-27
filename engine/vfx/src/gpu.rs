@@ -66,11 +66,9 @@ pub struct GpuFrameStats {
     pub uploaded_bytes: u64,
 }
 
+/// The particle pool. The big storage buffers are kept alive by the bind
+/// groups, so only the indirect-args buffer needs a handle of its own.
 struct SimBuffers {
-    particles: wgpu::Buffer,
-    alive: wgpu::Buffer,
-    free_list: wgpu::Buffer,
-    counters: wgpu::Buffer,
     args: wgpu::Buffer,
     sim_group: wgpu::BindGroup,
     fin_group: wgpu::BindGroup,
@@ -524,7 +522,7 @@ impl VfxGpu {
             layout: bgl_draw,
             entries: &[e(0, &particles), e(1, &alive)],
         });
-        SimBuffers { particles, alive, free_list, counters, args, sim_group, fin_group, draw_group, capacity: cap as u32 }
+        SimBuffers { args, sim_group, fin_group, draw_group, capacity: cap as u32 }
     }
 
     fn make_dist(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::TextureView, (u32, u32)) {

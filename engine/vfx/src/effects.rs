@@ -241,10 +241,10 @@ pub fn default_emitters() -> Vec<EmitterDef> {
         size: [0.55, 0.95],
         drag: 3.5,
         size_curve: [0.45, 1.0, 0.7, 0.0],
-        intensity: 2.4,
+        intensity: 1.7,
         colors: [WHITE_HOT, WHITE_HOT, YELLOW, ORANGE],
-        owner_mix: [0.0, 0.0, 0.2, 0.7],
-        color_t: [0.0, 0.3, 0.6, 1.0],
+        owner_mix: [0.0, 0.0, 0.3, 0.8],
+        color_t: [0.0, 0.2, 0.5, 1.0],
         ..base("kill_core")
     });
     // 9 KILL_FIRE: cluster of overlapping round blobs, white-hot -> yellow -> orange -> owner.
@@ -254,10 +254,10 @@ pub fn default_emitters() -> Vec<EmitterDef> {
         size: [0.22, 0.55],
         drag: 2.6,
         gravity: -1.5,
-        intensity: 1.7,
+        intensity: 1.2,
         colors: [WHITE_HOT, YELLOW, ORANGE, [0.7, 0.2, 0.2]],
-        owner_mix: [0.0, 0.0, 0.35, 0.85],
-        color_t: [0.0, 0.2, 0.5, 1.0],
+        owner_mix: [0.0, 0.0, 0.4, 0.9],
+        color_t: [0.0, 0.14, 0.42, 1.0],
         ..base("kill_fire")
     });
     // 10 KILL_EMBER: long thin streak sparks that arc under gravity.
@@ -448,6 +448,7 @@ fn e(emitter: u8, count: f32, per_mag: f32, dir: DirMode) -> EmitRef {
 }
 
 /// Default effect per `VisualKind` (indexed by `kind as usize`).
+#[allow(clippy::vec_init_then_push)]
 pub fn default_effects() -> Vec<EffectDef> {
     use DirMode::*;
     let mut v = Vec::with_capacity(8);
@@ -525,7 +526,6 @@ pub fn default_effects() -> Vec<EffectDef> {
         punch: 1.0,
         pulse: 1.0,
         priority: Priority::High,
-        ..EffectDef::empty()
     });
     // Land: mag = impact speed.
     v.push(EffectDef {

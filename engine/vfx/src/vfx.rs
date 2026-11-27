@@ -152,6 +152,7 @@ pub struct Vfx {
     light_scratch: Vec<LightInst>,
     shock_scratch: Vec<ShockInst>,
     density: f32,
+    dt: f32,
     arena: Vec2,
     rng: u32,
     // Low-priority sampling.
@@ -201,6 +202,7 @@ impl Vfx {
             light_scratch: Vec::with_capacity(MAX_LIGHTS),
             shock_scratch: Vec::with_capacity(MAX_SHOCKWAVES),
             density: 1.0,
+            dt: 0.0,
             arena: Vec2::new(40.0, 22.5),
             rng: 0xC0FF_EE11,
             low_seen: 0,
@@ -312,6 +314,11 @@ impl Vfx {
     /// Screen density factor in (0, 1] (the renderer's `Renderer::density`).
     pub fn set_density(&mut self, d: f32) {
         self.density = d.clamp(0.05, 1.0);
+    }
+
+    /// Real seconds the particle compute should advance this frame.
+    pub fn dt(&self) -> f32 {
+        self.dt
     }
 
     pub fn density(&self) -> f32 {
@@ -435,6 +442,7 @@ impl Vfx {
         if was_frozen {
             return;
         }
+        self.dt = dt;
         self.budget.update(sample_ms, dt);
         self.est.advance(dt);
         for l in &mut self.lights {
@@ -557,7 +565,7 @@ impl Vfx {
             for d in &fx.decals {
                 let col = self.owner_colors[slot];
                 let r = (d.radius + d.per_mag * mag) * self.sliders.decals.min(1.5);
-                let rot = self.rand() * 6.283;
+                let rot = self.rand() * std::f32::consts::TAU;
                 let seed = self.rand();
                 let (kind, colr) = match d.kind {
                     DecalKind::Ink => (0.0, col),
@@ -565,7 +573,7 @@ impl Vfx {
                 };
                 self.push_decal(ev.pos, r, rot, colr, d.alpha, kind, seed, max_decals);
                 for _ in 0..d.satellites {
-                    let a = self.rand() * 6.283;
+                    let a = self.rand() * std::f32::consts::TAU;
                     let dist = (0.3 + 0.7 * self.rand()) * d.scatter;
                     let p = ev.pos + Vec2::new(a.cos(), a.sin()) * dist;
                     let sr = r * (0.18 + 0.3 * self.rand());
@@ -706,14 +714,16 @@ impl Vfx {
             let e = &self.emitters[em::SOAK as usize];
             0.5 * (e.life[0] + e.life[1])
         };
-        self.soak_carry += target as f32 / life * dt;
+        // Steady-state refill rate, plus a fast ramp while the pool is still filling.
+        let deficit = target.saturating_sub(self.est.live) as f32;
+        self.soak_carry += (target as f32 / life).max(deficit / 0.5) * dt;
         const CHUNK: f32 = 512.0;
         while self.soak_carry >= CHUNK && self.requests.len() < 4096 {
             self.soak_carry -= CHUNK;
             let p = Vec2::new(self.rand() * self.arena.x, self.rand() * self.arena.y);
-            let a = self.rand() * 6.283;
+            let a = self.rand() * std::f32::consts::TAU;
             let seed = self.rand_u32();
-            let slot = (self.rand_u32() & 3) as u32;
+            let slot = self.rand_u32() & 3;
             self.requests.push(SpawnRequest {
                 pos: p.into(),
                 dir: [a.cos(), a.sin()],

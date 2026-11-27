@@ -1925,6 +1925,7 @@ dependencies = [
  "naga",
  "ss_core",
  "ss_sim",
+ "ss_vfx",
  "wgpu",
 ]
 
@@ -1961,6 +1962,7 @@ dependencies = [
  "ss_core",
  "ss_render",
  "ss_sim",
+ "ss_vfx",
  "wgpu",
  "winit",
 ]

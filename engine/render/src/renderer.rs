@@ -12,6 +12,8 @@ use wgpu::util::DeviceExt;
 use crate::color::{NeonInk, hex, scale};
 use crate::text::TextBatch;
 use crate::visuals::Visuals;
+use ss_vfx::juice::CameraFx;
+use ss_vfx::{FrameParams, Quality, Vfx, VfxGpu};
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const BLOOM_MIPS: usize = 6;
@@ -153,6 +155,19 @@ pub struct Renderer {
     pub timer: Option<crate::timer::GpuTimer>,
     /// Sim tick whose projectile columns are currently on the GPU.
     uploaded_tick: Option<(u64, usize)>,
+    /// VFX (M3): CPU state (events, juice, budget, presets) and its GPU passes.
+    pub vfx: Vfx,
+    vfx_gpu: VfxGpu,
+    /// Bloom chain depth / base-resolution divisor currently in use (from the quality preset).
+    bloom_levels: usize,
+    bloom_div: u32,
+    /// Trail-length factor currently baked into the palette uniform.
+    trail_scale: f32,
+    /// Hit-stop re-presents the last HDR frame; false until one full frame exists.
+    have_frame: bool,
+    last_round: u32,
+    last_ending: bool,
+    last_players: usize,
 }
 
 fn additive() -> wgpu::BlendState {
@@ -207,6 +222,19 @@ impl Renderer {
         height: u32,
         world: &World,
     ) -> Self {
+        Self::new_with_quality(device, queue, output_format, width, height, world, Quality::High)
+    }
+
+    /// Like [`Renderer::new`] with an explicit VFX quality preset.
+    pub fn new_with_quality(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        output_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        world: &World,
+        quality: Quality,
+    ) -> Self {
         let manual_srgb = !output_format.is_srgb();
         let scene_src = concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/scene.wgsl"));
         let post_src = concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/post.wgsl"));
@@ -247,7 +275,8 @@ impl Renderer {
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tex"), entries: &[tex_entry(0), samp_entry(1)] });
         let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("composite"),
-            entries: &[tex_entry(0), samp_entry(1), tex_entry(2)],
+            // 0 = HDR scene, 1 = sampler, 2 = bloom, 3 = VFX distortion offsets.
+            entries: &[tex_entry(0), samp_entry(1), tex_entry(2), tex_entry(3)],
         });
 
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -256,7 +285,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let palette = Self::build_palette(world);
+        let palette = Self::build_palette(world, 1.0);
         let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("palette"),
             contents: bytemuck::bytes_of(&palette),
@@ -471,7 +500,32 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
-        let targets = Self::create_targets(device, &tex_bgl, &composite_bgl, &linear_sampler, width, height);
+        // VFX: particle pool, decals, lights, distortion.
+        let mut vfx = Vfx::new(quality);
+        let owner_rgb: Vec<[f32; 3]> = NeonInk::OWNERS
+            .iter()
+            .map(|c| {
+                let l = hex(*c);
+                [l[0], l[1], l[2]]
+            })
+            .collect();
+        vfx.set_owner_colors(&owner_rgb);
+        vfx.set_arena(world.map.size);
+        let vfx_gpu = VfxGpu::new(
+            device,
+            queue,
+            HDR_FORMAT,
+            world.map.size,
+            &rects,
+            width,
+            height,
+            vfx.params.particle_capacity,
+            &vfx.emitter_table(),
+        );
+        let bloom_levels = vfx.params.bloom_levels.min(BLOOM_MIPS);
+        let bloom_div = vfx.params.bloom_div;
+        let targets =
+            Self::create_targets(device, &tex_bgl, &composite_bgl, &linear_sampler, vfx_gpu.distortion_view(), width, height, bloom_div);
         Self {
             output_format,
             post: PostSettings::default(),
@@ -509,10 +563,19 @@ impl Renderer {
             manual_srgb,
             timer: None,
             uploaded_tick: None,
+            vfx,
+            vfx_gpu,
+            bloom_levels,
+            bloom_div,
+            trail_scale: 1.0,
+            have_frame: false,
+            last_round: world.round,
+            last_ending: false,
+            last_players: 0,
         }
     }
 
-    fn build_palette(world: &World) -> Palette {
+    fn build_palette(world: &World, trail_scale: f32) -> Palette {
         let mut owner = [[1.0; 4]; 8];
         for (i, c) in NeonInk::OWNERS.iter().enumerate() {
             owner[i] = hex(*c);
@@ -520,7 +583,8 @@ impl Renderer {
         }
         let mut arch = [[0.0; 4]; MAX_ARCH];
         for (i, a) in world.archetypes.iter().take(MAX_ARCH).enumerate() {
-            arch[i] = [a.trail, a.glow, a.radius, 0.0];
+            // x = trail seconds, scaled by the VFX budget (shorter trails under load).
+            arch[i] = [a.trail * trail_scale, a.glow, a.radius, 0.0];
         }
         Palette {
             owner,
@@ -535,16 +599,19 @@ impl Renderer {
 
     /// Re-upload archetype visual traits (call after cards change archetypes).
     pub fn refresh_palette(&self, queue: &wgpu::Queue, world: &World) {
-        queue.write_buffer(&self.palette_buf, 0, bytemuck::bytes_of(&Self::build_palette(world)));
+        queue.write_buffer(&self.palette_buf, 0, bytemuck::bytes_of(&Self::build_palette(world, self.trail_scale)));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_targets(
         device: &wgpu::Device,
         tex_bgl: &wgpu::BindGroupLayout,
         composite_bgl: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
+        distortion: &wgpu::TextureView,
         width: u32,
         height: u32,
+        bloom_div: u32,
     ) -> Targets {
         let (width, height) = (width.max(1), height.max(1));
         let tex = |label: &str, w: u32, h: u32| {
@@ -564,7 +631,7 @@ impl Renderer {
         let hdr_view = tex("hdr", width, height);
         let mut bloom_views = Vec::new();
         let mut bloom_sizes = Vec::new();
-        let (mut w, mut h) = (width / 2, height / 2);
+        let (mut w, mut h) = (width / bloom_div.max(1), height / bloom_div.max(1));
         for i in 0..BLOOM_MIPS {
             bloom_views.push(tex(&format!("bloom{i}"), w, h));
             bloom_sizes.push((w.max(1), h.max(1)));
@@ -590,6 +657,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&bloom_views[0]) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(distortion) },
             ],
         });
         Targets { width, height, hdr_view, bloom_views, bloom_sizes, hdr_group, mip_groups, composite_group }
@@ -599,7 +667,23 @@ impl Renderer {
         if width == self.targets.width && height == self.targets.height {
             return;
         }
-        self.targets = Self::create_targets(device, &self.tex_bgl, &self.composite_bgl, &self.linear_sampler, width, height);
+        self.vfx_gpu.resize(device, width, height);
+        self.rebuild_targets(device, width, height);
+    }
+
+    fn rebuild_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.bloom_div = self.vfx.params.bloom_div;
+        self.targets = Self::create_targets(
+            device,
+            &self.tex_bgl,
+            &self.composite_bgl,
+            &self.linear_sampler,
+            self.vfx_gpu.distortion_view(),
+            width,
+            height,
+            self.bloom_div,
+        );
+        self.have_frame = false;
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -607,14 +691,104 @@ impl Renderer {
     }
 
     /// World -> clip transform that fits the arena into the viewport.
+    /// This is the *un-shaken* camera: input (mouse aim) must use it.
     fn camera(&self, world: &World) -> ([f32; 4], f32) {
+        self.camera_with(world, CameraFx::NONE)
+    }
+
+    /// Camera with VFX shake / punch zoom applied. Every render pass reads the
+    /// resulting view through the same `Globals` (and the VFX frame uniform),
+    /// so all layers move together.
+    fn camera_with(&self, world: &World, fx: CameraFx) -> ([f32; 4], f32) {
         let (w, h) = (self.targets.width as f32, self.targets.height as f32);
         let size = world.map.size;
         let ppm = (w / size.x).min(h / size.y);
-        let centre = size * 0.5;
-        let sx = 2.0 * ppm / w;
-        let sy = 2.0 * ppm / h;
-        ([sx, sy, -centre.x * sx, -centre.y * sy], ppm)
+        let centre = size * 0.5 + fx.offset;
+        let sx = 2.0 * ppm / w * fx.zoom;
+        let sy = 2.0 * ppm / h * fx.zoom;
+        ([sx, sy, -centre.x * sx, -centre.y * sy], ppm * fx.zoom)
+    }
+
+    /// Track round changes for decals / camera punch (cosmetic only).
+    fn sync_vfx(&mut self, world: &World) {
+        if world.round != self.last_round {
+            self.last_round = world.round;
+            self.vfx.on_new_round();
+        }
+        let ending = matches!(world.phase, ss_sim::world::RoundPhase::Ending { .. });
+        if ending && !self.last_ending {
+            let focus = match world.phase {
+                ss_sim::world::RoundPhase::Ending { winner: Some(w), .. } => {
+                    world.players.get(w as usize).map_or(world.map.size * 0.5, |p| p.pos)
+                }
+                _ => world.map.size * 0.5,
+            };
+            self.vfx.on_round_end(focus);
+        }
+        self.last_ending = ending;
+    }
+
+    /// Apply quality-preset / budget changes that need GPU-side work.
+    fn apply_quality(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
+        if self.vfx.params.bloom_div != self.bloom_div {
+            let (w, h) = (self.targets.width, self.targets.height);
+            self.rebuild_targets(device, w, h);
+        }
+        let dropped = self.vfx.budget.bloom_levels_dropped();
+        self.bloom_levels = self.vfx.params.bloom_levels.saturating_sub(dropped).clamp(2, BLOOM_MIPS);
+        // Shorter bullet trails under load (palette carries trail seconds).
+        let ts = self.vfx.budget.trail_factor();
+        if (ts - self.trail_scale).abs() > 0.04 {
+            self.trail_scale = ts;
+            queue.write_buffer(&self.palette_buf, 0, bytemuck::bytes_of(&Self::build_palette(world, ts)));
+        }
+    }
+
+    /// Hit-stop: re-present the last HDR + bloom result (no sim read, no scene
+    /// pass), so the picture freezes while the sim keeps ticking untouched.
+    fn render_frozen(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+        let nt = self.text.len().min(self.text_cap);
+        if nt > 0 {
+            queue.write_buffer(&self.text_buf, 0, bytemuck::cast_slice(&self.text.instances()[..nt]));
+        }
+        let t = &self.targets;
+        let np = self.last_players;
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("composite (hit-stop)"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: output,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                query_set: &t.set,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            }),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_bind_group(0, &self.globals_group, &[]);
+        rp.set_pipeline(&self.p_composite);
+        rp.set_bind_group(1, &t.composite_group, &[]);
+        rp.draw(0..3, 0..1);
+        if np > 0 {
+            rp.set_pipeline(&self.p_player_ldr);
+            rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
+            rp.draw(0..6, 0..np as u32);
+        }
+        if nt > 0 {
+            rp.set_pipeline(&self.p_text);
+            rp.set_bind_group(1, &self.font_group, &[]);
+            rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * 32));
+            rp.draw(0..6, 0..nt as u32);
+        }
+        drop(rp);
+        if let Some(timer) = self.timer.as_mut() {
+            timer.resolve(encoder);
+        }
     }
 
     /// Record a full frame into `encoder`, targeting `output` (must have `output_format`).
@@ -629,17 +803,26 @@ impl Renderer {
         vis: &Visuals,
         alpha: f32,
     ) {
-        let _ = device;
-        let (view, ppm) = self.camera(world);
+        self.sync_vfx(world);
+        if self.have_frame && self.vfx.hitstop_active() {
+            self.render_frozen(queue, encoder, output);
+            return;
+        }
+        self.apply_quality(device, queue, world);
+        let cam_fx = self.vfx.camera_fx(world.map.size * 0.5);
+        let (view, ppm) = self.camera_with(world, cam_fx);
         let (w, h) = (self.targets.width as f32, self.targets.height as f32);
         let p = &self.post;
         let dens = Self::density(world.projectiles.len());
+        self.vfx.set_density(dens);
+        let bloom_k = self.vfx.params.bloom_mult * self.vfx.budget.bloom_factor();
+        let ca = p.chromatic_aberration + self.vfx.juice.pulse() * 0.006;
         let globals = Globals {
             view,
             screen: [w, h, 1.0 / w, 1.0 / h],
             t: [vis.time, alpha, ppm, dens],
             // Cosmetic auto-exposure: bloom and exposure back off as the arena fills.
-            post: [p.chromatic_aberration, p.bloom_intensity * (0.25 + 0.75 * dens), p.exposure * (0.7 + 0.3 * dens), p.grain],
+            post: [ca, p.bloom_intensity * bloom_k * (0.25 + 0.75 * dens), p.exposure * (0.7 + 0.3 * dens), p.grain],
             post2: [p.vignette, p.bloom_threshold, p.bloom_knee, if self.manual_srgb { 1.0 } else { 0.0 }],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
@@ -711,6 +894,10 @@ impl Renderer {
         }
 
         let mut draws = 0u32;
+        // ---- VFX compute (spawn/update/compact), decal stamps, light + shockwave lists.
+        let fp = FrameParams { view, width: w, height: h, ppm, time: vis.time, dt: self.vfx.dt(), density: dens };
+        self.vfx_gpu.prepare(device, queue, encoder, &mut self.vfx, &fp);
+        upload += self.vfx_gpu.stats.uploaded_bytes;
         // ---- HDR scene pass.
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -737,6 +924,15 @@ impl Renderer {
             rp.set_vertex_buffer(0, self.rect_buf.slice(..));
             rp.draw(0..6, 0..self.rect_count);
             draws += 2;
+            // VFX layers that sit under the bullets: decals, lights, then particles,
+            // so owner-coloured bullet cores always stay readable on top.
+            if self.vfx.params.decals {
+                self.vfx_gpu.draw_decals(&mut rp);
+                draws += 1;
+            }
+            draws += self.vfx_gpu.draw_lights(&mut rp);
+            self.vfx_gpu.draw_particles(&mut rp);
+            draws += 1;
             if n > 0 {
                 let c = &self.cols;
                 let bytes8 = n as u64 * 8;
@@ -767,6 +963,9 @@ impl Renderer {
             }
         }
 
+        // ---- Distortion: shockwaves into the half-res offset buffer (skipped when idle).
+        draws += self.vfx_gpu.encode_distortion(encoder);
+
         // ---- Bloom: prefilter into mip0, downsample chain, then upsample-add back.
         let t = &self.targets;
         let fullscreen_pass = |encoder: &mut wgpu::CommandEncoder,
@@ -795,13 +994,15 @@ impl Renderer {
         };
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         fullscreen_pass(encoder, "bloom_prefilter", &t.bloom_views[0], clear, &self.p_prefilter, &t.hdr_group);
-        for i in 1..BLOOM_MIPS {
+        // The preset / budget scaler may use a shorter chain (cheaper on weak GPUs).
+        let levels = self.bloom_levels;
+        for i in 1..levels {
             fullscreen_pass(encoder, "bloom_down", &t.bloom_views[i], clear, &self.p_down, &t.mip_groups[i - 1]);
         }
-        for i in (0..BLOOM_MIPS - 1).rev() {
+        for i in (0..levels - 1).rev() {
             fullscreen_pass(encoder, "bloom_up", &t.bloom_views[i], wgpu::LoadOp::Load, &self.p_up, &t.mip_groups[i + 1]);
         }
-        draws += (BLOOM_MIPS * 2 - 1) as u32;
+        draws += (levels * 2 - 1) as u32;
         let _ = &t.bloom_sizes;
 
         // ---- Composite + overlay into the output.
@@ -845,6 +1046,8 @@ impl Renderer {
         if let Some(timer) = self.timer.as_mut() {
             timer.resolve(encoder);
         }
+        self.have_frame = true;
+        self.last_players = np;
         self.stats = RenderStats { projectiles: n as u32, flashes: nf as u32, draw_calls: draws, upload_bytes: upload };
     }
 
@@ -863,7 +1066,8 @@ impl Renderer {
 
     /// World units -> pixels (for placing UI over world positions).
     pub fn world_to_screen(&self, world: &World, p: Vec2) -> Vec2 {
-        let (v, _) = self.camera(world);
+        // UI anchored to world positions follows the shake; input does not (see `screen_to_world`).
+        let (v, _) = self.camera_with(world, self.vfx.camera_fx(world.map.size * 0.5));
         let clip = Vec2::new(p.x * v[0] + v[2], p.y * v[1] + v[3]);
         Vec2::new((clip.x * 0.5 + 0.5) * self.targets.width as f32, (0.5 - clip.y * 0.5) * self.targets.height as f32)
     }
