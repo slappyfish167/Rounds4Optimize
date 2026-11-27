@@ -1,0 +1,356 @@
+//! Stackshot: an original round-based arena shooter.
+//!
+//! Usage:
+//!   stackshot                       play (keyboard + mouse vs bot)
+//!   stackshot --bots                watch two bots
+//!   stackshot --stress 50000        stress scene (chaos projectiles, invulnerable players)
+//!   stackshot --novsync             uncapped frame rate
+//!   stackshot --shot out.png [--ticks 600] [--size 1920x1080]   headless screenshot
+//!
+//! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/Shift block, F3 overlay, Esc quit.
+
+mod hud;
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use glam::Vec2;
+use ss_core::dmath;
+use ss_core::time::FixedTimestep;
+use ss_render::capture::Capture;
+use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
+use ss_sim::bot::Bot;
+use ss_sim::{PlayerInput, SimConfig, StressConfig, World, button};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+#[derive(Clone, Debug)]
+struct Args {
+    bots: bool,
+    stress: Option<usize>,
+    vsync: bool,
+    shot: Option<String>,
+    ticks: u32,
+    size: (u32, u32),
+    seed: u64,
+    quit_after: Option<f32>,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args { bots: false, stress: None, vsync: true, shot: None, ticks: 600, size: (1920, 1080), seed: 0x5eed, quit_after: None };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--bots" => a.bots = true,
+            "--novsync" => a.vsync = false,
+            "--stress" => a.stress = it.next().and_then(|v| v.parse().ok()).or(Some(50_000)),
+            "--shot" => a.shot = it.next(),
+            "--ticks" => a.ticks = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
+            "--quit-after" => a.quit_after = it.next().and_then(|v| v.parse().ok()),
+            "--seed" => a.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.seed),
+            "--size" => {
+                if let Some((w, h)) = it.next().as_deref().and_then(|s| s.split_once('x')) {
+                    a.size = (w.parse().unwrap_or(1920), h.parse().unwrap_or(1080));
+                }
+            }
+            "-h" | "--help" => {
+                println!("{}", include_str!("main.rs").lines().take(11).collect::<Vec<_>>().join("\n"));
+                std::process::exit(0);
+            }
+            other => eprintln!("unknown argument: {other}"),
+        }
+    }
+    a
+}
+
+fn make_world(args: &Args) -> World {
+    World::new(SimConfig {
+        seed: args.seed,
+        players: 2,
+        stress: args.stress.map(|target| StressConfig { target, rate: 4_000, invulnerable: true }),
+        ..Default::default()
+    })
+}
+
+/// Local keyboard + mouse state for player 0.
+#[derive(Default)]
+struct LocalInput {
+    left: bool,
+    right: bool,
+    jump: bool,
+    fire: bool,
+    block: bool,
+    cursor: Vec2,
+}
+
+impl LocalInput {
+    fn to_input(&self, world: &World, r: &Renderer) -> PlayerInput {
+        let p = &world.players[0];
+        let target = r.screen_to_world(world, self.cursor);
+        let dir = dmath::normalize_or(target - p.pos, p.aim);
+        let mut b = 0;
+        if self.jump {
+            b |= button::JUMP;
+        }
+        if self.fire {
+            b |= button::FIRE;
+        }
+        if self.block {
+            b |= button::BLOCK;
+        }
+        PlayerInput { move_x: self.right as i8 - self.left as i8, buttons: b, aim: dmath::dir_to_aim(dir) }
+    }
+}
+
+struct Game {
+    window: Arc<Window>,
+    gpu: Gpu,
+    surface: WindowSurface,
+    renderer: Renderer,
+    world: World,
+    visuals: Visuals,
+    bots: [Bot; 2],
+    timestep: FixedTimestep,
+    local: LocalInput,
+    perf: hud::PerfStats,
+    show_perf: bool,
+    last: Instant,
+    started: Instant,
+    frames: u64,
+    line: String,
+    adapter: String,
+}
+
+impl Game {
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f64();
+        self.last = now;
+        let ticks = self.timestep.advance(dt);
+        let human = !self.bot_controlled();
+        let t0 = Instant::now();
+        for _ in 0..ticks {
+            let p0 = if human { self.local.to_input(&self.world, &self.renderer) } else { self.bots[0].think(&self.world, 0) };
+            let p1 = self.bots[1].think(&self.world, 1);
+            self.world.step(&[p0, p1]);
+            self.visuals.consume(self.world.visuals.as_slice());
+            self.world.visuals.clear();
+        }
+        let sim_ms = t0.elapsed().as_secs_f32() * 1e3;
+        self.visuals.update(dt as f32, &self.world);
+
+        let t1 = Instant::now();
+        hud::build(&mut self.renderer, &self.world, &self.perf, self.show_perf, &self.adapter, &mut self.line);
+        let frame = match self.surface.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                let size = self.window.inner_size();
+                self.surface.resize(&self.gpu, size.width, size.height);
+                return;
+            }
+            _ => return,
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        self.renderer.render(&self.gpu.device, &self.gpu.queue, &mut enc, &view, &self.world, &self.visuals, self.timestep.alpha());
+        self.gpu.queue.submit([enc.finish()]);
+        if let Some(t) = self.renderer.timer.as_mut() {
+            t.after_submit();
+            self.perf.gpu_ms = t.poll(&self.gpu.device);
+        }
+        self.window.pre_present_notify();
+        self.gpu.queue.present(frame);
+        let render_ms = t1.elapsed().as_secs_f32() * 1e3;
+        self.perf.frame(dt as f32 * 1e3, sim_ms, ticks, render_ms);
+        self.frames += 1;
+    }
+
+    fn bot_controlled(&self) -> bool {
+        std::env::args().any(|a| a == "--bots")
+    }
+}
+
+struct App {
+    args: Args,
+    game: Option<Game>,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.game.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes().with_title("Stackshot").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0));
+        let window = Arc::new(el.create_window(attrs).expect("create window"));
+        let instance = Gpu::instance(Some(Box::new(el.owned_display_handle())));
+        let surface = WindowSurface::create(&instance, window.clone()).expect("surface");
+        let gpu = pollster::block_on(Gpu::new(instance, Some(&surface))).expect("gpu");
+        let size = window.inner_size();
+        let surface = WindowSurface::configure(&gpu, surface, size.width, size.height, self.args.vsync).expect("configure surface");
+        let world = make_world(&self.args);
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world);
+        if gpu.timestamps {
+            renderer.timer = Some(ss_render::timer::GpuTimer::new(&gpu.device, &gpu.queue));
+        }
+        let adapter = gpu.adapter_name();
+        println!("adapter: {adapter}, surface {:?} {:?}", surface.config.format, surface.config.present_mode);
+        self.game = Some(Game {
+            window,
+            gpu,
+            surface,
+            renderer,
+            world,
+            visuals: Visuals::new(),
+            bots: [Bot::new(self.args.seed ^ 1), Bot::new(self.args.seed ^ 2)],
+            timestep: FixedTimestep::default(),
+            local: LocalInput::default(),
+            perf: hud::PerfStats::default(),
+            show_perf: self.args.stress.is_some(),
+            last: Instant::now(),
+            started: Instant::now(),
+            frames: 0,
+            line: String::with_capacity(1024),
+            adapter,
+        });
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(g) = self.game.as_mut() else { return };
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(s) => {
+                g.surface.resize(&g.gpu, s.width, s.height);
+                g.renderer.resize(&g.gpu.device, s.width.max(1), s.height.max(1));
+            }
+            WindowEvent::RedrawRequested => {
+                g.frame();
+                if let Some(q) = self.args.quit_after {
+                    let secs = g.started.elapsed().as_secs_f32();
+                    if secs >= q {
+                        println!(
+                            "ran {:.1}s: {} frames ({:.1} fps avg), sim {:.3} ms/tick, gpu {}, projectiles {}, score {}-{}",
+                            secs,
+                            g.frames,
+                            g.frames as f32 / secs,
+                            g.perf.sim_ms,
+                            g.perf.gpu_ms.map_or("n/a".to_string(), |v| format!("{v:.2} ms")),
+                            g.world.projectiles.len(),
+                            g.world.players[0].score,
+                            g.world.players[1].score
+                        );
+                        el.exit();
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => g.local.cursor = Vec2::new(position.x as f32, position.y as f32),
+            WindowEvent::MouseInput { state, button, .. } => {
+                let down = state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left => g.local.fire = down,
+                    MouseButton::Right => g.local.block = down,
+                    _ => {}
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    match code {
+                        KeyCode::KeyA | KeyCode::ArrowLeft => g.local.left = down,
+                        KeyCode::KeyD | KeyCode::ArrowRight => g.local.right = down,
+                        KeyCode::KeyW | KeyCode::Space | KeyCode::ArrowUp => g.local.jump = down,
+                        KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::KeyS => g.local.block = down,
+                        KeyCode::F3 if down && !event.repeat => g.show_perf = !g.show_perf,
+                        KeyCode::Escape => el.exit(),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(g) = &self.game {
+            g.window.request_redraw();
+        }
+    }
+}
+
+/// Headless: simulate `ticks` with bots, render one frame offscreen, save PNG.
+fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let instance = Gpu::instance(None);
+    let gpu = pollster::block_on(Gpu::new(instance, None))?;
+    let (w, h) = args.size;
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut world = make_world(args);
+    let mut renderer = Renderer::new(&gpu.device, &gpu.queue, format, w, h, &world);
+    let mut visuals = Visuals::new();
+    let mut bots = [Bot::new(args.seed ^ 1), Bot::new(args.seed ^ 2)];
+    let t0 = Instant::now();
+    let mut sim_s = 0.0f64;
+    for _ in 0..args.ticks {
+        let ts = Instant::now();
+        let inputs = [bots[0].think(&world, 0), bots[1].think(&world, 1)];
+        world.step(&inputs);
+        sim_s += ts.elapsed().as_secs_f64();
+        visuals.consume(world.visuals.as_slice());
+        world.visuals.clear();
+        visuals.update(ss_core::time::DT, &world);
+    }
+    let capture = Capture::new(&gpu, w, h, format);
+    let mut perf = hud::PerfStats::default();
+    perf.sim_ms = (sim_s * 1e3 / args.ticks.max(1) as f64) as f32;
+    perf.sim_ticks = 1;
+    let mut line = String::new();
+    let adapter = gpu.adapter_name();
+
+    // Warm-up frame (pipeline compilation), then a timed frame.
+    let mut gpu_ms = 0.0;
+    for pass in 0..2 {
+        hud::build(&mut renderer, &world, &perf, args.stress.is_some(), &adapter, &mut line);
+        let tr = Instant::now();
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.render(&gpu.device, &gpu.queue, &mut enc, &capture.view, &world, &visuals, 0.5);
+        if pass == 1 {
+            capture.copy(&mut enc);
+        }
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+        gpu_ms = tr.elapsed().as_secs_f32() * 1e3;
+        perf.gpu_ms = Some(gpu_ms);
+        perf.render_ms = gpu_ms;
+    }
+    let px = capture.read_rgba(&gpu);
+    let file = std::fs::File::create(path)?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&px)?;
+    println!(
+        "wrote {path}: {w}x{h}, adapter {adapter}, {} ticks in {:.2}s (sim {:.3} ms/tick avg), {} projectiles, frame (submit+wait) {:.1} ms, {} draws",
+        args.ticks,
+        t0.elapsed().as_secs_f32(),
+        perf.sim_ms,
+        world.projectiles.len(),
+        gpu_ms,
+        renderer.stats.draw_calls
+    );
+    Ok(())
+}
+
+fn main() {
+    let args = parse_args();
+    if let Some(path) = args.shot.clone() {
+        if let Err(e) = headless_shot(&args, &path) {
+            eprintln!("headless shot failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let event_loop = EventLoop::new().expect("event loop");
+    let mut app = App { args, game: None };
+    event_loop.run_app(&mut app).expect("run app");
+}

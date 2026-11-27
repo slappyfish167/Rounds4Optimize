@@ -1,0 +1,309 @@
+//! Cosmetic, render-side state: procedural player animation and impact
+//! flashes. Driven by the sim's one-way visual event stream; never feeds back.
+
+use glam::Vec2;
+use ss_sim::events::{VisualEvent, VisualKind};
+use ss_sim::world::World;
+
+use crate::color::{NeonInk, hex};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Flash {
+    pub pos: Vec2,
+    pub dir: Vec2,
+    pub color: [f32; 3],
+    pub radius: f32,
+    pub age: f32,
+    pub life: f32,
+    pub kind: u8,
+    pub intensity: f32,
+    pub seed: f32,
+}
+
+pub mod flash_kind {
+    pub const BURST: u8 = 0;
+    pub const RING: u8 = 1;
+    pub const SPARK: u8 = 2;
+    pub const DUST: u8 = 3;
+}
+
+/// Spring-driven squash/stretch, lean, recoil, blink and hit flash.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlayerAnim {
+    squash: f32,
+    squash_vel: f32,
+    pub lean: f32,
+    pub recoil: f32,
+    pub hit_flash: f32,
+    blink_timer: f32,
+    pub blink: f32,
+    last_hp: f32,
+    pub shield: f32,
+}
+
+impl PlayerAnim {
+    /// (x, y) body scale. Roughly volume-preserving.
+    pub fn scale(&self) -> Vec2 {
+        let s = self.squash.clamp(-0.45, 0.45);
+        Vec2::new(1.0 - s * 0.55, 1.0 + s)
+    }
+}
+
+pub struct Visuals {
+    pub flashes: Vec<Flash>,
+    pub max_flashes: usize,
+    /// Cap on flashes spawned per frame (cheap VFX budget until M3's scaler).
+    pub spawn_per_frame: usize,
+    pub players: [PlayerAnim; 4],
+    pub time: f32,
+    owner_colors: [[f32; 3]; 4],
+    rng: u32,
+    pub dropped: u64,
+}
+
+impl Default for Visuals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Visuals {
+    pub fn new() -> Self {
+        let owner_colors = NeonInk::OWNERS.map(|c| {
+            let l = hex(c);
+            [l[0], l[1], l[2]]
+        });
+        Self {
+            flashes: Vec::with_capacity(8192),
+            max_flashes: 8192,
+            spawn_per_frame: 768,
+            players: [PlayerAnim { blink_timer: 2.0, last_hp: -1.0, ..Default::default() }; 4],
+            time: 0.0,
+            owner_colors,
+            rng: 0x9E37_79B9,
+            dropped: 0,
+        }
+    }
+
+    fn rand(&mut self) -> f32 {
+        // xorshift32: cosmetic only, never touches the sim RNG.
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng = x;
+        (x >> 8) as f32 / 16_777_216.0
+    }
+
+    fn color(&self, owner: u8) -> [f32; 3] {
+        self.owner_colors[(owner & 3) as usize]
+    }
+
+    fn push(&mut self, f: Flash) -> bool {
+        if self.flashes.len() < self.max_flashes {
+            self.flashes.push(f);
+            true
+        } else {
+            self.dropped += 1;
+            false
+        }
+    }
+
+    /// Turn sim visual events into effects. Important events (kills, hits,
+    /// blocks, muzzle) always get through; wall impacts are sampled under load.
+    pub fn consume(&mut self, events: &[VisualEvent]) {
+        let mut spawned = 0usize;
+        let impacts = events.iter().filter(|e| e.kind == VisualKind::Impact).count();
+        let budget_for_impacts = self.spawn_per_frame.saturating_sub(events.len() - impacts).max(32);
+        // Deterministic stride sampling of wall impacts (cosmetic, so any rule is fine).
+        let stride = impacts.div_ceil(budget_for_impacts).max(1);
+        let mut impact_i = 0usize;
+        for e in events {
+            let c = self.color(e.owner);
+            let seed = self.rand();
+            let f = match e.kind {
+                VisualKind::Impact => {
+                    impact_i += 1;
+                    if !impact_i.is_multiple_of(stride) || spawned >= self.spawn_per_frame {
+                        continue;
+                    }
+                    let n = ss_core::dmath::normalize_or(e.dir, Vec2::Y);
+                    Flash {
+                        pos: e.pos,
+                        dir: n,
+                        color: c,
+                        radius: 0.35 + e.magnitude * 2.0,
+                        age: 0.0,
+                        life: 0.14,
+                        kind: flash_kind::SPARK,
+                        intensity: 1.6,
+                        seed,
+                    }
+                }
+                VisualKind::Fizzle => {
+                    if spawned >= self.spawn_per_frame {
+                        continue;
+                    }
+                    Flash {
+                        pos: e.pos,
+                        dir: Vec2::Y,
+                        color: c,
+                        radius: 0.3,
+                        age: 0.0,
+                        life: 0.12,
+                        kind: flash_kind::BURST,
+                        intensity: 0.8,
+                        seed,
+                    }
+                }
+                VisualKind::Hit => {
+                    self.push(Flash {
+                        pos: e.pos,
+                        dir: e.dir,
+                        color: c,
+                        radius: 1.3,
+                        age: 0.0,
+                        life: 0.18,
+                        kind: flash_kind::SPARK,
+                        intensity: 3.0,
+                        seed,
+                    });
+                    Flash {
+                        pos: e.pos,
+                        dir: e.dir,
+                        color: c,
+                        radius: 0.9,
+                        age: 0.0,
+                        life: 0.22,
+                        kind: flash_kind::BURST,
+                        intensity: 2.5,
+                        seed,
+                    }
+                }
+                VisualKind::Muzzle => {
+                    let p = &mut self.players[(e.owner & 3) as usize];
+                    p.recoil = 1.0;
+                    Flash {
+                        pos: e.pos + e.dir * 0.15,
+                        dir: e.dir,
+                        color: c,
+                        radius: 0.55,
+                        age: 0.0,
+                        life: 0.07,
+                        kind: flash_kind::BURST,
+                        intensity: 2.5,
+                        seed,
+                    }
+                }
+                VisualKind::Block => Flash {
+                    pos: e.pos,
+                    dir: e.dir,
+                    color: c,
+                    radius: 1.6,
+                    age: 0.0,
+                    life: 0.25,
+                    kind: flash_kind::RING,
+                    intensity: 3.0,
+                    seed,
+                },
+                VisualKind::Kill => {
+                    self.push(Flash {
+                        pos: e.pos,
+                        dir: Vec2::Y,
+                        color: c,
+                        radius: 6.0,
+                        age: 0.0,
+                        life: 0.6,
+                        kind: flash_kind::RING,
+                        intensity: 3.5,
+                        seed,
+                    });
+                    self.push(Flash {
+                        pos: e.pos,
+                        dir: Vec2::Y,
+                        color: c,
+                        radius: 3.0,
+                        age: 0.0,
+                        life: 0.45,
+                        kind: flash_kind::SPARK,
+                        intensity: 4.0,
+                        seed,
+                    });
+                    Flash {
+                        pos: e.pos,
+                        dir: Vec2::Y,
+                        color: [1.0, 1.0, 1.0],
+                        radius: 2.2,
+                        age: 0.0,
+                        life: 0.35,
+                        kind: flash_kind::BURST,
+                        intensity: 5.0,
+                        seed,
+                    }
+                }
+                VisualKind::Land => {
+                    let p = &mut self.players[(e.owner & 3) as usize];
+                    p.squash_vel -= (e.magnitude * 0.22).min(6.0);
+                    Flash {
+                        pos: e.pos - Vec2::new(0.0, 0.45),
+                        dir: Vec2::Y,
+                        color: [0.55, 0.6, 0.7],
+                        radius: 0.4 + e.magnitude * 0.05,
+                        age: 0.0,
+                        life: 0.3,
+                        kind: flash_kind::DUST,
+                        intensity: 1.0,
+                        seed,
+                    }
+                }
+                VisualKind::Jump => {
+                    let p = &mut self.players[(e.owner & 3) as usize];
+                    p.squash_vel += 4.0;
+                    continue;
+                }
+            };
+            if self.push(f) {
+                spawned += 1;
+            }
+        }
+    }
+
+    /// Advance cosmetic animation by real frame time.
+    pub fn update(&mut self, dt: f32, world: &World) {
+        self.time += dt;
+        for f in &mut self.flashes {
+            f.age += dt;
+        }
+        self.flashes.retain(|f| f.age < f.life);
+
+        for (i, p) in world.players.iter().enumerate().take(4) {
+            let mut a = self.players[i];
+            // Stretch with vertical speed while airborne; spring back to neutral.
+            let target = if p.grounded { 0.0 } else { (p.vel.y * 0.012).clamp(-0.18, 0.22) };
+            let k = 320.0;
+            let damp = 16.0;
+            let acc = (target - a.squash) * k - a.squash_vel * damp;
+            a.squash_vel += acc * dt;
+            a.squash += a.squash_vel * dt;
+            // Lean into horizontal motion.
+            let lean_target = (-p.vel.x * 0.025).clamp(-0.3, 0.3);
+            a.lean += (lean_target - a.lean) * (1.0 - (-dt * 12.0).exp());
+            a.recoil *= (-dt * 18.0).exp();
+            a.hit_flash *= (-dt * 14.0).exp();
+            if a.last_hp >= 0.0 && p.hp < a.last_hp - 0.01 {
+                a.hit_flash = 1.0;
+            }
+            a.last_hp = p.hp;
+            let shield_target = if p.blocking() { 1.0 } else { 0.0 };
+            a.shield += (shield_target - a.shield) * (1.0 - (-dt * 25.0).exp());
+            // Blink every few seconds.
+            a.blink_timer -= dt;
+            if a.blink_timer <= 0.0 {
+                a.blink_timer = 2.0 + self.rand() * 3.0;
+                a.blink = 1.0;
+            }
+            a.blink = (a.blink - dt * 8.0).max(0.0);
+            self.players[i] = a;
+        }
+    }
+}

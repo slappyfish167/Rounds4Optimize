@@ -1,0 +1,15 @@
+[package]
+name = "ss_render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ss_core.workspace = true
+ss_sim.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+wgpu.workspace = true
+font8x8.workspace = true
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }

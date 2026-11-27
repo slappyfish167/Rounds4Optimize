@@ -1,0 +1,21 @@
+[package]
+name = "ss_sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ss_core.workspace = true
+glam.workspace = true
+rayon.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+rayon.workspace = true
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "sim"
+harness = false
+
+[[example]]
+name = "stress"

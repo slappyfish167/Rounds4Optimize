@@ -1,0 +1,8 @@
+[package]
+name = "ss_core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+libm.workspace = true

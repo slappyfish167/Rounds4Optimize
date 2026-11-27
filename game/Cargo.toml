@@ -1,0 +1,14 @@
+[package]
+name = "stackshot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ss_core.workspace = true
+ss_sim.workspace = true
+ss_render.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+png.workspace = true

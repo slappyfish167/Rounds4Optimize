@@ -1,0 +1,863 @@
+//! The frame renderer: HDR scene -> bloom chain -> composite -> overlay.
+//!
+//! Draw calls per frame (independent of projectile count):
+//! background, map, trails, projectiles, flashes, players (6) + bloom
+//! (prefilter, 5 down, 5 up) + composite + text.
+
+use bytemuck::{Pod, Zeroable};
+use glam::Vec2;
+use ss_sim::world::World;
+use wgpu::util::DeviceExt;
+
+use crate::color::{NeonInk, hex, scale};
+use crate::text::TextBatch;
+use crate::visuals::Visuals;
+
+pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const BLOOM_MIPS: usize = 6;
+const MAX_ARCH: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Globals {
+    view: [f32; 4],
+    screen: [f32; 4],
+    t: [f32; 4],
+    post: [f32; 4],
+    post2: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Palette {
+    owner: [[f32; 4]; 8],
+    arch: [[f32; 4]; MAX_ARCH],
+    map_fill: [f32; 4],
+    map_rim: [f32; 4],
+    outline: [f32; 4],
+    bg_a: [f32; 4],
+    bg_b: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PlayerInst {
+    a: [f32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+    d: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FlashInst {
+    a: [f32; 4],
+    b: [f32; 4],
+    c: [f32; 4],
+}
+
+/// Post-processing knobs (quality presets drive these in M3).
+#[derive(Clone, Debug)]
+pub struct PostSettings {
+    pub chromatic_aberration: f32,
+    pub bloom_intensity: f32,
+    pub exposure: f32,
+    pub grain: f32,
+    pub vignette: f32,
+    pub bloom_threshold: f32,
+    pub bloom_knee: f32,
+}
+
+impl Default for PostSettings {
+    fn default() -> Self {
+        Self {
+            chromatic_aberration: 0.0025,
+            bloom_intensity: 0.9,
+            exposure: 1.0,
+            grain: 0.025,
+            vignette: 0.45,
+            bloom_threshold: 0.75,
+            bloom_knee: 0.5,
+        }
+    }
+}
+
+/// Per-frame CPU timing / counts reported back to the overlay.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderStats {
+    pub projectiles: u32,
+    pub flashes: u32,
+    pub draw_calls: u32,
+    pub upload_bytes: u64,
+}
+
+struct ColumnBuffers {
+    pos: wgpu::Buffer,
+    prev: wgpu::Buffer,
+    vel: wgpu::Buffer,
+    anchor: wgpu::Buffer,
+    radius: wgpu::Buffer,
+    meta: wgpu::Buffer,
+    capacity: usize,
+}
+
+struct Targets {
+    width: u32,
+    height: u32,
+    hdr_view: wgpu::TextureView,
+    bloom_views: Vec<wgpu::TextureView>,
+    bloom_sizes: Vec<(u32, u32)>,
+    /// bloom_src_groups[0] samples HDR; [i] samples bloom mip i-1 (for down) ...
+    hdr_group: wgpu::BindGroup,
+    mip_groups: Vec<wgpu::BindGroup>,
+    composite_group: wgpu::BindGroup,
+}
+
+pub struct Renderer {
+    pub output_format: wgpu::TextureFormat,
+    pub post: PostSettings,
+    pub stats: RenderStats,
+    globals_buf: wgpu::Buffer,
+    palette_buf: wgpu::Buffer,
+    globals_group: wgpu::BindGroup,
+    tex_bgl: wgpu::BindGroupLayout,
+    composite_bgl: wgpu::BindGroupLayout,
+    linear_sampler: wgpu::Sampler,
+    font_group: wgpu::BindGroup,
+    // pipelines
+    p_background: wgpu::RenderPipeline,
+    p_rect: wgpu::RenderPipeline,
+    p_trail: wgpu::RenderPipeline,
+    p_projectile: wgpu::RenderPipeline,
+    p_flash: wgpu::RenderPipeline,
+    p_player: wgpu::RenderPipeline,
+    p_player_ldr: wgpu::RenderPipeline,
+    p_prefilter: wgpu::RenderPipeline,
+    p_down: wgpu::RenderPipeline,
+    p_up: wgpu::RenderPipeline,
+    p_composite: wgpu::RenderPipeline,
+    p_text: wgpu::RenderPipeline,
+    // buffers
+    rect_buf: wgpu::Buffer,
+    rect_count: u32,
+    cols: ColumnBuffers,
+    player_buf: wgpu::Buffer,
+    flash_buf: wgpu::Buffer,
+    flash_cap: usize,
+    flash_scratch: Vec<FlashInst>,
+    text_buf: wgpu::Buffer,
+    text_cap: usize,
+    pub text: TextBatch,
+    targets: Targets,
+    manual_srgb: bool,
+    pub timer: Option<crate::timer::GpuTimer>,
+}
+
+fn additive() -> wgpu::BlendState {
+    let c = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::BlendState { color: c, alpha: c }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    vs: &str,
+    fs: &str,
+    buffers: &[Option<wgpu::VertexBufferLayout>],
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState { module, entry_point: Some(vs), compilation_options: Default::default(), buffers },
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn instance_layout(stride: u64, attrs: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
+    wgpu::VertexBufferLayout { array_stride: stride, step_mode: wgpu::VertexStepMode::Instance, attributes: attrs }
+}
+
+impl Renderer {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        output_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        world: &World,
+    ) -> Self {
+        let manual_srgb = !output_format.is_srgb();
+        let scene_src = concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/scene.wgsl"));
+        let post_src = concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/post.wgsl"));
+        let scene = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene"),
+            source: wgpu::ShaderSource::Wgsl(scene_src.into()),
+        });
+        let post = device
+            .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post"), source: wgpu::ShaderSource::Wgsl(post_src.into()) });
+
+        let uniform_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let samp_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let globals_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &[uniform_entry(0), uniform_entry(1)],
+        });
+        let tex_bgl = device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tex"), entries: &[tex_entry(0), samp_entry(1)] });
+        let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("composite"),
+            entries: &[tex_entry(0), samp_entry(1), tex_entry(2)],
+        });
+
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let palette = Self::build_palette(world);
+        let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("palette"),
+            contents: bytemuck::bytes_of(&palette),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("globals"),
+            layout: &globals_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: palette_buf.as_entire_binding() },
+            ],
+        });
+
+        let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scene"),
+            bind_group_layouts: &[Some(&globals_bgl)],
+            immediate_size: 0,
+        });
+        let tex_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tex"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&tex_bgl)],
+            immediate_size: 0,
+        });
+        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("composite"),
+            bind_group_layouts: &[Some(&globals_bgl), Some(&composite_bgl)],
+            immediate_size: 0,
+        });
+
+        // Projectile columns: one instance buffer per SoA column (zero-repack upload).
+        let proj_attrs = [
+            wgpu::vertex_attr_array![0 => Float32x2],
+            wgpu::vertex_attr_array![1 => Float32x2],
+            wgpu::vertex_attr_array![2 => Float32x2],
+            wgpu::vertex_attr_array![3 => Float32x2],
+        ];
+        let radius_attr = wgpu::vertex_attr_array![4 => Float32];
+        let meta_attr = wgpu::vertex_attr_array![5 => Uint32];
+        let proj_buffers = [
+            Some(instance_layout(8, &proj_attrs[0])),
+            Some(instance_layout(8, &proj_attrs[1])),
+            Some(instance_layout(8, &proj_attrs[2])),
+            Some(instance_layout(8, &proj_attrs[3])),
+            Some(instance_layout(4, &radius_attr)),
+            Some(instance_layout(4, &meta_attr)),
+        ];
+        let rect_attr = wgpu::vertex_attr_array![0 => Float32x4];
+        let player_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
+        let flash_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
+        let text_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+
+        let premul = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        let p_background =
+            make_pipeline(device, "background", &scene_layout, &scene, "vs_background", "fs_background", &[], HDR_FORMAT, None);
+        let p_rect = make_pipeline(
+            device,
+            "rect",
+            &scene_layout,
+            &scene,
+            "vs_rect",
+            "fs_rect",
+            &[Some(instance_layout(16, &rect_attr))],
+            HDR_FORMAT,
+            premul,
+        );
+        let p_trail =
+            make_pipeline(device, "trail", &scene_layout, &scene, "vs_trail", "fs_trail", &proj_buffers, HDR_FORMAT, Some(additive()));
+        let p_projectile = make_pipeline(
+            device,
+            "projectile",
+            &scene_layout,
+            &scene,
+            "vs_projectile",
+            "fs_projectile",
+            &proj_buffers,
+            HDR_FORMAT,
+            Some(additive()),
+        );
+        let p_flash = make_pipeline(
+            device,
+            "flash",
+            &scene_layout,
+            &scene,
+            "vs_flash",
+            "fs_flash",
+            &[Some(instance_layout(48, &flash_attr))],
+            HDR_FORMAT,
+            Some(additive()),
+        );
+        let p_player = make_pipeline(
+            device,
+            "player",
+            &scene_layout,
+            &scene,
+            "vs_player",
+            "fs_player",
+            &[Some(instance_layout(64, &player_attr))],
+            HDR_FORMAT,
+            premul,
+        );
+        let p_player_ldr = make_pipeline(
+            device,
+            "player_ldr",
+            &scene_layout,
+            &scene,
+            "vs_player",
+            "fs_player_ldr",
+            &[Some(instance_layout(64, &player_attr))],
+            output_format,
+            premul,
+        );
+        let p_prefilter =
+            make_pipeline(device, "bloom_prefilter", &tex_layout, &post, "vs_fullscreen", "fs_bloom_prefilter", &[], HDR_FORMAT, None);
+        let p_down = make_pipeline(device, "bloom_down", &tex_layout, &post, "vs_fullscreen", "fs_bloom_down", &[], HDR_FORMAT, None);
+        let p_up = make_pipeline(device, "bloom_up", &tex_layout, &post, "vs_fullscreen", "fs_bloom_up", &[], HDR_FORMAT, Some(additive()));
+        let p_composite =
+            make_pipeline(device, "composite", &composite_layout, &post, "vs_fullscreen", "fs_composite", &[], output_format, None);
+        let p_text = make_pipeline(
+            device,
+            "text",
+            &tex_layout,
+            &post,
+            "vs_text",
+            "fs_text",
+            &[Some(instance_layout(32, &text_attr))],
+            output_format,
+            premul,
+        );
+
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("nearest"), ..Default::default() });
+
+        // Font atlas.
+        let atlas = crate::text::build_atlas();
+        let font_tex = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("font"),
+                size: wgpu::Extent3d { width: crate::text::ATLAS_W, height: crate::text::ATLAS_H, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &atlas,
+        );
+        let font_view = font_tex.create_view(&Default::default());
+        let font_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("font"),
+            layout: &tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&font_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&nearest_sampler) },
+            ],
+        });
+
+        // Static map geometry.
+        let rects: Vec<[f32; 4]> = world.map.rects.iter().map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]).collect();
+        let rect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rects"),
+            contents: bytemuck::cast_slice(&rects),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
+        let cap = world.projectiles.capacity();
+        let col = |label: &str, stride: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: stride * cap as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let cols = ColumnBuffers {
+            pos: col("p.pos", 8),
+            prev: col("p.prev", 8),
+            vel: col("p.vel", 8),
+            anchor: col("p.anchor", 8),
+            radius: col("p.radius", 4),
+            meta: col("p.meta", 4),
+            capacity: cap,
+        };
+        let player_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("players"),
+            size: 64 * 4,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let flash_cap = 8192;
+        let flash_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("flashes"),
+            size: 48 * flash_cap as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let text_cap = 8192;
+        let text_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("text"),
+            size: 32 * text_cap as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let targets = Self::create_targets(device, &tex_bgl, &composite_bgl, &linear_sampler, width, height);
+        Self {
+            output_format,
+            post: PostSettings::default(),
+            stats: RenderStats::default(),
+            globals_buf,
+            palette_buf,
+            globals_group,
+            tex_bgl,
+            composite_bgl,
+            linear_sampler,
+            font_group,
+            p_background,
+            p_rect,
+            p_trail,
+            p_projectile,
+            p_flash,
+            p_player,
+            p_player_ldr,
+            p_prefilter,
+            p_down,
+            p_up,
+            p_composite,
+            p_text,
+            rect_buf,
+            rect_count: rects.len() as u32,
+            cols,
+            player_buf,
+            flash_buf,
+            flash_cap,
+            flash_scratch: Vec::with_capacity(flash_cap),
+            text_buf,
+            text_cap,
+            text: TextBatch::with_capacity(text_cap),
+            targets,
+            manual_srgb,
+            timer: None,
+        }
+    }
+
+    fn build_palette(world: &World) -> Palette {
+        let mut owner = [[1.0; 4]; 8];
+        for (i, c) in NeonInk::OWNERS.iter().enumerate() {
+            owner[i] = hex(*c);
+            owner[i + 4] = hex(*c);
+        }
+        let mut arch = [[0.0; 4]; MAX_ARCH];
+        for (i, a) in world.archetypes.iter().take(MAX_ARCH).enumerate() {
+            arch[i] = [a.trail, a.glow, a.radius, 0.0];
+        }
+        Palette {
+            owner,
+            arch,
+            map_fill: hex(NeonInk::MAP_FILL),
+            map_rim: scale(hex(NeonInk::MAP_RIM), 1.6),
+            outline: hex(NeonInk::OUTLINE),
+            bg_a: hex(NeonInk::BG_CENTER),
+            bg_b: hex(NeonInk::BG_EDGE),
+        }
+    }
+
+    /// Re-upload archetype visual traits (call after cards change archetypes).
+    pub fn refresh_palette(&self, queue: &wgpu::Queue, world: &World) {
+        queue.write_buffer(&self.palette_buf, 0, bytemuck::bytes_of(&Self::build_palette(world)));
+    }
+
+    fn create_targets(
+        device: &wgpu::Device,
+        tex_bgl: &wgpu::BindGroupLayout,
+        composite_bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+    ) -> Targets {
+        let (width, height) = (width.max(1), height.max(1));
+        let tex = |label: &str, w: u32, h: u32| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: HDR_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let hdr_view = tex("hdr", width, height);
+        let mut bloom_views = Vec::new();
+        let mut bloom_sizes = Vec::new();
+        let (mut w, mut h) = (width / 2, height / 2);
+        for i in 0..BLOOM_MIPS {
+            bloom_views.push(tex(&format!("bloom{i}"), w, h));
+            bloom_sizes.push((w.max(1), h.max(1)));
+            w /= 2;
+            h /= 2;
+        }
+        let group = |view: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("src"),
+                layout: tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                ],
+            })
+        };
+        let hdr_group = group(&hdr_view);
+        let mip_groups = bloom_views.iter().map(group).collect();
+        let composite_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite"),
+            layout: composite_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hdr_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&bloom_views[0]) },
+            ],
+        });
+        Targets { width, height, hdr_view, bloom_views, bloom_sizes, hdr_group, mip_groups, composite_group }
+    }
+
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        if width == self.targets.width && height == self.targets.height {
+            return;
+        }
+        self.targets = Self::create_targets(device, &self.tex_bgl, &self.composite_bgl, &self.linear_sampler, width, height);
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.targets.width, self.targets.height)
+    }
+
+    /// World -> clip transform that fits the arena into the viewport.
+    fn camera(&self, world: &World) -> ([f32; 4], f32) {
+        let (w, h) = (self.targets.width as f32, self.targets.height as f32);
+        let size = world.map.size;
+        let ppm = (w / size.x).min(h / size.y);
+        let centre = size * 0.5;
+        let sx = 2.0 * ppm / w;
+        let sy = 2.0 * ppm / h;
+        ([sx, sy, -centre.x * sx, -centre.y * sy], ppm)
+    }
+
+    /// Record a full frame into `encoder`, targeting `output` (must have `output_format`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        world: &World,
+        vis: &Visuals,
+        alpha: f32,
+    ) {
+        let _ = device;
+        let (view, ppm) = self.camera(world);
+        let (w, h) = (self.targets.width as f32, self.targets.height as f32);
+        let p = &self.post;
+        let dens = Self::density(world.projectiles.len());
+        let globals = Globals {
+            view,
+            screen: [w, h, 1.0 / w, 1.0 / h],
+            t: [vis.time, alpha, ppm, dens],
+            // Cosmetic auto-exposure: bloom and exposure back off as the arena fills.
+            post: [p.chromatic_aberration, p.bloom_intensity * (0.25 + 0.75 * dens), p.exposure * (0.7 + 0.3 * dens), p.grain],
+            post2: [p.vignette, p.bloom_threshold, p.bloom_knee, if self.manual_srgb { 1.0 } else { 0.0 }],
+        };
+        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        let mut upload = std::mem::size_of::<Globals>() as u64;
+
+        // Projectile columns: raw memcpy of the sim's SoA columns.
+        let pool = &world.projectiles;
+        let n = pool.len().min(self.cols.capacity);
+        if n > 0 {
+            let c = &self.cols;
+            queue.write_buffer(&c.pos, 0, bytemuck::cast_slice(&pool.pos[..n]));
+            queue.write_buffer(&c.prev, 0, bytemuck::cast_slice(&pool.prev[..n]));
+            queue.write_buffer(&c.vel, 0, bytemuck::cast_slice(&pool.vel[..n]));
+            queue.write_buffer(&c.anchor, 0, bytemuck::cast_slice(&pool.anchor[..n]));
+            queue.write_buffer(&c.radius, 0, bytemuck::cast_slice(&pool.radius[..n]));
+            queue.write_buffer(&c.meta, 0, bytemuck::cast_slice(&pool.meta[..n]));
+            upload += n as u64 * 40;
+        }
+
+        // Players.
+        let mut players = [PlayerInst::zeroed(); 4];
+        let mut np = 0;
+        for pl in world.players.iter().take(4) {
+            if !pl.alive {
+                continue;
+            }
+            let a = &vis.players[pl.index as usize & 3];
+            let pos = pl.prev.lerp(pl.pos, alpha);
+            let sc = a.scale();
+            let col = hex(NeonInk::OWNERS[pl.index as usize & 3]);
+            let block_cd = (pl.block_cooldown / ss_sim::player::BLOCK_COOLDOWN).clamp(0.0, 1.0);
+            players[np] = PlayerInst {
+                a: [pos.x, pos.y, sc.x, sc.y],
+                b: [pl.aim.x, pl.aim.y, a.lean, a.recoil],
+                c: [col[0], col[1], col[2], a.hit_flash],
+                d: [(pl.hp / pl.max_hp).clamp(0.0, 1.0), a.shield, a.blink, block_cd],
+            };
+            np += 1;
+        }
+        if np > 0 {
+            queue.write_buffer(&self.player_buf, 0, bytemuck::cast_slice(&players[..np]));
+            upload += np as u64 * 64;
+        }
+
+        // Flashes.
+        self.flash_scratch.clear();
+        for f in vis.flashes.iter().take(self.flash_cap) {
+            self.flash_scratch.push(FlashInst {
+                a: [f.pos.x, f.pos.y, f.radius, (f.age / f.life).clamp(0.0, 1.0)],
+                b: [f.color[0], f.color[1], f.color[2], f.kind as f32],
+                c: [f.dir.x, f.dir.y, f.intensity, f.seed],
+            });
+        }
+        let nf = self.flash_scratch.len();
+        if nf > 0 {
+            queue.write_buffer(&self.flash_buf, 0, bytemuck::cast_slice(&self.flash_scratch));
+            upload += nf as u64 * 48;
+        }
+
+        // Text.
+        let nt = self.text.len().min(self.text_cap);
+        if nt > 0 {
+            queue.write_buffer(&self.text_buf, 0, bytemuck::cast_slice(&self.text.instances()[..nt]));
+            upload += nt as u64 * 32;
+        }
+
+        let mut draws = 0u32;
+        // ---- HDR scene pass.
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.hdr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: None,
+                }),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_bind_group(0, &self.globals_group, &[]);
+            rp.set_pipeline(&self.p_background);
+            rp.draw(0..3, 0..1);
+            rp.set_pipeline(&self.p_rect);
+            rp.set_vertex_buffer(0, self.rect_buf.slice(..));
+            rp.draw(0..6, 0..self.rect_count);
+            draws += 2;
+            if n > 0 {
+                let c = &self.cols;
+                let bytes8 = n as u64 * 8;
+                let bytes4 = n as u64 * 4;
+                rp.set_vertex_buffer(0, c.pos.slice(..bytes8));
+                rp.set_vertex_buffer(1, c.prev.slice(..bytes8));
+                rp.set_vertex_buffer(2, c.vel.slice(..bytes8));
+                rp.set_vertex_buffer(3, c.anchor.slice(..bytes8));
+                rp.set_vertex_buffer(4, c.radius.slice(..bytes4));
+                rp.set_vertex_buffer(5, c.meta.slice(..bytes4));
+                rp.set_pipeline(&self.p_trail);
+                rp.draw(0..6, 0..n as u32);
+                rp.set_pipeline(&self.p_projectile);
+                rp.draw(0..6, 0..n as u32);
+                draws += 2;
+            }
+            if nf > 0 {
+                rp.set_pipeline(&self.p_flash);
+                rp.set_vertex_buffer(0, self.flash_buf.slice(..nf as u64 * 48));
+                rp.draw(0..6, 0..nf as u32);
+                draws += 1;
+            }
+            if np > 0 {
+                rp.set_pipeline(&self.p_player);
+                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
+                rp.draw(0..6, 0..np as u32);
+                draws += 1;
+            }
+        }
+
+        // ---- Bloom: prefilter into mip0, downsample chain, then upsample-add back.
+        let t = &self.targets;
+        let fullscreen_pass = |encoder: &mut wgpu::CommandEncoder,
+                               label: &str,
+                               target: &wgpu::TextureView,
+                               load: wgpu::LoadOp<wgpu::Color>,
+                               pipeline: &wgpu::RenderPipeline,
+                               src: &wgpu::BindGroup| {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_pipeline(pipeline);
+            rp.set_bind_group(0, &self.globals_group, &[]);
+            rp.set_bind_group(1, src, &[]);
+            rp.draw(0..3, 0..1);
+        };
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        fullscreen_pass(encoder, "bloom_prefilter", &t.bloom_views[0], clear, &self.p_prefilter, &t.hdr_group);
+        for i in 1..BLOOM_MIPS {
+            fullscreen_pass(encoder, "bloom_down", &t.bloom_views[i], clear, &self.p_down, &t.mip_groups[i - 1]);
+        }
+        for i in (0..BLOOM_MIPS - 1).rev() {
+            fullscreen_pass(encoder, "bloom_up", &t.bloom_views[i], wgpu::LoadOp::Load, &self.p_up, &t.mip_groups[i + 1]);
+        }
+        draws += (BLOOM_MIPS * 2 - 1) as u32;
+        let _ = &t.bloom_sizes;
+
+        // ---- Composite + overlay into the output.
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: output,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.timer.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                    query_set: &t.set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(1),
+                }),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_bind_group(0, &self.globals_group, &[]);
+            rp.set_pipeline(&self.p_composite);
+            rp.set_bind_group(1, &t.composite_group, &[]);
+            rp.draw(0..3, 0..1);
+            draws += 1;
+            if np > 0 {
+                rp.set_pipeline(&self.p_player_ldr);
+                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
+                rp.draw(0..6, 0..np as u32);
+                draws += 1;
+            }
+            if nt > 0 {
+                rp.set_pipeline(&self.p_text);
+                rp.set_bind_group(1, &self.font_group, &[]);
+                rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * 32));
+                rp.draw(0..6, 0..nt as u32);
+                draws += 1;
+            }
+        }
+        if let Some(timer) = self.timer.as_mut() {
+            timer.resolve(encoder);
+        }
+        self.stats = RenderStats { projectiles: n as u32, flashes: nf as u32, draw_calls: draws, upload_bytes: upload };
+    }
+
+    /// Screen-density factor in (0, 1]: 1 when sparse, shrinking as the arena
+    /// fills. Drives halo size/brightness so chaos stays readable (and cheap).
+    pub fn density(n: usize) -> f32 {
+        (2500.0 / n.max(1) as f32).sqrt().clamp(0.12, 1.0)
+    }
+
+    /// Pixels -> world units (mouse aiming).
+    pub fn screen_to_world(&self, world: &World, px: Vec2) -> Vec2 {
+        let (v, _) = self.camera(world);
+        let clip = Vec2::new(px.x / self.targets.width as f32 * 2.0 - 1.0, 1.0 - px.y / self.targets.height as f32 * 2.0);
+        Vec2::new((clip.x - v[2]) / v[0], (clip.y - v[3]) / v[1])
+    }
+
+    /// World units -> pixels (for placing UI over world positions).
+    pub fn world_to_screen(&self, world: &World, p: Vec2) -> Vec2 {
+        let (v, _) = self.camera(world);
+        let clip = Vec2::new(p.x * v[0] + v[2], p.y * v[1] + v[3]);
+        Vec2::new((clip.x * 0.5 + 0.5) * self.targets.width as f32, (0.5 - clip.y * 0.5) * self.targets.height as f32)
+    }
+}
