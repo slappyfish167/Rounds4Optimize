@@ -36,6 +36,7 @@ cargo test --workspace --release            # unit + determinism + zero-alloc + 
 cargo bench -p ss_sim                       # criterion: tick @ 10k/50k/250k, spatial hash, checksum
 cargo run --release -p ss_sim --example stress -- 50000 250000   # headless sim timings
 cargo run --release -p ss_sim --example duel                     # bot-vs-bot gameplay sanity check
+cargo run --release -p ss_sim --features profile --example profile   # per-phase tick breakdown
 ```
 
 ## Workspace
@@ -58,10 +59,10 @@ To check them, run `--stress 50000 --novsync` and read the overlay's `gpu` line,
 
 | Scenario | Target | Measured |
 |---|---|---|
-| 50,000 projectiles: bounce + homing + player hits, per tick | ≤ 4 ms | **1.29 ms** |
-| 10,000 projectiles, per tick | – | 0.37 ms |
-| 250,000 projectiles, per tick | must sustain ≥ 60 FPS | **5.98 ms** (real-time at 120 Hz needs ≤ 8.3 ms) |
-| Pathological: 2 guns × 10,000 bullets/shot, no cooldown, emitter asking for 1M, pool cap 50k | no crash, no hang, no frame > 33 ms | 600 ticks, **worst 4.0 ms**, avg ≈ 1.1 ms; 132M spawn requests rejected by budget, total damage conserved |
+| 50,000 projectiles: bounce + homing + player hits, per tick | ≤ 4 ms | **0.69 ms** (was 1.29) |
+| 10,000 projectiles, per tick | – | 0.25 ms (was 0.37) |
+| 250,000 projectiles, per tick | must sustain ≥ 60 FPS | **2.99 ms** (was 5.98; real-time at 120 Hz needs ≤ 8.3 ms) |
+| Pathological: 2 guns × 10,000 bullets/shot, no cooldown, emitter asking for 1M, pool cap 50k | no crash, no hang, no frame > 33 ms | 600 ticks, **worst 4.0 ms**, avg ≈ 1 ms; 132M spawn requests rejected by budget, total damage conserved |
 | Heap allocations per tick in steady state (1 and 4 threads) | 0 | **0** (counting allocator test) |
 | Determinism: per-tick checksums, 1 thread vs 4 threads, 20k projectiles | identical | **identical** |
 
@@ -91,9 +92,28 @@ GPU trails anchored at the last bounce, impact/hit/block/kill flashes, stress sc
 - **Damage-conserving spawn budget** (part of M4's degradation). When a shot doesn't fit, an evenly spread subset spawns, carrying the shot's full damage.
   Spawn work is O(spawned), never O(requested). This took the pathological case from ~7.7 ms to ~1.1 ms per tick.
 
+### Optimization pass: where the time went and what changed
+
+Profiled first (`cargo run --release -p ss_sim --features profile --example profile`), then changed what the profile showed.
+
+| Finding | Action | Result |
+|---|---|---|
+| Integrate is 60–68% of the tick and already scales ~3.4× on 4 threads. More threads won't help; **per-bullet cost** is the problem (67 ns single-thread, ~7 ns of real work) | Rewrote the pass: no bounds checks, `prev`/`flags` written in-pass, divisions and sqrts removed from the common path, homing runs every 2nd tick (staggered, 2× rate) with 1 sqrt instead of 2 | 67 → 36 ns/bullet |
+| Spatial hash was 25–29% of the tick, **single-threaded**, and only existed to test bullets against 2–4 players | Fused the player-hit test and the bot's threat counting into the parallel integrate pass. The hash is gone from the tick; `SpatialHash` stays in the crate for M4's merge degradation | −25% |
+| Flag scan and hit resolution were serial | One scan that skips 8 zero flags at a time, resolved in ascending bullet order (deterministic) | 6% → 4% |
+| Per-bullet `alive`/`owner` branches in the target loops | Per-owner enemy lists built once per tick | −12% |
+| Render re-uploaded 10 MB of columns every frame even without a new sim tick | Bullets are interpolated on the GPU, so frames with no new tick skip the upload | saves up to 50% of uploads at 240 Hz |
+
+**Net: 50k 1.29 → 0.69 ms/tick (−47%), 250k 5.98 → 2.99 ms/tick (−51%).** Determinism (1 vs 4 threads), zero allocation and every other test still pass.
+
+**What I decided *not* to do, and why**
+- **GPU-simulate the bullets.** The sim must be bit-identical across machines for rollback netcode, and GPUs don't guarantee that across vendors. Hit results would also have to be read back, adding frame latency. The GPU is for cosmetic work: particles, trails, bloom (M3).
+- **More threads.** Already at ~85% scaling efficiency, and what remains is 95% inside one parallel loop.
+- **Wider SIMD** (`-C target-cpu=x86-64-v3`): measured, no change. The loop is scalar and branchy. Real SIMD needs a structure-of-scalar-columns rewrite, worth it only if a profile on target hardware says integrate is still the bottleneck.
+
 ### Known gaps / next
 
 - M3: compute-shader particles, decals, distortion, 2D lights, hit-stop, screen shake, VFX budget scaler, quality presets.
-- The spatial-hash rebuild (0.30 ms at 50k) and the checksum (0.8 ms at 50k; tests/netplay only) are single-threaded. They're the next CPU optimisation targets.
-- L2 degradation (merging co-located projectiles) arrives with the effect system in M4.
+- The checksum (0.8 ms at 50k; tests and netplay only) is single-threaded.
+- L2 degradation (merging co-located projectiles) arrives with the effect system in M4. At very high counts, reducing the *number* of bullets beats any per-bullet speedup.
 - GPU performance targets are unverified until run on real hardware (see above).

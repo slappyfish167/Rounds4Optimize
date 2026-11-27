@@ -9,6 +9,10 @@ glam.workspace = true
 rayon.workspace = true
 bytemuck.workspace = true
 
+[features]
+# Per-phase wall-clock timers for profiling. Off by default; never affects sim state.
+profile = []
+
 [dev-dependencies]
 rayon.workspace = true
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
@@ -19,3 +23,13 @@ harness = false
 
 [[example]]
 name = "stress"
+
+[[example]]
+name = "profile"
+required-features = ["profile"]
+
+[[example]]
+name = "profile_variants"
+
+[[example]]
+name = "cg"

@@ -8,9 +8,8 @@ use ss_core::time::DT;
 
 use crate::events::{EventKind, EventQueue, SimEvent, VisualKind, VisualQueue};
 use crate::map::Map;
-use crate::player::{PLAYER_HIT_RADIUS, Player, PlayerInput};
-use crate::projectile::{HomingTarget, ProjectileArchetype, ProjectilePool, flag, meta_depth, meta_owner};
-use crate::spatial::SpatialHash;
+use crate::player::{Player, PlayerInput};
+use crate::projectile::{MAX_TARGETS, ProjectileArchetype, ProjectilePool, Target, flag, meta_arch, meta_depth, meta_owner};
 
 /// Hard limits. Data-driven later (budgets.ron), see ARCHITECTURE.md §3.
 #[derive(Clone, Debug)]
@@ -71,14 +70,21 @@ impl Default for SimConfig {
     }
 }
 
+/// Accumulated nanoseconds per tick phase (only filled with the `profile` feature).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhaseTimes {
+    pub names: [&'static str; 8],
+    pub ns: [u64; 8],
+}
+
 pub struct World {
+    pub phases: PhaseTimes,
     pub tick: u64,
     pub map: Map,
     pub gravity: f32,
     pub players: Vec<Player>,
     pub archetypes: Vec<ProjectileArchetype>,
     pub projectiles: ProjectilePool,
-    pub spatial: SpatialHash,
     pub events: EventQueue,
     pub visuals: VisualQueue,
     pub budgets: Budgets,
@@ -88,8 +94,27 @@ pub struct World {
     pub stats: TickStats,
     rng: Pcg32,
     dead: Vec<u32>,
-    targets: Vec<HomingTarget>,
-    max_radius: f32,
+    targets: Vec<Target>,
+    /// Indices of projectiles with any flag set this tick (ascending).
+    flagged: Vec<u32>,
+    /// Per player: enemy bullets within `THREAT_RADIUS` and heading at them (bot blocking).
+    pub threats: [u32; MAX_TARGETS],
+}
+
+#[cfg(feature = "profile")]
+macro_rules! phase {
+    ($self:ident, $i:expr, $body:block) => {{
+        let t0 = std::time::Instant::now();
+        let r = $body;
+        $self.phases.ns[$i] += t0.elapsed().as_nanos() as u64;
+        r
+    }};
+}
+#[cfg(not(feature = "profile"))]
+macro_rules! phase {
+    ($self:ident, $i:expr, $body:block) => {
+        $body
+    };
 }
 
 pub const ARCH_BASIC: u16 = 0;
@@ -103,10 +128,12 @@ impl World {
         let players = (0..cfg.players.min(4)).map(|i| Player::new(i, map.spawns[i as usize])).collect::<Vec<_>>();
         let archetypes = vec![ProjectileArchetype::basic(), ProjectileArchetype::chaos()];
         let cap = cfg.budgets.max_projectiles;
-        let max_radius = archetypes.iter().map(|a| a.radius).fold(0.0, f32::max);
         Self {
+            phases: PhaseTimes {
+                names: ["players+spawn", "integrate", "flag scan", "apply flags", "despawn", "round", "-", "-"],
+                ns: [0; 8],
+            },
             tick: 0,
-            spatial: SpatialHash::new(map.size, 1.0, cap),
             gravity: 38.0,
             projectiles: ProjectilePool::with_capacity(cap),
             events: EventQueue::with_capacity(cfg.budgets.events_per_tick),
@@ -122,7 +149,8 @@ impl World {
             players,
             archetypes,
             map,
-            max_radius,
+            flagged: Vec::with_capacity(cap),
+            threats: [0; MAX_TARGETS],
         }
     }
 
@@ -131,86 +159,83 @@ impl World {
         self.tick += 1;
         self.stats = TickStats::default();
         self.events.clear();
-        self.projectiles.begin_tick();
         let tick = self.tick;
 
         // 1. Players.
-        let fighting = matches!(self.phase, RoundPhase::Fighting);
-        for i in 0..self.players.len() {
-            let input = if fighting { inputs.get(i).copied().unwrap_or_default() } else { PlayerInput::default() };
-            let p = &mut self.players[i];
-            p.prev = p.pos;
-            if !p.alive {
-                continue;
-            }
-            let out = p.step(input, &self.map, self.gravity);
-            let (pos, owner) = (p.pos, p.index);
-            if let Some(speed) = out.landed
-                && speed > 4.0
-            {
-                self.visuals.push(tick, VisualKind::Land, owner, pos, Vec2::NEG_Y, speed);
-            }
-            if out.jumped || out.wall_jumped {
-                self.visuals.push(tick, VisualKind::Jump, owner, pos, Vec2::Y, 1.0);
-            }
-            if out.fire {
-                self.fire(i);
-            }
-        }
-
-        // 2. Stress emitter.
-        if let Some(stress) = self.stress.clone() {
-            self.stress_spawn(&stress);
-        }
-
-        // 3. Integrate + map collision (parallel).
-        self.targets.clear();
-        for p in &self.players {
-            self.targets.push(HomingTarget { pos: p.pos, owner: p.index, alive: p.alive });
-        }
-        self.projectiles.integrate(&self.archetypes, &self.map, &self.targets, self.gravity);
-
-        // 4. Collect bounce/despawn flags (sequential, ascending: deterministic).
-        self.dead.clear();
-        let pool = &self.projectiles;
-        for i in 0..pool.len() {
-            let f = pool.flags[i];
-            if f == 0 {
-                continue;
-            }
-            let owner = meta_owner(pool.meta[i]);
-            if f & flag::BOUNCED != 0 {
-                self.stats.bounces += 1;
-                self.events.push(SimEvent {
-                    kind: EventKind::Bounce,
-                    depth: meta_depth(pool.meta[i]),
-                    source: pool.id[i],
-                    target: u32::MAX,
-                    pos: pool.pos[i],
-                    value: 0.0,
-                });
-                self.visuals.push(tick, VisualKind::Impact, owner, pool.anchor[i], pool.vel[i], pool.radius[i]);
-            }
-            if f & flag::DEAD != 0 {
-                if f & (flag::FIZZLED | flag::EXPIRED) != 0 {
-                    self.visuals.push(tick, VisualKind::Fizzle, owner, pool.pos[i], pool.vel[i], pool.radius[i]);
+        phase!(self, 0, {
+            let fighting = matches!(self.phase, RoundPhase::Fighting);
+            for i in 0..self.players.len() {
+                let input = if fighting { inputs.get(i).copied().unwrap_or_default() } else { PlayerInput::default() };
+                let p = &mut self.players[i];
+                p.prev = p.pos;
+                if !p.alive {
+                    continue;
                 }
-                self.dead.push(i as u32);
+                let out = p.step(input, &self.map, self.gravity);
+                let (pos, owner) = (p.pos, p.index);
+                if let Some(speed) = out.landed
+                    && speed > 4.0
+                {
+                    self.visuals.push(tick, VisualKind::Land, owner, pos, Vec2::NEG_Y, speed);
+                }
+                if out.jumped || out.wall_jumped {
+                    self.visuals.push(tick, VisualKind::Jump, owner, pos, Vec2::Y, 1.0);
+                }
+                if out.fire {
+                    self.fire(i);
+                }
             }
-        }
 
-        // 5. Spatial hash + projectile vs player hits.
-        let pool = &self.projectiles;
-        self.spatial.build(&pool.pos, |i| pool.flags[i] & flag::DEAD != 0);
-        self.resolve_hits();
+            // 2. Stress emitter.
+            if let Some(stress) = self.stress.clone() {
+                self.stress_spawn(&stress);
+            }
+        });
+
+        // 3. Integrate + map collision + player hits + threat counts, one parallel pass.
+        phase!(self, 1, {
+            self.targets.clear();
+            for p in &self.players {
+                self.targets.push(Target { pos: p.pos, owner: p.index, alive: p.alive });
+            }
+            self.threats = self.projectiles.integrate(&self.archetypes, &self.map, &self.targets, self.gravity, tick as u32);
+        });
+
+        // 4. Find flagged projectiles. Most bullets have no flag, so test 8 at a time.
+        phase!(self, 2, {
+            self.flagged.clear();
+            let flags = &self.projectiles.flags;
+            let (words, rest) = flags.as_chunks::<8>();
+            for (w, c) in words.iter().enumerate() {
+                if u64::from_ne_bytes(*c) == 0 {
+                    continue;
+                }
+                for (k, &f) in c.iter().enumerate() {
+                    if f != 0 {
+                        self.flagged.push((w * 8 + k) as u32);
+                    }
+                }
+            }
+            let tail = words.len() * 8;
+            for (k, &f) in rest.iter().enumerate() {
+                if f != 0 {
+                    self.flagged.push((tail + k) as u32);
+                }
+            }
+        });
+
+        // 5. Apply bounces, hits and despawns in ascending projectile order (deterministic).
+        phase!(self, 3, {
+            self.apply_flags();
+        });
 
         // 6. Despawn: swap-remove in descending index order.
-        self.dead.sort_unstable();
-        self.dead.dedup();
-        self.stats.despawned = self.dead.len() as u32;
-        for k in (0..self.dead.len()).rev() {
-            self.projectiles.swap_remove(self.dead[k] as usize);
-        }
+        phase!(self, 4, {
+            self.stats.despawned = self.dead.len() as u32;
+            for k in (0..self.dead.len()).rev() {
+                self.projectiles.swap_remove(self.dead[k] as usize);
+            }
+        });
 
         // 7. Round flow.
         self.update_round();
@@ -287,88 +312,87 @@ impl World {
         }
     }
 
-    fn resolve_hits(&mut self) {
+    fn apply_flags(&mut self) {
         let invulnerable = self.stress.as_ref().is_some_and(|s| s.invulnerable);
-        let reach = PLAYER_HIT_RADIUS + self.max_radius;
-        for pi in 0..self.players.len() {
-            if !self.players[pi].alive {
-                continue;
+        let tick = self.tick;
+        let np = self.players.len().min(MAX_TARGETS);
+        let mut damage = [0.0f32; MAX_TARGETS];
+        let mut knock = [Vec2::ZERO; MAX_TARGETS];
+        let blocking: [bool; MAX_TARGETS] = std::array::from_fn(|i| i < np && self.players[i].blocking());
+        self.dead.clear();
+        let pool = &self.projectiles;
+        for &iu in &self.flagged {
+            let i = iu as usize;
+            let f = pool.flags[i];
+            let m = pool.meta[i];
+            let owner = meta_owner(m);
+            if f & flag::BOUNCED != 0 {
+                self.stats.bounces += 1;
+                self.events.push(SimEvent {
+                    kind: EventKind::Bounce,
+                    depth: meta_depth(m),
+                    source: pool.id[i],
+                    target: u32::MAX,
+                    pos: pool.pos[i],
+                    value: 0.0,
+                });
+                self.visuals.push(tick, VisualKind::Impact, owner, pool.anchor[i], pool.vel[i], pool.radius[i]);
             }
-            let ppos = self.players[pi].pos;
-            let pidx = self.players[pi].index;
-            let blocking = self.players[pi].blocking();
-            let pool = &mut self.projectiles;
-            let events = &mut self.events;
-            let visuals = &mut self.visuals;
-            let dead = &mut self.dead;
-            let stats = &mut self.stats;
-            let archs = &self.archetypes;
-            let tick = self.tick;
-            let mut damage = 0.0f32;
-            let mut knock = Vec2::ZERO;
-            let lo = ppos - Vec2::splat(reach);
-            let hi = ppos + Vec2::splat(reach);
-            self.spatial.for_each_in(lo, hi, |i| {
-                let i = i as usize;
-                if pool.flags[i] & flag::DEAD != 0 {
-                    return;
-                }
-                let m = pool.meta[i];
-                let owner = meta_owner(m);
-                if owner == pidx {
-                    return;
-                }
-                let d = pool.pos[i] - ppos;
-                let rr = PLAYER_HIT_RADIUS + pool.radius[i];
-                if d.x * d.x + d.y * d.y >= rr * rr {
-                    return;
-                }
-                pool.flags[i] |= flag::DEAD;
-                dead.push(i as u32);
-                let a = &archs[crate::projectile::meta_arch(m) as usize];
+            if f & flag::HIT_MASK != 0 {
+                let pi = ((f & flag::HIT_MASK) >> flag::HIT_SHIFT).trailing_zeros() as usize;
+                let a = &self.archetypes[meta_arch(m) as usize];
                 let dir = dmath::normalize_or(pool.vel[i], Vec2::X);
-                if blocking {
-                    stats.blocks += 1;
-                    events.push(SimEvent {
+                if blocking[pi] {
+                    self.stats.blocks += 1;
+                    self.events.push(SimEvent {
                         kind: EventKind::Block,
                         depth: meta_depth(m),
                         source: pool.id[i],
-                        target: pidx as u32,
+                        target: pi as u32,
                         pos: pool.pos[i],
                         value: 0.0,
                     });
-                    visuals.push(tick, VisualKind::Block, pidx, pool.pos[i], -dir, pool.damage[i]);
+                    self.visuals.push(tick, VisualKind::Block, pi as u8, pool.pos[i], -dir, pool.damage[i]);
                 } else {
-                    stats.hits += 1;
-                    damage += pool.damage[i];
-                    knock += dir * a.knockback;
-                    events.push(SimEvent {
+                    self.stats.hits += 1;
+                    damage[pi] += pool.damage[i];
+                    knock[pi] += dir * a.knockback;
+                    self.events.push(SimEvent {
                         kind: EventKind::Hit,
                         depth: meta_depth(m),
                         source: pool.id[i],
-                        target: pidx as u32,
+                        target: pi as u32,
                         pos: pool.pos[i],
                         value: pool.damage[i],
                     });
-                    visuals.push(tick, VisualKind::Hit, owner, pool.pos[i], dir, pool.damage[i]);
+                    self.visuals.push(tick, VisualKind::Hit, owner, pool.pos[i], dir, pool.damage[i]);
                 }
-            });
+            }
+            if f & flag::DEAD != 0 {
+                if f & (flag::FIZZLED | flag::EXPIRED) != 0 {
+                    self.visuals.push(tick, VisualKind::Fizzle, owner, pool.pos[i], pool.vel[i], pool.radius[i]);
+                }
+                self.dead.push(iu);
+            }
+        }
+        for pi in 0..np {
             let p = &mut self.players[pi];
-            p.vel += knock;
-            if !invulnerable && damage > 0.0 {
-                p.hp -= damage;
+            p.vel += knock[pi];
+            if !invulnerable && damage[pi] > 0.0 {
+                p.hp -= damage[pi];
                 if p.hp <= 0.0 {
                     p.hp = 0.0;
                     p.alive = false;
+                    let pidx = p.index;
                     self.events.push(SimEvent {
                         kind: EventKind::Kill,
                         depth: 0,
                         source: u32::MAX,
                         target: pidx as u32,
                         pos: p.pos,
-                        value: damage,
+                        value: damage[pi],
                     });
-                    self.visuals.push(self.tick, VisualKind::Kill, pidx, p.pos, knock, damage);
+                    self.visuals.push(tick, VisualKind::Kill, pidx, p.pos, knock[pi], damage[pi]);
                 }
             }
         }

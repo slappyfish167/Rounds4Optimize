@@ -151,6 +151,8 @@ pub struct Renderer {
     targets: Targets,
     manual_srgb: bool,
     pub timer: Option<crate::timer::GpuTimer>,
+    /// Sim tick whose projectile columns are currently on the GPU.
+    uploaded_tick: Option<(u64, usize)>,
 }
 
 fn additive() -> wgpu::BlendState {
@@ -506,6 +508,7 @@ impl Renderer {
             targets,
             manual_srgb,
             timer: None,
+            uploaded_tick: None,
         }
     }
 
@@ -645,7 +648,11 @@ impl Renderer {
         // Projectile columns: raw memcpy of the sim's SoA columns.
         let pool = &world.projectiles;
         let n = pool.len().min(self.cols.capacity);
-        if n > 0 {
+        // Bullets are interpolated on the GPU from (prev, pos), so the columns only
+        // change when the sim ticked. Frames without a new tick skip the upload.
+        let fresh = self.uploaded_tick != Some((world.tick, n));
+        if n > 0 && fresh {
+            self.uploaded_tick = Some((world.tick, n));
             let c = &self.cols;
             queue.write_buffer(&c.pos, 0, bytemuck::cast_slice(&pool.pos[..n]));
             queue.write_buffer(&c.prev, 0, bytemuck::cast_slice(&pool.prev[..n]));

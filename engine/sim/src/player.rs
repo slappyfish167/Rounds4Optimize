@@ -84,7 +84,7 @@ impl Default for Gun {
 }
 
 pub const PLAYER_HALF: Vec2 = Vec2::new(0.45, 0.45);
-pub const PLAYER_HIT_RADIUS: f32 = 0.5;
+pub const PLAYER_HIT_RADIUS: f32 = crate::projectile::HIT_RADIUS;
 pub const BLOCK_DURATION: f32 = 0.25;
 pub const BLOCK_COOLDOWN: f32 = 3.0;
 

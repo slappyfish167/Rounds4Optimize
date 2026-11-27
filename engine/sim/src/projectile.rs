@@ -19,6 +19,9 @@ pub mod flag {
     /// Died by hitting a wall with no bounces left.
     pub const FIZZLED: u8 = 4;
     pub const EXPIRED: u8 = 8;
+    /// Bits 4..8: the bullet hit player `i` (bit `HIT_SHIFT + i`). Players <= 4.
+    pub const HIT_SHIFT: u32 = 4;
+    pub const HIT_MASK: u8 = 0xF0;
 }
 
 /// Shared behaviour/visual description for a family of projectiles.
@@ -103,13 +106,26 @@ pub const fn meta_depth(m: u32) -> u8 {
     (m >> 24) as u8
 }
 
-/// What integration needs to know about players (for homing).
+/// What integration needs to know about players: homing, hit tests, threat counts.
+/// The target's index in the slice is its player index.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct HomingTarget {
+pub struct Target {
     pub pos: Vec2,
     pub owner: u8,
     pub alive: bool,
 }
+
+/// Player body radius used for bullet hits.
+pub const HIT_RADIUS: f32 = 0.5;
+/// A bullet closer than this and heading at a player counts as a "threat" (bot blocking).
+pub const THREAT_RADIUS: f32 = 2.0;
+/// Homing steering runs every `HOMING_PERIOD` ticks per bullet (staggered by index), at a
+/// proportionally higher rate. At 120 Hz this is imperceptible and halves the cost.
+pub const HOMING_PERIOD: u32 = 2;
+pub const MAX_TARGETS: usize = 4;
+/// Owner ids are masked to 3 bits (palette size).
+pub const MAX_OWNERS: usize = 8;
+const CHUNK: usize = 2048;
 
 pub struct ProjectilePool {
     cap: usize,
@@ -129,6 +145,8 @@ pub struct ProjectilePool {
     // cold
     pub meta: Vec<u32>,
     pub id: Vec<u32>,
+    /// Per-chunk threat counters, preallocated so integrate never allocates.
+    chunk_threats: Vec<[u32; MAX_TARGETS]>,
 }
 
 macro_rules! for_each_column {
@@ -165,6 +183,7 @@ impl ProjectilePool {
             flags: Vec::with_capacity(cap),
             meta: Vec::with_capacity(cap),
             id: Vec::with_capacity(cap),
+            chunk_threats: Vec::with_capacity(cap / CHUNK + 2),
         }
     }
 
@@ -221,58 +240,101 @@ impl ProjectilePool {
         for_each_column!(self, swap_remove, i);
     }
 
-    /// Start-of-tick bookkeeping: remember positions for interpolation, reset flags.
-    pub fn begin_tick(&mut self) {
-        self.prev.copy_from_slice(&self.pos);
-        self.flags.iter_mut().for_each(|f| *f = 0);
-    }
-
-    /// Integrate motion, steer homing bullets, collide/bounce against the map.
-    /// Sets `flag::BOUNCED`/`flag::DEAD` etc. in the `flags` column.
-    pub fn integrate(&mut self, archetypes: &[ProjectileArchetype], map: &Map, targets: &[HomingTarget], gravity: f32) {
-        const CHUNK: usize = 2048;
+    /// Integrate motion, steer homing bullets, collide/bounce against the map and
+    /// test against players, all in one parallel pass over the columns.
+    ///
+    /// Also records `prev` (render interpolation) and rewrites `flags`.
+    /// Returns, per player, how many enemy bullets are within `THREAT_RADIUS`
+    /// and heading toward them (integer counts: deterministic under any thread schedule).
+    pub fn integrate(
+        &mut self,
+        archetypes: &[ProjectileArchetype],
+        map: &Map,
+        targets: &[Target],
+        gravity: f32,
+        tick: u32,
+    ) -> [u32; MAX_TARGETS] {
         let n = self.len();
-        let ctx = StepCtx { archetypes, map, targets, gravity, bounds: map.size };
-        if n < CHUNK * 2 {
-            step_slice(
-                &ctx,
-                &mut self.pos,
-                &mut self.vel,
-                &mut self.anchor,
-                &mut self.life,
-                &mut self.bounces,
-                &mut self.flags,
-                &self.radius,
-                &self.meta,
-            );
-            return;
+        let targets = &targets[..targets.len().min(MAX_TARGETS)];
+        // Per owner: living enemy target indices, ascending. Built once per tick so the
+        // per-bullet loops need no `alive` / `owner` branches.
+        let mut enemy_idx = [[0u8; MAX_TARGETS]; MAX_OWNERS];
+        let mut enemy_n = [0u8; MAX_OWNERS];
+        for o in 0..MAX_OWNERS {
+            for (ti, t) in targets.iter().enumerate() {
+                if t.alive && t.owner as usize != o {
+                    enemy_idx[o][enemy_n[o] as usize] = ti as u8;
+                    enemy_n[o] += 1;
+                }
+            }
         }
-        self.pos
-            .par_chunks_mut(CHUNK)
-            .zip(self.vel.par_chunks_mut(CHUNK))
-            .zip(self.anchor.par_chunks_mut(CHUNK))
-            .zip(self.life.par_chunks_mut(CHUNK))
-            .zip(self.bounces.par_chunks_mut(CHUNK))
-            .zip(self.flags.par_chunks_mut(CHUNK))
-            .zip(self.radius.par_chunks(CHUNK))
-            .zip(self.meta.par_chunks(CHUNK))
-            .for_each(|(((((((p, v), a), l), b), f), r), m)| step_slice(&ctx, p, v, a, l, b, f, r, m));
+        let ctx = StepCtx { archetypes, map, targets, enemy_idx, enemy_n, gravity, bounds: map.size, tick };
+        let nchunks = n.div_ceil(CHUNK);
+        self.chunk_threats.clear();
+        self.chunk_threats.resize(nchunks, [0; MAX_TARGETS]); // within capacity: no allocation
+        if nchunks <= 2 {
+            for (c, th) in self.chunk_threats.iter_mut().enumerate() {
+                let r = c * CHUNK..((c + 1) * CHUNK).min(n);
+                *th = step_slice(
+                    &ctx,
+                    r.start,
+                    &mut self.pos[r.clone()],
+                    &mut self.prev[r.clone()],
+                    &mut self.vel[r.clone()],
+                    &mut self.anchor[r.clone()],
+                    &mut self.life[r.clone()],
+                    &mut self.bounces[r.clone()],
+                    &mut self.flags[r.clone()],
+                    &self.radius[r.clone()],
+                    &self.meta[r],
+                );
+            }
+        } else {
+            self.pos
+                .par_chunks_mut(CHUNK)
+                .zip(self.prev.par_chunks_mut(CHUNK))
+                .zip(self.vel.par_chunks_mut(CHUNK))
+                .zip(self.anchor.par_chunks_mut(CHUNK))
+                .zip(self.life.par_chunks_mut(CHUNK))
+                .zip(self.bounces.par_chunks_mut(CHUNK))
+                .zip(self.flags.par_chunks_mut(CHUNK))
+                .zip(self.radius.par_chunks(CHUNK))
+                .zip(self.meta.par_chunks(CHUNK))
+                .zip(self.chunk_threats.par_iter_mut())
+                .enumerate()
+                .for_each(|(c, (((((((((p, pr), v), a), l), b), f), r), m), th))| {
+                    *th = step_slice(&ctx, c * CHUNK, p, pr, v, a, l, b, f, r, m);
+                });
+        }
+        // Fixed-order reduction of integer counts.
+        let mut total = [0u32; MAX_TARGETS];
+        for th in &self.chunk_threats {
+            for k in 0..MAX_TARGETS {
+                total[k] += th[k];
+            }
+        }
+        total
     }
 }
 
 struct StepCtx<'a> {
     archetypes: &'a [ProjectileArchetype],
     map: &'a Map,
-    targets: &'a [HomingTarget],
+    targets: &'a [Target],
+    enemy_idx: [[u8; MAX_TARGETS]; MAX_OWNERS],
+    enemy_n: [u8; MAX_OWNERS],
     gravity: f32,
     bounds: Vec2,
+    tick: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn step_slice(
     ctx: &StepCtx,
+    base: usize,
     pos: &mut [Vec2],
+    prev: &mut [Vec2],
     vel: &mut [Vec2],
     anchor: &mut [Vec2],
     life: &mut [f32],
@@ -280,11 +342,19 @@ fn step_slice(
     flags: &mut [u8],
     radius: &[f32],
     meta: &[u32],
-) {
+) -> [u32; MAX_TARGETS] {
+    // Equal-length reslices let LLVM drop the per-element bounds checks below.
+    let n = pos.len();
+    let (prev, vel, anchor, life, bounces, flags, radius, meta) =
+        (&mut prev[..n], &mut vel[..n], &mut anchor[..n], &mut life[..n], &mut bounces[..n], &mut flags[..n], &radius[..n], &meta[..n]);
     let dt = DT;
-    for i in 0..pos.len() {
-        let a = &ctx.archetypes[meta_arch(meta[i]) as usize];
+    let sub_limit2 = MAX_SUBSTEP_TRAVEL * MAX_SUBSTEP_TRAVEL;
+    let mut threats = [0u32; MAX_TARGETS];
+    for i in 0..n {
+        let m = meta[i];
+        let a = &ctx.archetypes[meta_arch(m) as usize];
         let mut p = pos[i];
+        prev[i] = p;
         let mut v = vel[i];
         let r = radius[i];
         let mut f = 0u8;
@@ -301,34 +371,33 @@ fn step_slice(
         if a.drag > 0.0 {
             v *= 1.0 - a.drag * dt;
         }
-        if a.homing > 0.0 {
-            let owner = meta_owner(meta[i]);
+        let owner = meta_owner(m);
+        let o = owner as usize & (MAX_OWNERS - 1);
+        let enemies = &ctx.enemy_idx[o][..ctx.enemy_n[o] as usize];
+        if a.homing > 0.0 && ((base + i) as u32).wrapping_add(ctx.tick).is_multiple_of(HOMING_PERIOD) {
+            // Nearest living enemy by squared distance (no sqrt).
             let mut best = f32::INFINITY;
-            let mut tgt = p;
-            for t in ctx.targets {
-                if t.alive && t.owner != owner {
-                    let d = t.pos - p;
-                    let d2 = d.x * d.x + d.y * d.y;
-                    if d2 < best {
-                        best = d2;
-                        tgt = t.pos;
-                    }
+            let mut dv = Vec2::ZERO;
+            for &ti in enemies {
+                let d = ctx.targets[ti as usize].pos - p;
+                let d2 = d.x * d.x + d.y * d.y;
+                if d2 < best {
+                    best = d2;
+                    dv = d;
                 }
             }
             if best.is_finite() && best > 1e-6 {
-                let speed = (v.x * v.x + v.y * v.y).sqrt();
-                let inv = 1.0 / best.sqrt();
-                let desired = (tgt - p) * (inv * speed);
-                let k = (a.homing * dt).min(1.0);
-                v += (desired - v) * k;
+                // desired = dv * (speed / |dv|): one sqrt, one div.
+                let s = ((v.x * v.x + v.y * v.y) / best).sqrt();
+                let k = (a.homing * dt * HOMING_PERIOD as f32).min(1.0);
+                v += (dv * s - v) * k;
             }
         }
 
         // Sub-stepped motion so bullets can't tunnel through MIN_THICKNESS walls.
-        let speed2 = v.x * v.x + v.y * v.y;
-        let travel = speed2.sqrt() * dt;
-        let steps = ((travel / MAX_SUBSTEP_TRAVEL) as u32 + 1).min(16);
-        let sub = dt / steps as f32;
+        let travel2 = (v.x * v.x + v.y * v.y) * (dt * dt);
+        let steps = if travel2 <= sub_limit2 { 1 } else { (((travel2.sqrt()) / MAX_SUBSTEP_TRAVEL) as u32 + 1).min(16) };
+        let sub = if steps == 1 { dt } else { dt / steps as f32 };
         let mut b = bounces[i];
         for _ in 0..steps {
             p += v * sub;
@@ -351,10 +420,28 @@ fn step_slice(
         if p.x < -1.0 || p.y < -1.0 || p.x > ctx.bounds.x + 1.0 || p.y > ctx.bounds.y + 1.0 {
             f |= flag::DEAD;
         }
+
+        // Player hits and threat counting, fused here so no spatial structure is needed.
+        // First matching player (ascending index) consumes the bullet.
+        if f & flag::DEAD == 0 {
+            for &tiu in enemies {
+                let ti = tiu as usize;
+                let d = p - ctx.targets[ti].pos;
+                let d2 = d.x * d.x + d.y * d.y;
+                let rr = HIT_RADIUS + r;
+                if d2 < rr * rr {
+                    f |= flag::DEAD | (1u8 << (flag::HIT_SHIFT + tiu as u32));
+                    break;
+                } else if d2 < THREAT_RADIUS * THREAT_RADIUS && d.x * v.x + d.y * v.y < 0.0 {
+                    threats[ti] += 1;
+                }
+            }
+        }
         pos[i] = p;
         vel[i] = v;
         flags[i] = f;
     }
+    threats
 }
 
 #[cfg(test)]
@@ -393,8 +480,7 @@ mod tests {
             let x = 2.0 + k as f32 * 0.17;
             pool.spawn(&a, 0, 0, 0, Vec2::new(x, 4.0 + (k as f32 * 0.013)), Vec2::new(0.0, -300.0));
             for _ in 0..10 {
-                pool.begin_tick();
-                pool.integrate(&archs, &map, &[], 38.0);
+                pool.integrate(&archs, &map, &[], 38.0, 0);
                 if pool.flags[0] & flag::DEAD != 0 {
                     break;
                 }
@@ -415,8 +501,7 @@ mod tests {
         pool.spawn(&a, 0, 0, 0, Vec2::new(10.0, 1.5), Vec2::new(0.0, -40.0));
         let mut bounced = false;
         for _ in 0..10 {
-            pool.begin_tick();
-            pool.integrate(&archs, &map, &[], 38.0);
+            pool.integrate(&archs, &map, &[], 38.0, 0);
             bounced |= pool.flags[0] & flag::BOUNCED != 0;
         }
         assert!(bounced);

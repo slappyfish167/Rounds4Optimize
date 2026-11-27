@@ -44,8 +44,8 @@ flowchart TD
     C --> D[Spawn resolve<br/>budget check, degradation L1/L3]
     D --> E[Projectile integrate<br/>gravity, drag, homing<br/>rayon chunks, independent]
     E --> F[Map collision + bounce<br/>static tile/segment grid<br/>emits Bounce events]
-    F --> G[Rebuild spatial hash<br/>counting sort, O n]
-    G --> H[Hit queries<br/>players & blocks vs local cells<br/>emits Hit events]
+    F --> G[Flag scan, 8 at a time]
+    G --> H[Apply hits/bounces<br/>ascending order, emits events<br/>player hits tested inside the integrate pass]
     H --> I[Event resolution loop<br/>bounded FIFO, depth counter,<br/>card triggers → events/spawns]
     I --> J[Apply damage, status,<br/>deaths, round state]
     J --> K[Despawn<br/>lifetime / out-of-bounds]
@@ -119,6 +119,8 @@ There are two separate degradation systems, for a reason:
 | Events | > `events_per_tick` | Defer extras to next tick (FIFO). If the deferred queue is full, coalesce by (kind, target): 500 explosions on one target become one explosion with the summed damage and a bigger radius |
 
 The HUD shows a small "CHAOS OVERFLOW ×n" tag whenever L1+ is active.
+
+*Optimization note:* the per-tick spatial hash was removed. Player hits and bot threat counts run inside the parallel integrate pass (profile showed the hash was 25–29% of the tick for 2–4 targets). The hash module remains for L2 merging, which builds it on demand.
 
 *Implemented so far (M2):* L1/L3 at the spawn site. If a shot or emitter request doesn't fit in the remaining pool room or spawn budget,
 an evenly spread subset spawns, carrying the full requested damage (`merged` records the factor). Spawn work is O(spawned), never O(requested).

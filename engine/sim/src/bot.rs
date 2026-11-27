@@ -8,7 +8,6 @@ use ss_core::dmath;
 use ss_core::rng::Pcg32;
 
 use crate::player::{PlayerInput, button};
-use crate::projectile::meta_owner;
 use crate::world::World;
 
 pub struct Bot {
@@ -73,22 +72,9 @@ impl Bot {
             self.fire_hold = 20;
         }
 
-        // Block incoming bullets.
-        if p.block_cooldown <= 0.0 {
-            let pool = &world.projectiles;
-            let mut threat = false;
-            world.spatial.for_each_in(p.pos - Vec2::splat(2.0), p.pos + Vec2::splat(2.0), |i| {
-                let i = i as usize;
-                if i < pool.len() && meta_owner(pool.meta[i]) != p.index {
-                    let rel = p.pos - pool.pos[i];
-                    if rel.dot(pool.vel[i]) > 0.0 {
-                        threat = true;
-                    }
-                }
-            });
-            if threat && self.rng.next_f32() < 0.35 {
-                input.buttons |= button::BLOCK;
-            }
+        // Block incoming bullets (threat counts come from the sim's integrate pass).
+        if p.block_cooldown <= 0.0 && world.threats[me] > 0 && self.rng.next_f32() < 0.35 {
+            input.buttons |= button::BLOCK;
         }
         input
     }
