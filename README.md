@@ -6,7 +6,7 @@ It's built for **massive performance and stability** (bullet hell that never cra
 - [`PROMPT.md`](PROMPT.md): the full project brief.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): the design (tick pipeline, storage, budgets, degradation, render graph, mod API, determinism).
 
-**Status: M1 + M2 done.** Next up is M3 (GPU particles & juice).
+**Status: M1 + M2 + M3 done.** Next up is M4 (effects & cards).
 
 ## Art direction (blob pass)
 
@@ -27,6 +27,14 @@ Neon Ink evolved toward simple, friendly, readable shapes. Render-side only: the
 
 Everything is original: the shapes, faces, palette and names are ours; the references only informed the qualities (simplicity, blob silhouettes, circle-cluster explosions).
 
+**M3 (GPU particles & juice)**
+
+| Kill explosion: blob clusters + streak sparks, light, shockwave | Block: shockwave refraction, sparks, light |
+|---|---|
+| ![m3 kill](docs/media/m3-kill.jpg) | ![m3 block](docs/media/m3-block.jpg) |
+| **50,000 projectiles** with VFX on (readability scaling) | **~975,000 live particles** (`--quality insane --particles 1000000`), players still readable |
+| ![m3 stress](docs/media/m3-stress-50k.jpg) | ![m3 soak](docs/media/m3-soak-1m.jpg) |
+
 ## Run it
 
 Requires a Rust toolchain (stable, 1.85+) and a Vulkan, Metal or DX12 capable GPU.
@@ -38,15 +46,21 @@ cargo run --release -- --stress 50000       # stress scene, perf overlay on
 cargo run --release -- --stress 250000 --novsync
 cargo run --release -- --shot out.png --ticks 900 --size 1920x1080   # headless screenshot
 cargo run --release -- --theme ice          # map skin: slate-pink (default), ice, sand
+cargo run --release -- --quality low|medium|high|insane              # VFX preset (default high)
+cargo run --release -- --bots --particles 1000000 --quality insane   # particle soak: keep ~1M particles alive
+cargo run --release -- --shot k.png --ticks 1490 --shot-frames 24    # screenshot after 24 live 60 fps frames
+cargo run --release -- --vfx-off lights,decals,distortion,particles  # A/B the cost of each effect category
 ```
 
 **Controls:** `A`/`D` move · `W`/`Space` jump (hold for height, wall-jump off walls) · mouse aim · `LMB` fire ·
-`RMB`/`Shift` block · `F3` perf overlay · `T` cycle map theme · `Esc` quit.
+`RMB`/`Shift` block · `F3` perf overlay · `T` cycle map theme · `F4` cycle VFX quality · `F5` reduced shake/flash mode ·
+`F6`/`F7`/`F8`/`F9` toggle decals / lights / distortion / particles · `Esc` quit.
 
 ## Test & benchmark
 
 ```sh
-cargo test --workspace --release            # unit + determinism + zero-alloc + pathological + shader validation
+cargo test --workspace --release            # unit + determinism + zero-alloc + pathological + shader validation + VFX GPU smoke
+cargo run --release -p ss_vfx --example cpu_cost   # CPU cost of the VFX event path per preset / load
 cargo bench -p ss_sim                       # criterion: tick @ 10k/50k/250k, spatial hash, checksum
 cargo run --release -p ss_sim --example stress -- 50000 250000   # headless sim timings
 cargo run --release -p ss_sim --example duel                     # bot-vs-bot gameplay sanity check
@@ -59,6 +73,7 @@ cargo run --release -p ss_sim --features profile --example profile   # per-phase
 engine/core     ss_core    deterministic math (libm), PCG32, fixed timestep, checksums
 engine/sim      ss_sim     SoA projectile pool, map + collision grid, spatial hash, players, events, bot
 engine/render   ss_render  wgpu HDR renderer, bloom, composite, trails, flashes, procedural animation, overlay
+engine/vfx      ss_vfx     GPU particles (compute), decals, 2D lights, distortion, quality presets, budget scaler, juice
 game            stackshot  the binary: window loop, input, HUD, stress & headless modes
 ```
 
@@ -135,9 +150,56 @@ Profiled first (`cargo run --release -p ss_sim --features profile --example prof
 - **More threads.** Already at ~85% scaling efficiency, and what remains is 95% inside one parallel loop.
 - **Wider SIMD** (`-C target-cpu=x86-64-v3`): measured, no change. The loop is scalar and branchy. Real SIMD needs a structure-of-scalar-columns rewrite, worth it only if a profile on target hardware says integrate is still the bottleneck.
 
-### Known gaps / next
+## M3 report: GPU particles & juice
 
-- M3: compute-shader particles, decals, distortion, 2D lights, hit-stop, screen shake, VFX budget scaler, quality presets.
+Everything below is **cosmetic and outside the deterministic sim**. The only input from the sim is the one-way `VisualEvent` stream (each event's `id` goes through a bounded dedupe, so M6 rollback re-simulation cannot double an effect). All sim tests (determinism, zero-alloc, pathological) are untouched and still pass.
+
+### What's in
+
+| Feature | How it works |
+|---|---|
+| **GPU particles** | One compute pass (`init`, `update` (indirect-sized), `emit`, `finalize`) on GPU storage buffers: particle pool, two ping-pong alive lists, a free-list stack and counters. The CPU uploads only compact 48-byte spawn requests (a burst is one request, expanded on the GPU with a binary search over CPU-built prefix sums). The draw is a single `draw_indirect` whose instance count is written by the GPU. **No CPU readback anywhere** (a `debug-readback` feature exists for tests only). Capacity per preset: 32k / 131k / 524k / **1,048,576**. |
+| **Look** | Soft filled round **blobs** and thin velocity-aligned **streaks** (they stretch with speed). Colour over lifetime runs white-hot, yellow, orange, owner colour; sizes pop then shrink. Emitters are plain data structs (curves for size/alpha/colour, spread, drag, gravity, burst counts) that M5 can load from RON. A per-emitter `additive` slider blends from solid blobs to additive sparks. |
+| **Event effects** | Muzzle sparks + puff, wall-impact sparks + dust puff, hit blobs + sparks + ink drops, block ring of sparks, **kill explosion that scales with overkill** (`magnitude`: blobs, embers, sparks, ink), landing dust, jump puff, fizzle pop. |
+| **Decals** | A 2048x1152 world-mapped accumulation texture. New ink splats / scorch marks are stamped by one small instanced pass (only on frames with new marks); compositing is one fullscreen fetch inside the HDR scene pass, so a decal costs nothing after placement. Marks are masked at stamp time (full strength on map blocks, 45% on the backdrop) and wiped each round. |
+| **Distortion** | Up to 64 shockwaves render into a half-res `Rg16Float` UV-offset buffer. The composite pass adds it to its sampling UV, so scene **and** bloom refract. With no active wave the pass is skipped (one clear after the last wave ends). |
+| **2D lights** | Up to 256 point lights (muzzle, impact, hit, block, kill). **Design choice:** each light is one instanced quad covering only its radius, blended as `dst * (1 + light)`, so it illuminates whatever is already drawn (map, decals, backdrop) with no per-pixel loop over lights and no tile lists. Cost is bounded by the light-count and radius caps. Lights are drawn *before* bullets and particles, so those stay unlit. |
+| **Juice** | Trauma-based screen shake (trauma^2, smooth quintic value noise, decaying), render-side **hit-stop** (2-6 frames on hits and kills: the renderer re-presents the last HDR+bloom frame while the sim keeps ticking, so the picture jumps ahead afterwards), a camera punch/zoom spring on kills and round end, and short chromatic-aberration pulses. Shake and punch move the camera used by **all** passes (`Renderer::camera_with`); mouse aiming (`screen_to_world`) uses the un-shaken camera. |
+| **Budget scaler** | An EMA of GPU time (timestamp queries via `GpuTimer` when supported, else CPU frame time) drives `s` in [0.1, 1], with hysteresis and a slow probe. It scales spawn rate, particle lifetime, bullet-trail length, bloom intensity and bloom depth. Per-preset frame targets: 14 / 11 / 8 / 6.5 ms. |
+| **Presets** | **Low / Medium / High / Insane** (`--quality`, `F4`). They set particle capacity, per-frame spawn budget, light/shockwave counts, decal budget, bloom resolution (quarter-res on Low) and depth, and whether distortion runs. Low: 32k particles, no distortion, quarter-res 4-level bloom. Per-effect switches: `F6`-`F9`, `--vfx-off lights,decals,...`. |
+| **Accessibility** | `F5` / `--reduced`: shake x0.2, punch x0.3, pulses x0.25, distortion x0.35, lights x0.5, no hit-stop. |
+| **Readability in chaos** | The renderer's density factor (`G.t.w`, from bullet count) and a CPU estimate of live particles feed the particle shaders: size, opacity and saturation fall as the arena fills. Wall impacts/fizzles are stride-sampled and fade out in dense scenes; trauma and pulses are capped (a flood of hits cannot pin the camera); hit-stop is off above 50% density. Particles, lights and decals are drawn **below** bullets (a small deviation from the ARCHITECTURE diagram, so owner-coloured bullet cores stay on top), and players are still drawn last in the LDR pass. |
+
+### How it combines with the CPU flashes
+`Visuals` (flashes) is unchanged. Hits, kills, blocks, muzzle, land and jump still feed it, and particles, lights, decals and shockwaves add **on top**. Wall impacts and fizzles (the highest-volume events) go only to VFX, which replaces their flash with sparks + light + decal (`--legacy-flashes` restores the old double-up, done in `game/src/main.rs::feed_visuals`). The flash budget stays capped at 768 spawns/frame.
+
+### Measured here (CPU only, no GPU)
+Container: 4-core Xeon VM, rendering on **llvmpipe**. These numbers show correctness and CPU cost, **not GPU performance**.
+
+| What | Result |
+|---|---|
+| `Vfx::consume` + update + list build per frame, mixed event stream (`cargo run --release -p ss_vfx --example cpu_cost`) | 100 events: 8-22 us; 1,000 events: 31-197 us; 10,000 events: 46-1,000 us; 100,000-event flood: 0.26-10 ms (Low to Insane). The sampling gate makes a dropped wall impact cost ~2.6 ns |
+| Heap allocations in the VFX CPU hot path (3000 events/frame, Insane, 400 frames, counting allocator) | **0** |
+| Bounds under a 200,000-event single-frame flood (Insane) | requests <= 4,128, particles <= 2x frame budget, decals <= 256, lights <= 256 (unit test) |
+| GPU pool integrity on llvmpipe (headless compute smoke test) | `free + alive == capacity` after every frame, all slots return to the free list, pool exhaustion drops silently without counter wrap, a quality switch reallocates cleanly, decal/light/shock passes record with zero validation errors |
+| Draw calls added to a frame | decals 1, lights 0-1, particles 1 (indirect), distortion 0-1, decal stamps 0-1, plus 1 compute pass (3-4 dispatches). 20 -> 23 draws in a duel |
+| llvmpipe, 1600x900, 50k stress, High (frame submit+wait) | ~192 ms with all VFX categories off vs ~222 ms on (noise about +-10%); the M2 baseline was ~190 ms |
+| llvmpipe, 1600x900, ~975k live particles, Insane | ~1 s/frame (a CPU rasteriser; this only shows that 1M particles run correctly end to end) |
+
+### Not measured / unverified (needs real hardware)
+- **1M particles <= 3 ms GPU** on a GTX 1660-class GPU. Run `--quality insane --particles 1000000 --novsync` and read the overlay's `gpu` line (timestamp queries). The design targets it (40-byte particles, one indirect draw, no readback), but it is **not verified**.
+- **Full post-FX stack <= 2 ms** at 1080p (distortion + bloom + composite). Unmeasured.
+- The budget scaler's thresholds were tuned in unit tests, not against a real GPU's frame times.
+- The GL backend has no vertex-stage storage buffers, so the indirect particle draw needs Vulkan, Metal or DX12 (no fallback path is provided).
+
+### Known gaps / trade-offs
+- Hit-stop freezes the *picture*, not the sim (as required), so after a freeze the view jumps ahead by the elapsed sim time (<= 0.12 s). Shake has no roll (the view transform is scale + offset).
+- Particles do not collide with the map (they pass through blocks). Impact sparks fan away from the wall, so this is rarely visible.
+- Lights: no clustered/tiled lighting and no bullet-as-light sampling. Overlapping lights multiply, so count and per-light intensity are capped and scaled by density.
+- Decal masking uses the first 64 map rectangles; any more are treated as backdrop.
+- The overlay's live particle count is a CPU model (each burst schedules its own expiry), not a GPU readback. Spawns that find no free slot are dropped silently by design.
+
+### Known gaps / next (sim side)
 - The checksum (0.8 ms at 50k; tests and netplay only) is single-threaded.
 - L2 degradation (merging co-located projectiles) arrives with the effect system in M4. At very high counts, reducing the *number* of bullets beats any per-bullet speedup.
 - GPU performance targets are unverified until run on real hardware (see above).

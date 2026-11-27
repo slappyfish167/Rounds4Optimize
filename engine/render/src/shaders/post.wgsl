@@ -72,6 +72,8 @@ fn fs_bloom_up(i: FullscreenOut) -> @location(0) vec4<f32> {
 // ---------------------------------------------------------------- composite
 
 @group(1) @binding(2) var bloom_tex: texture_2d<f32>;
+// VFX shockwave refraction: screen-UV offsets (half-res Rg16Float), zero when idle.
+@group(1) @binding(3) var distort_tex: texture_2d<f32>;
 
 fn aces(x: vec3<f32>) -> vec3<f32> {
     // Narkowicz fit. Desaturates very bright neon toward white-hot cores.
@@ -91,7 +93,7 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_composite(i: FullscreenOut) -> @location(0) vec4<f32> {
-    let uv = i.uv;
+    let uv = i.uv + textureSampleLevel(distort_tex, src_samp, i.uv, 0.0).rg;
     let off = (uv - 0.5);
     let ca = G.post.x * (0.4 + dot(off, off) * 2.5);
     let hr = textureSampleLevel(src_tex, src_samp, uv - off * ca, 0.0).r;

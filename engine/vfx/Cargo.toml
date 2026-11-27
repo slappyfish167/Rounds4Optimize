@@ -1,0 +1,19 @@
+[package]
+name = "ss_vfx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ss_sim.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+wgpu.workspace = true
+
+[features]
+# Test/diagnostic only: lets tests read the pool counters back. The game never enables this.
+debug-readback = []
+
+[dev-dependencies]
+ss_vfx = { path = ".", features = ["debug-readback"] }
+naga = { version = "30", features = ["wgsl-in"] }
+pollster.workspace = true

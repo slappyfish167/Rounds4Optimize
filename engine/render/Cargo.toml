@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 ss_core.workspace = true
 ss_sim.workspace = true
+ss_vfx.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true

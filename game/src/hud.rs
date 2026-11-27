@@ -18,9 +18,18 @@ pub struct PerfStats {
     pub fps: f32,
     acc_time: f32,
     acc_frames: u32,
+    /// Short on-screen message (F4/F5/... feedback) and its remaining seconds.
+    toast: String,
+    toast_t: f32,
 }
 
 impl PerfStats {
+    /// Show `msg` for ~1.5 s in the top-left corner.
+    pub fn toast(&mut self, msg: String) {
+        self.toast = msg;
+        self.toast_t = 1.5;
+    }
+
     /// Smooth with an EMA so the overlay is readable.
     pub fn frame(&mut self, frame_ms: f32, sim_ms: f32, ticks: u32, render_ms: f32) {
         let k = 0.1;
@@ -31,6 +40,7 @@ impl PerfStats {
         }
         self.sim_ticks = ticks;
         self.render_ms += (render_ms - self.render_ms) * k;
+        self.toast_t = (self.toast_t - frame_ms * 1e-3).max(0.0);
         self.acc_time += frame_ms;
         self.acc_frames += 1;
         if self.acc_time >= 500.0 {
@@ -75,13 +85,16 @@ pub fn build(r: &mut Renderer, world: &World, perf: &PerfStats, show_perf: bool,
         r.text.draw(w as f32 * 0.5 - mw * 0.5, h as f32 * 0.32, s, col, msg);
     }
 
+    if perf.toast_t > 0.0 {
+        r.text.draw(10.0 * ui, 10.0 * ui, ui * 1.5, [1.0, 0.95, 0.6, 1.0], &perf.toast);
+    }
     if !show_perf {
         return;
     }
     let st = r.stats;
     let ws = world.stats;
     line.clear();
-    let _ = writeln!(line, "STACKSHOT  M2   [F3] overlay");
+    let _ = writeln!(line, "STACKSHOT  M3   [F3] overlay  [F4] quality [F5] reduced [F6-9] toggles");
     let _ = writeln!(line, "{adapter}");
     let _ = writeln!(line, "fps {:>6.1}   frame {:>6.2} ms", perf.fps, perf.frame_ms);
     let _ = writeln!(line, "sim {:>6.3} ms/tick  x{} ticks", perf.sim_ms, perf.sim_ticks);
@@ -99,5 +112,38 @@ pub fn build(r: &mut Renderer, world: &World, perf: &PerfStats, show_perf: bool,
     let _ = writeln!(line, "spawned {:>5} despawned {:>5} overflow {}", ws.spawned, ws.despawned, ws.spawn_overflow);
     let _ = writeln!(line, "events/tick {:>5} / {}  bounces {:>5} hits {:>3}", ws.events, world.events.capacity(), ws.bounces, ws.hits);
     let _ = writeln!(line, "flashes {:>5}  draws {:>2}  upload {:>6} KB", st.flashes, st.draw_calls, st.upload_bytes / 1024);
-    r.text.draw(10.0, h as f32 - 11.0 * 10.0 * ui - 10.0, ui, [0.85, 0.9, 1.0, 1.0], line);
+    // VFX (M3): preset, budget scaler, particle estimate (CPU model, no GPU readback), juice.
+    let v = &r.vfx;
+    let vs = v.stats;
+    let _ = writeln!(
+        line,
+        "vfx {:<6} scale {:.2}  ema {:>5.2}/{:.1} ms{}",
+        v.quality.name(),
+        v.budget.scale(),
+        v.budget.ema_ms(),
+        v.budget.target_ms(),
+        if v.reduced() { "  REDUCED" } else { "" }
+    );
+    let _ = writeln!(
+        line,
+        "particles ~{:>7} / {}  spawn {:>5} ({} req)  decals {} lights {} shocks {}",
+        v.live_estimate(),
+        v.params.particle_capacity,
+        vs.particles_requested,
+        vs.requests,
+        vs.decals,
+        vs.lights,
+        vs.shocks
+    );
+    let _ = writeln!(
+        line,
+        "trauma {:.2}  hitstop {:>3.0} ms  density {:.2}  vfx events {} dropped {}",
+        v.juice.trauma(),
+        v.juice.hitstop_remaining() * 1e3,
+        v.density(),
+        vs.events_in,
+        vs.events_dropped
+    );
+    let nlines = line.lines().count() as f32;
+    r.text.draw(10.0, h as f32 - (nlines * 10.0 + 1.0) * ui - 10.0, ui, [0.85, 0.9, 1.0, 1.0], line);
 }

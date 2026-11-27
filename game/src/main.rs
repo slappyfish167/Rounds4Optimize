@@ -6,9 +6,14 @@
 //!   stackshot --stress 50000        stress scene (chaos projectiles, invulnerable players)
 //!   stackshot --novsync             uncapped frame rate
 //!   stackshot --theme ice           map skin: slate-pink (default), ice, sand   [T cycles]
-//!   stackshot --shot out.png [--ticks 600] [--size 1920x1080]   headless screenshot
+//!   stackshot --shot out.png [--ticks 600] [--size 1920x1080] [--shot-frames 24]   headless screenshot
+//!   stackshot --quality low|medium|high|insane      VFX quality preset (F4 cycles at runtime)
+//!   stackshot --particles 1000000                   particle soak test (keeps ~N particles alive)
+//!   stackshot --vfx-off lights,decals,distortion,particles,shake   disable effect categories (A/B costs)
+//!   stackshot --legacy-flashes                      also feed wall-impact events to the CPU flash system
 //!
-//! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/Shift block, F3 overlay, T theme, Esc quit.
+//! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/Shift block, F3 overlay, T theme,
+//! F4 quality preset, F5 reduced shake/flash mode, F6-F9 toggle decals/lights/distortion/particles, Esc quit.
 
 mod hud;
 
@@ -22,7 +27,9 @@ use ss_render::capture::Capture;
 use ss_render::color::Theme;
 use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
 use ss_sim::bot::Bot;
+use ss_sim::events::{VisualEvent, VisualKind};
 use ss_sim::{PlayerInput, SimConfig, StressConfig, World, button};
+use ss_vfx::{Quality, SliderKind};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
@@ -40,6 +47,12 @@ struct Args {
     seed: u64,
     quit_after: Option<f32>,
     theme: Theme,
+    quality: Quality,
+    shot_frames: usize,
+    particles: Option<u32>,
+    legacy_flashes: bool,
+    reduced: bool,
+    vfx_off: Vec<SliderKind>,
 }
 
 fn parse_args() -> Args {
@@ -53,6 +66,12 @@ fn parse_args() -> Args {
         seed: 0x5eed,
         quit_after: None,
         theme: Theme::DEFAULT,
+        quality: Quality::High,
+        shot_frames: 24,
+        particles: None,
+        legacy_flashes: false,
+        reduced: false,
+        vfx_off: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -70,6 +89,26 @@ fn parse_args() -> Args {
             }
             "--ticks" => a.ticks = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             "--quit-after" => a.quit_after = it.next().and_then(|v| v.parse().ok()),
+            "--quality" => match it.next().as_deref().and_then(Quality::parse) {
+                Some(q) => a.quality = q,
+                None => eprintln!("--quality expects low|medium|high|insane"),
+            },
+            "--shot-frames" => a.shot_frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.shot_frames),
+            "--particles" => a.particles = it.next().and_then(|v| v.parse().ok()).or(Some(1_000_000)),
+            "--legacy-flashes" => a.legacy_flashes = true,
+            "--reduced" => a.reduced = true,
+            "--vfx-off" => {
+                for name in it.next().unwrap_or_default().split(',') {
+                    match name {
+                        "particles" => a.vfx_off.push(SliderKind::Particles),
+                        "decals" => a.vfx_off.push(SliderKind::Decals),
+                        "lights" => a.vfx_off.push(SliderKind::Lights),
+                        "distortion" => a.vfx_off.push(SliderKind::Distortion),
+                        "shake" => a.vfx_off.push(SliderKind::Shake),
+                        other => eprintln!("--vfx-off: unknown effect {other}"),
+                    }
+                }
+            }
             "--seed" => a.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.seed),
             "--size" => {
                 if let Some((w, h)) = it.next().as_deref().and_then(|s| s.split_once('x')) {
@@ -77,7 +116,7 @@ fn parse_args() -> Args {
                 }
             }
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(11).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(16).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             other => eprintln!("unknown argument: {other}"),
@@ -142,6 +181,27 @@ struct Game {
     frames: u64,
     line: String,
     adapter: String,
+    /// Scratch for the flash system's event view (wall impacts are handled by VFX particles).
+    flash_events: Vec<VisualEvent>,
+    legacy_flashes: bool,
+}
+
+/// Feed one tick's visual events to the cosmetic systems.
+///
+/// * VFX (GPU particles, decals, lights, shockwaves, juice) gets every event.
+/// * The CPU flash system (`Visuals`) keeps hits, kills, blocks, muzzle, land and
+///   jump, but not wall impacts / fizzles: those are the highest-volume events and
+///   are now covered by spark particles + lights + decals, so flashes would double
+///   them. `--legacy-flashes` restores the old behaviour.
+fn feed_visuals(visuals: &mut Visuals, renderer: &mut Renderer, scratch: &mut Vec<VisualEvent>, legacy: bool, events: &[VisualEvent]) {
+    renderer.vfx.consume(events);
+    if legacy {
+        visuals.consume(events);
+    } else {
+        scratch.clear();
+        scratch.extend(events.iter().copied().filter(|e| !matches!(e.kind, VisualKind::Impact | VisualKind::Fizzle)));
+        visuals.consume(scratch);
+    }
 }
 
 impl Game {
@@ -156,11 +216,14 @@ impl Game {
             let p0 = if human { self.local.to_input(&self.world, &self.renderer) } else { self.bots[0].think(&self.world, 0) };
             let p1 = self.bots[1].think(&self.world, 1);
             self.world.step(&[p0, p1]);
-            self.visuals.consume(self.world.visuals.as_slice());
+            feed_visuals(&mut self.visuals, &mut self.renderer, &mut self.flash_events, self.legacy_flashes, self.world.visuals.as_slice());
             self.world.visuals.clear();
         }
         let sim_ms = t0.elapsed().as_secs_f32() * 1e3;
         self.visuals.update(dt as f32, &self.world);
+        // VFX budget scaler: GPU time when timestamp queries exist, else CPU frame time.
+        let sample_ms = self.perf.gpu_ms.unwrap_or(dt as f32 * 1e3);
+        self.renderer.vfx.update(dt as f32, sample_ms);
 
         let t1 = Instant::now();
         hud::build(&mut self.renderer, &self.world, &self.perf, self.show_perf, &self.adapter, &mut self.line);
@@ -211,8 +274,14 @@ impl ApplicationHandler for App {
         let size = window.inner_size();
         let surface = WindowSurface::configure(&gpu, surface, size.width, size.height, self.args.vsync).expect("configure surface");
         let world = make_world(&self.args);
-        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world);
+        let mut renderer =
+            Renderer::new_with_quality(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world, self.args.quality);
         renderer.set_theme(&gpu.queue, &world, self.args.theme);
+        renderer.vfx.set_reduced(self.args.reduced);
+        renderer.vfx.set_soak(self.args.particles);
+        for k in &self.args.vfx_off {
+            renderer.vfx.toggle(*k);
+        }
         if gpu.timestamps {
             renderer.timer = Some(ss_render::timer::GpuTimer::new(&gpu.device, &gpu.queue));
         }
@@ -235,6 +304,8 @@ impl ApplicationHandler for App {
             frames: 0,
             line: String::with_capacity(1024),
             adapter,
+            flash_events: Vec::with_capacity(4096),
+            legacy_flashes: self.args.legacy_flashes,
         });
     }
 
@@ -288,6 +359,25 @@ impl ApplicationHandler for App {
                             let next = g.renderer.theme.next();
                             g.renderer.set_theme(&g.gpu.queue, &g.world, next);
                         }
+                        KeyCode::F4 if down && !event.repeat => {
+                            let q = g.renderer.vfx.cycle_quality();
+                            g.perf.toast(format!("VFX QUALITY: {}", q.name().to_uppercase()));
+                        }
+                        KeyCode::F5 if down && !event.repeat => {
+                            let on = !g.renderer.vfx.reduced();
+                            g.renderer.vfx.set_reduced(on);
+                            g.perf.toast(format!("REDUCED SHAKE/FLASH: {}", if on { "ON" } else { "OFF" }));
+                        }
+                        KeyCode::F6 | KeyCode::F7 | KeyCode::F8 | KeyCode::F9 if down && !event.repeat => {
+                            let (kind, name) = match code {
+                                KeyCode::F6 => (SliderKind::Decals, "DECALS"),
+                                KeyCode::F7 => (SliderKind::Lights, "LIGHTS"),
+                                KeyCode::F8 => (SliderKind::Distortion, "DISTORTION"),
+                                _ => (SliderKind::Particles, "PARTICLES"),
+                            };
+                            let v = g.renderer.vfx.toggle(kind);
+                            g.perf.toast(format!("{name}: {}", if v > 0.0 { "ON" } else { "OFF" }));
+                        }
                         KeyCode::Escape => el.exit(),
                         _ => {}
                     }
@@ -304,52 +394,96 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Headless: simulate `ticks` with bots, render one frame offscreen, save PNG.
+/// Headless: simulate with bots and render offscreen frames, then save a PNG.
+///
+/// The first `ticks - 2 * shot_frames` ticks are a quiet pre-roll (a frame is
+/// still rendered every 30 ticks so decals and particles accumulate); the last
+/// `shot_frames` frames run at 60 fps (2 sim ticks each) so explosions are
+/// captured mid-flight. `--shot-frames 0` renders just two frames after the sim.
 fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Error>> {
     let instance = Gpu::instance(None);
     let gpu = pollster::block_on(Gpu::new(instance, None))?;
     let (w, h) = args.size;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut world = make_world(args);
-    let mut renderer = Renderer::new(&gpu.device, &gpu.queue, format, w, h, &world);
+    let mut renderer = Renderer::new_with_quality(&gpu.device, &gpu.queue, format, w, h, &world, args.quality);
     renderer.set_theme(&gpu.queue, &world, args.theme);
-    let mut visuals = Visuals::new();
-    let mut bots = [Bot::new(args.seed ^ 1), Bot::new(args.seed ^ 2)];
-    let t0 = Instant::now();
-    let mut sim_s = 0.0f64;
-    for _ in 0..args.ticks {
-        let ts = Instant::now();
-        let inputs = [bots[0].think(&world, 0), bots[1].think(&world, 1)];
-        world.step(&inputs);
-        sim_s += ts.elapsed().as_secs_f64();
-        visuals.consume(world.visuals.as_slice());
-        world.visuals.clear();
-        visuals.update(ss_core::time::DT, &world);
+    renderer.vfx.set_reduced(args.reduced);
+    renderer.vfx.set_soak(args.particles);
+    for k in &args.vfx_off {
+        renderer.vfx.toggle(*k);
     }
+    let mut visuals = Visuals::new();
+    let mut flash_events = Vec::with_capacity(4096);
+    let mut bots = [Bot::new(args.seed ^ 1), Bot::new(args.seed ^ 2)];
     let capture = Capture::new(&gpu, w, h, format);
     let mut perf = hud::PerfStats::default();
-    perf.sim_ms = (sim_s * 1e3 / args.ticks.max(1) as f64) as f32;
     perf.sim_ticks = 1;
     let mut line = String::new();
     let adapter = gpu.adapter_name();
+    let t0 = Instant::now();
+    let mut sim_s = 0.0f64;
+    let mut ticks_done = 0u32;
 
-    // Warm-up frame (pipeline compilation), then a timed frame.
-    let mut gpu_ms = 0.0;
-    for pass in 0..2 {
-        hud::build(&mut renderer, &world, &perf, args.stress.is_some(), &adapter, &mut line);
+    let live_ticks = (args.shot_frames as u32 * 2).min(args.ticks);
+    let pre = args.ticks - live_ticks;
+    let mut step = |world: &mut World, renderer: &mut Renderer, visuals: &mut Visuals, sim_s: &mut f64| {
+        let ts = Instant::now();
+        let inputs = [bots[0].think(world, 0), bots[1].think(world, 1)];
+        world.step(&inputs);
+        *sim_s += ts.elapsed().as_secs_f64();
+        feed_visuals(visuals, renderer, &mut flash_events, args.legacy_flashes, world.visuals.as_slice());
+        world.visuals.clear();
+        visuals.update(ss_core::time::DT, world);
+    };
+
+    let mut frame = |renderer: &mut Renderer,
+                     world: &World,
+                     visuals: &Visuals,
+                     perf: &mut hud::PerfStats,
+                     alpha: f32,
+                     copy: bool|
+     -> Result<f32, Box<dyn std::error::Error>> {
+        hud::build(renderer, world, perf, args.stress.is_some(), &adapter, &mut line);
         let tr = Instant::now();
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        renderer.render(&gpu.device, &gpu.queue, &mut enc, &capture.view, &world, &visuals, 0.5);
-        if pass == 1 {
+        renderer.render(&gpu.device, &gpu.queue, &mut enc, &capture.view, world, visuals, alpha);
+        if copy {
             capture.copy(&mut enc);
         }
         gpu.queue.submit([enc.finish()]);
         gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
-        gpu_ms = tr.elapsed().as_secs_f32() * 1e3;
-        perf.gpu_ms = Some(gpu_ms);
-        perf.render_ms = gpu_ms;
-        perf.frame_ms = gpu_ms;
-        perf.fps = 1000.0 / gpu_ms.max(0.001);
+        let ms = tr.elapsed().as_secs_f32() * 1e3;
+        perf.gpu_ms = Some(ms);
+        perf.render_ms = ms;
+        perf.frame_ms = ms;
+        perf.fps = 1000.0 / ms.max(0.001);
+        Ok(ms)
+    };
+
+    // Pre-roll.
+    for i in 0..pre {
+        step(&mut world, &mut renderer, &mut visuals, &mut sim_s);
+        renderer.vfx.update(ss_core::time::DT, 0.0);
+        ticks_done += 1;
+        if i % 30 == 29 {
+            perf.sim_ms = (sim_s * 1e3 / ticks_done.max(1) as f64) as f32;
+            frame(&mut renderer, &world, &visuals, &mut perf, 1.0, false)?;
+        }
+    }
+    // Live frames at 60 fps (2 ticks each); with `--shot-frames 0` just two final frames.
+    let frames = args.shot_frames.max(2);
+    let mut gpu_ms = 0.0;
+    for f in 0..frames {
+        if args.shot_frames > 0 {
+            for _ in 0..2 {
+                step(&mut world, &mut renderer, &mut visuals, &mut sim_s);
+                ticks_done += 1;
+            }
+            renderer.vfx.update(1.0 / 60.0, 0.0);
+        }
+        perf.sim_ms = (sim_s * 1e3 / ticks_done.max(1) as f64) as f32;
+        gpu_ms = frame(&mut renderer, &world, &visuals, &mut perf, 1.0, f + 1 == frames)?;
     }
     let px = capture.read_rgba(&gpu);
     let file = std::fs::File::create(path)?;
@@ -357,14 +491,24 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header()?.write_image_data(&px)?;
+    let v = &renderer.vfx;
     println!(
-        "wrote {path}: {w}x{h}, adapter {adapter}, {} ticks in {:.2}s (sim {:.3} ms/tick avg), {} projectiles, frame (submit+wait) {:.1} ms, {} draws",
-        args.ticks,
+        "wrote {path}: {w}x{h}, adapter {adapter}, {} ticks in {:.2}s (sim {:.3} ms/tick avg), {} projectiles, last frame (submit+wait) {:.1} ms, {} draws",
+        ticks_done,
         t0.elapsed().as_secs_f32(),
         perf.sim_ms,
         world.projectiles.len(),
         gpu_ms,
         renderer.stats.draw_calls
+    );
+    println!(
+        "vfx: quality {} (capacity {}), ~live particles {}, trauma {:.2}, scale {:.2}, dedup rejected {}",
+        v.quality.name(),
+        v.params.particle_capacity,
+        v.live_estimate(),
+        v.juice.trauma(),
+        v.budget.scale(),
+        v.dedupe.rejected
     );
     Ok(())
 }

@@ -1925,6 +1925,7 @@ dependencies = [
  "naga",
  "ss_core",
  "ss_sim",
+ "ss_vfx",
  "wgpu",
 ]
 
@@ -1940,6 +1941,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ss_vfx"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "naga",
+ "pollster",
+ "ss_sim",
+ "ss_vfx",
+ "wgpu",
+]
+
+[[package]]
 name = "stackshot"
 version = "0.1.0"
 dependencies = [
@@ -1949,6 +1963,7 @@ dependencies = [
  "ss_core",
  "ss_render",
  "ss_sim",
+ "ss_vfx",
  "wgpu",
  "winit",
 ]

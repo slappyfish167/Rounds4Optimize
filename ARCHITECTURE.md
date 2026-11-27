@@ -175,11 +175,20 @@ The post-FX stack (distortion, bloom, composite) totals about 0.75 ms, under the
 - **Input:** the sim's `VisualEvent` ring (kind, position, direction, magnitude, owner color, archetype visual-traits index, event ID). During rollback re-simulation, events whose ID was already consumed are skipped (dedupe).
 - **GPU particles:** a fixed-capacity storage buffer and a free list, both kept on the GPU. CPU uploads compact spawn requests only. Compute updates, kills and compacts, then writes the indirect args. There's no CPU readback.
 - **Trails:** tapered, velocity-aligned ribbons anchored at each bullet's last bounce or spawn point (`anchor` column). They need no per-bullet history, survive swap-remove, and are generated entirely in the vertex shader. Length scales with speed and is clipped at the anchor, so trails never poke through walls after a bounce. Width and glow scale with damage.
-- **Juice** (CPU side, cheap): trauma-based shake (Perlin, trauma² falloff), hit-stop (render-time freeze of interpolation; the sim keeps ticking), and camera punch and zoom.
+- **Juice** (CPU side, cheap): trauma-based shake (smooth value noise, trauma² falloff), hit-stop (render-time freeze: the renderer re-presents the last HDR+bloom frame while the sim keeps ticking), and camera punch and zoom. *(Implemented in M3, `engine/vfx/src/juice.rs`.)*
 - **Budget scaler:** an EMA of GPU frame time (timestamp queries when available, otherwise CPU frame time) drives a scale factor `s ∈ [0.1, 1]`, applied to spawn rate, particle lifetime, trail length and bloom resolution. Above a density threshold, cosmetic particles also fade and desaturate so players and bullets stay readable.
 - **Readability guarantees:** players render after particles with a rim/outline pass, and every projectile carries its owner color in its core.
   *(Implemented in M2.)* Players are drawn twice: once in HDR, which feeds their rim glow into bloom, and once on the tonemapped output, so they're never washed out.
   A screen-density factor shrinks and dims bullet halos, trails, flashes, bloom and exposure as the arena fills, while bullet cores keep their owner colour.
+
+*Implemented in M3 (`engine/vfx`, crate `ss_vfx`):*
+- **Layout:** `Vfx` (CPU: events to requests/decals/lights/shockwaves, dedupe, budget, presets, juice) and `VfxGpu` (compute + draw passes). The VFX bind groups sit at `@group(2)`/`(3)`, so they never disturb the renderer's `@group(0)` globals.
+- **Particle pool:** `particles[cap]` (40 B), ping-pong `alive[2][cap]`, a free-list stack and counters. Per frame, `update` (indirect dispatch sized by last frame's survivors) compacts survivors and recycles the dead, `emit` pops free slots for compact spawn requests, and `finalize` writes the next indirect draw/dispatch args. The invariant `free + alive == capacity` is tested on llvmpipe.
+- **Draw order deviation:** decals, lights and particles are drawn *before* trails/bullets/flashes (not after the bullets as in the §5 diagram), so owner-coloured bullet cores are never covered by an explosion. Players remain last (HDR, then again in LDR).
+- **Lights:** one instanced quad per light with `dst * (1 + light)` blending (cap 256). There is no per-pixel light loop, so cost is bounded by the light caps and no tiling is needed at this count. Tiled/clustered lighting stays an option if thousands of lights are ever wanted.
+- **Distortion:** half-res `Rg16Float` UV offsets sampled by the composite pass, so bloom refracts with the scene.
+- **Decals:** 2048x1152 RGBA8 accumulation texture, stamped on demand, composited with one fetch, masked at stamp time against the map rectangles.
+- **Budget scaler:** EMA of GPU (timestamp) or CPU frame time gives `s` in [0.1, 1] with a dead band. It scales spawn rate, lifetime, trail length and bloom, while the presets Low/Medium/High/Insane fix the ceilings.
 
 ## 7. Determinism strategy
 
@@ -254,7 +263,7 @@ Palette tokens: owner colours `#FF3D7F #3DF5FF #B6FF3D #FFB23D`, ink `#0A0D1A`, 
 
 - [x] M1 – Core skeleton + look
 - [x] M2 – Projectiles, collision & trails (see README for measured results)
-- [ ] M3 – GPU particles & juice
+- [x] M3 – GPU particles & juice (see README for measured results and what is unverified without a GPU)
 - [ ] M4 – Effects & cards
 - [ ] M5 – Modding
 - [ ] M6 – Netcode
