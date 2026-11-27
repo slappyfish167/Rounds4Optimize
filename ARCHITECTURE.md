@@ -1,0 +1,245 @@
+# Architecture
+
+Working title: **Stackshot**. It's an original 2D arena shooter where cards stack into absurd builds.
+This doc answers the "Before writing code" section of [`PROMPT.md`](PROMPT.md).
+
+---
+
+## 0. Guiding decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| Language | Rust stable | Memory safety plus zero-cost abstractions, and `panic`-free sim is enforceable with lints. |
+| Sim numerics | `f32` under strict rules (see §7), behind a `Real` alias | IEEE `+ - * / sqrt` are correctly rounded on every target, so they're deterministic. Fixed-point was considered: it's equally deterministic, but slower to write and harder for modders, with no SIMD win on modern CPUs. `Real` keeps a swap to fixed-point possible if the desync detector ever proves otherwise. |
+| Storage | Bespoke SoA pools per entity kind, not a generic ECS | See §2. |
+| Rendering | `wgpu`, HDR `Rgba16Float`, GPU-driven particles | One API for Vulkan, Metal, DX12 and GL, with compute shaders everywhere. |
+| Sim ↔ VFX | One-way event queue. VFX never feeds back into the sim | Visuals can scale freely without touching determinism. |
+| Modding | Data files (RON) first, WASM (`wasmtime`) second | Most cards need no code, and code is sandboxed and metered. |
+| Netcode | Rollback on the deterministic sim (M6) | The sim state is a few flat arrays, so snapshots are memcpys. |
+
+### Workspace layout
+
+```
+engine/
+  core/      fixed timestep, Real math, deterministic RNG, budgets, checksums
+  sim/       storage pools, players, projectiles, map collision, spatial hash, events
+  render/    wgpu device, HDR targets, render graph, sprite/projectile/trail passes, post-FX
+  vfx/       GPU particle system, decals, lights, shake/hit-stop, VFX budget scaler
+  audio/     (M7) kira wrapper, voice limiting
+game/        the actual game: cards, round flow, menus, main binary
+mod_api/     (M5) WIT interface, manifest schema, host bindings
+mods/examples/
+benches/     criterion benches + headless stress scenes
+tools/       VFX editor, replay runner
+```
+
+---
+
+## 1. One sim tick (fixed 120 Hz)
+
+```mermaid
+flowchart TD
+    A[Inputs for tick N<br/>local + network] --> B[Player sim<br/>move, jump, wall-cling, block]
+    B --> C[Weapons fire<br/>→ spawn requests]
+    C --> D[Spawn resolve<br/>budget check, degradation L1/L3]
+    D --> E[Projectile integrate<br/>gravity, drag, homing<br/>rayon chunks, independent]
+    E --> F[Map collision + bounce<br/>static tile/segment grid<br/>emits Bounce events]
+    F --> G[Rebuild spatial hash<br/>counting sort, O n]
+    G --> H[Hit queries<br/>players & blocks vs local cells<br/>emits Hit events]
+    H --> I[Event resolution loop<br/>bounded FIFO, depth counter,<br/>card triggers → events/spawns]
+    I --> J[Apply damage, status,<br/>deaths, round state]
+    J --> K[Despawn<br/>lifetime / out-of-bounds]
+    K --> L[Degradation L2<br/>merge same-cell projectiles]
+    L --> M[Emit visual events<br/>one-way → VFX queue]
+    M --> N[State checksum<br/>debug + netplay]
+```
+
+All sorting, merging and ordering keys are deterministic: entity index, then a stable ID. There is no `HashMap` iteration anywhere in the sim. Parallel steps (E, F) only touch per-projectile data, so thread scheduling can't change the result.
+
+## 2. Storage layout
+
+A generic ECS optimizes for many archetypes with unknown queries. This game has the opposite shape: about 99% of entities are projectiles, which all have the same known columns. Bespoke pools give us:
+- contiguous, SIMD-friendly hot loops with no query or archetype indirection,
+- a deterministic iteration order for free,
+- a rollback snapshot that's a `copy_from_slice` per column into a preallocated ring.
+
+```rust
+struct ProjectilePool {           // capacity fixed at startup (default 262_144)
+    // hot: touched every tick (one column per component)
+    pos: Vec<Vec2>, vel: Vec<Vec2>,
+    prev: Vec<Vec2>,                      // for render interpolation
+    anchor: Vec<Vec2>,                    // last bounce/spawn point, used for trails
+    // warm
+    radius: Vec<f32>, damage: Vec<f32>, life: Vec<f32>,
+    bounces: Vec<u16>, merged: Vec<u16>,  // merged = how many bullets this one represents
+    // cold / identity
+    meta: Vec<u32>,                       // packed archetype (16) | owner (8) | depth (8)
+    id: Vec<u32>,                         // stable ID: VFX dedupe, homing targets
+}
+```
+
+The render-facing columns (`pos`, `prev`, `vel`, `anchor`, `radius`, `meta`) are uploaded to the GPU as raw instance buffers with a plain `memcpy`. There's no per-frame repacking.
+
+- **Archetypes:** a player's card stack is compiled once per round into a `ProjectileArchetype`: behavior flags, trigger lists, visual traits. Bullets store a 2-byte index into it, not their own copy of every modifier. That keeps a bullet at about 48 bytes. 50k bullets is about 2.4 MB, and a rollback snapshot of them copies in about 0.25 ms.
+- **Removal:** swap-remove keeps the arrays dense, and the resulting order is deterministic.
+- **Other kinds** (players ≤ 4, area effects, pickups) are small AoS arrays. The map is static: a tile grid plus segment list built at load time.
+- **Zero allocation:** every `Vec` is allocated once at startup with fixed capacity. A counting global allocator in tests asserts 0 allocations per tick once the sim is warm.
+
+## 3. Event queue & budgets
+
+```rust
+enum SimEvent { Fire, Hit, Bounce, Kill, Block, Expire, Explode, /* mod-defined: */ Custom(u16) }
+struct EventRecord { kind: SimEvent, depth: u8, source: u32, target: u32, pos: Vec2, value: f32 }
+```
+
+- Triggers never call each other directly. A card's `on_hit` pushes new events or spawn requests into the queue, which turns recursion into iteration.
+- Each record carries `depth`. Child events and child projectiles get `depth + 1`.
+- Per-tick budgets (data-driven, in `budgets.ron`):
+
+| Budget | Default | On overflow |
+|---|---|---|
+| `max_projectiles` | 262,144 | L3 conservation (§4) |
+| `spawns_per_tick` | 16,384 | L1 coalescing |
+| `events_per_tick` | 65,536 | Defer to next tick (bounded) → coalesce |
+| `max_depth` | 8 | Triggers stop firing past this depth ("chain limit", stated in card text) |
+| `wasm_fuel_per_tick` | per mod | Mod disabled for the match, with a message |
+
+## 4. Degradation
+
+There are two separate degradation systems, for a reason:
+
+**Sim degradation reacts only to deterministic counters** (projectile count, queue length), never to wall-clock time. If it reacted to time, two peers on different hardware would degrade differently and desync. Every level is **damage-conserving**, so results stay close to the "ideal" game.
+
+| Level | Trigger | Action |
+|---|---|---|
+| L0 | normal | Nothing |
+| L1 | spawns this tick > budget | A split into *k* children becomes ⌈*k*/2⌉ children with 2× damage each |
+| L2 | live > 50% capacity | Per spatial cell, merge projectiles with the same (owner, archetype, 8-way heading bucket): sum damage, average position and velocity, add up `merged`, grow radius by √n (visual size capped) |
+| L3 | live = capacity | Spawns that don't fit add their damage to their parent projectile instead. Nothing is silently lost |
+| Events | > `events_per_tick` | Defer extras to next tick (FIFO). If the deferred queue is full, coalesce by (kind, target): 500 explosions on one target become one explosion with the summed damage and a bigger radius |
+
+The HUD shows a small "CHAOS OVERFLOW ×n" tag whenever L1+ is active.
+
+**VFX degradation is cosmetic, so it may use real frame timings** (see §6).
+
+## 5. One rendered frame
+
+```mermaid
+flowchart LR
+    S[Sim state N-1, N] -->|interpolate α| U[Upload instance buffers<br/>1 write per stream]
+    VE[Visual events] --> VS[VFX spawn buffer]
+    U --> P1
+    VS --> C1
+    subgraph GPU
+      C1[Compute: particle<br/>spawn/update/compact] --> C2[Indirect args]
+      P1[Background + map] --> P2[Decal composite]
+      P2 --> P3[2D lights, tiled]
+      P3 --> P4[Trails, instanced ribbons]
+      P4 --> P5[Projectiles, instanced SDF quads]
+      C2 --> P6[Particles, indirect, additive]
+      P5 --> P6
+      P6 --> P7[Players + outline<br/>always on top]
+      P7 --> D[Distortion buffer<br/>shockwaves]
+      D --> B[Bloom<br/>6-mip down/up]
+      B --> F[Composite: distortion,<br/>chromatic aberration, tonemap,<br/>vignette, grade, grain]
+      F --> UI[UI / egui] --> SC[Swapchain]
+    end
+```
+
+### Render graph and GPU budget (1080p, GTX 1660-class, "Insane" preset)
+
+| Pass | Target | Est. cost |
+|---|---|---|
+| Background + map | HDR `Rgba16Float` | 0.10 ms |
+| Decal composite (accumulation tex, 2048²) | HDR | 0.05 ms |
+| 2D lights (tiled, up to 4k lights) | HDR (additive) | 0.30 ms |
+| Trails (50k tapered ribbons) | HDR (additive) | 0.30 ms |
+| Projectiles (50k instanced quads, 1 draw) | HDR | 0.25 ms |
+| Particle compute (1M) | storage buffers | 0.60 ms |
+| Particle draw (1M, indirect, small quads) | HDR (additive) | 1.50–2.20 ms (overdraw-bound) |
+| Players + outline | HDR | 0.05 ms |
+| Distortion (≤ 64 shockwaves) | `Rg16Float` half-res | 0.10 ms |
+| Bloom (dual-filter, 6 mips) | mip chain | 0.45 ms |
+| Composite + tonemap + post | swapchain | 0.20 ms |
+| **Total** | | **≈ 3.9–4.6 ms**, inside the 6.9 ms of a 144 Hz frame |
+
+The post-FX stack (distortion, bloom, composite) totals about 0.75 ms, under the 2 ms target. Draw calls stay in the single digits, with one draw per stream.
+
+## 6. VFX system
+
+- **Input:** the sim's `VisualEvent` ring (kind, position, direction, magnitude, owner color, archetype visual-traits index, event ID). During rollback re-simulation, events whose ID was already consumed are skipped (dedupe).
+- **GPU particles:** a fixed-capacity storage buffer and a free list, both kept on the GPU. CPU uploads compact spawn requests only. Compute updates, kills and compacts, then writes the indirect args. There's no CPU readback.
+- **Trails:** tapered, velocity-aligned ribbons anchored at each bullet's last bounce or spawn point (`anchor` column). They need no per-bullet history, survive swap-remove, and are generated entirely in the vertex shader. Length scales with speed and is clipped at the anchor, so trails never poke through walls after a bounce. Width and glow scale with damage.
+- **Juice** (CPU side, cheap): trauma-based shake (Perlin, trauma² falloff), hit-stop (render-time freeze of interpolation; the sim keeps ticking), and camera punch and zoom.
+- **Budget scaler:** an EMA of GPU frame time (timestamp queries when available, otherwise CPU frame time) drives a scale factor `s ∈ [0.1, 1]`, applied to spawn rate, particle lifetime, trail length and bloom resolution. Above a density threshold, cosmetic particles also fade and desaturate so players and bullets stay readable.
+- **Readability guarantees:** players render after particles with a rim/outline pass, and every projectile carries its owner color in its core.
+
+## 7. Determinism strategy
+
+1. Fixed 120 Hz tick. Rendering interpolates and never feeds back.
+2. Floating-point rules for sim code: only IEEE basic ops plus `sqrt`, no `mul_add`, and `libm` (pure Rust) for `sin`/`cos`/`atan2`/`exp`. There are no fast-math flags in Rust, and LLVM doesn't fuse ops without them.
+3. RNG: `Pcg32`-style generator owned by the sim, seeded per match and split per subsystem. It's never thread-local, and never seeded from time.
+4. No `HashMap`/`HashSet` iteration in the sim. Use sorted `Vec`s or index maps.
+5. Parallel steps write only to their own index ranges. Reductions happen in a fixed order.
+6. WASM mods: wasmtime with NaN canonicalization on, and **fuel** (deterministic) as the execution limit. There's no clock API.
+7. A **replay test** runs a recorded input stream twice (and in CI on Linux, Windows and macOS) and asserts equal per-tick checksums. Netplay compares checksums every N ticks (M6).
+
+## 8. Mod API surface (M5)
+
+```
+mods/my_mod/
+  mod.toml          # id, version, api = "^1.0", deps, load-order hints
+  cards/*.ron       # data-only cards composed from primitives
+  vfx/*.ron         # emitters, curves, trails, decals, lights, shake
+  maps/*.ron
+  shaders/*.wgsl    # validated with naga, restricted bindings
+  scripts/*.wasm    # optional, any language → WASM
+```
+
+Example data-only card:
+
+```ron
+Card(
+  id: "my_mod:ricochet_storm",
+  name: "Ricochet Storm",
+  stats: [ Mul(bullet_speed, 1.3), Add(bounces, 3) ],
+  triggers: [ On(Bounce, [ SpawnProjectile(count: 2, spread_deg: 30, damage_mul: 0.5) ]) ],
+  visuals: ( tint: "#7CF8FF", trail: "spark", glow: 1.5, impact_vfx: "my_mod:zap" ),
+)
+```
+
+WASM interface (WIT, semver-versioned):
+- **Host → mod:** `on-events(ctx, events: list<event>) -> list<command>`. It's called **once per tick per mod**, batched, and only with events from archetypes that use that mod's scripted effects.
+- **Commands, not mutation:** the mod returns `spawn-projectile`, `apply-status`, `modify-stat`, `emit-vfx`, `deal-damage`. These go through the same budgeted queue as built-in cards, so a mod can't bypass the budgets.
+- **Read-only queries:** `player(id)`, `projectiles-near(pos, r, max)`, `map-raycast`.
+- **Deterministic helpers:** `ctx.rng()` and math helpers. There's no wall clock, filesystem or network access.
+
+## 9. Art direction options
+
+The pick changes palettes, map shapes and post-FX defaults. The rendering tech is the same for all three.
+
+**A. Neon Ink (recommended).** Dark desaturated backgrounds (charcoal `#14161C`, slate `#2A2F3A`), flat geometric maps in muted tones, and chunky flat-color players with thick dark outlines. Projectiles and effects are saturated emissive neon with heavy bloom: hot pink `#FF3D7F`, cyan `#3DF5FF`, lime `#B6FF3D`, amber `#FFB23D`. Hits leave ink/paint splatter decals in the shooter's color. It offers the best readability in chaos: dark ground plus bright projectiles.
+
+**B. Paper Cut.** Warm paper backgrounds (`#F2E8D5`, `#D9C7A7`), layered cut-paper parallax, bold flat primaries (red `#E63946`, blue `#1D4ED8`, yellow `#FFC93C`, ink black `#1B1B1B`). Bloom stays restrained, and effects read as bold graphic shapes, confetti and paint. It's more distinctive and poster-like, but harder to keep readable at 50k bullets on a light background.
+
+**C. Void Arcade.** Near-black (`#05060A`) with a faint grid, and everything drawn as glowing vector outlines in an electric palette (violet `#9B5CFF`, cyan `#00E5FF`, magenta `#FF2BD6`, white-hot cores). Bloom, chromatic aberration and optional scanlines are pushed to the max. It's the most "crazy" looking, but the least characterful players.
+
+## 10. Top risks
+
+| Risk | Mitigation |
+|---|---|
+| **Float determinism across platforms/compilers** | Strict op rules (§7), `libm`, NaN canonicalization in WASM, cross-platform replay test in CI, and a per-tick checksum desync detector. The `Real` alias allows a fixed-point fallback without rewriting gameplay code. |
+| **Particle overdraw on low-end GPUs** (and slow software rendering in CI) | Particle size caps, the VFX budget scaler, quality presets, and an overdraw heatmap debug view. Perf targets are only claimed from measurements on real hardware. Headless CI checks correctness and CPU time. |
+| **WASM call overhead / mod scope creep** | Batched once-per-tick calls, mods subscribe only to the triggers they use, commands go through the shared budgets, and the API surface stays small and versioned. |
+
+---
+
+## Milestone status
+
+- [ ] M1 – Core skeleton + look
+- [ ] M2 – Projectiles, collision & trails
+- [ ] M3 – GPU particles & juice
+- [ ] M4 – Effects & cards
+- [ ] M5 – Modding
+- [ ] M6 – Netcode
+- [ ] M7 – Polish
