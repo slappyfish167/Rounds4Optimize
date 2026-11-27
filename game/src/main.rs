@@ -322,6 +322,8 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         gpu_ms = tr.elapsed().as_secs_f32() * 1e3;
         perf.gpu_ms = Some(gpu_ms);
         perf.render_ms = gpu_ms;
+        perf.frame_ms = gpu_ms;
+        perf.fps = 1000.0 / gpu_ms.max(0.001);
     }
     let px = capture.read_rgba(&gpu);
     let file = std::fs::File::create(path)?;

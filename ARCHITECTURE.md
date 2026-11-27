@@ -120,6 +120,9 @@ There are two separate degradation systems, for a reason:
 
 The HUD shows a small "CHAOS OVERFLOW ×n" tag whenever L1+ is active.
 
+*Implemented so far (M2):* L1/L3 at the spawn site. If a shot or emitter request doesn't fit in the remaining pool room or spawn budget,
+an evenly spread subset spawns, carrying the full requested damage (`merged` records the factor). Spawn work is O(spawned), never O(requested).
+
 **VFX degradation is cosmetic, so it may use real frame timings** (see §6).
 
 ## 5. One rendered frame
@@ -173,6 +176,8 @@ The post-FX stack (distortion, bloom, composite) totals about 0.75 ms, under the
 - **Juice** (CPU side, cheap): trauma-based shake (Perlin, trauma² falloff), hit-stop (render-time freeze of interpolation; the sim keeps ticking), and camera punch and zoom.
 - **Budget scaler:** an EMA of GPU frame time (timestamp queries when available, otherwise CPU frame time) drives a scale factor `s ∈ [0.1, 1]`, applied to spawn rate, particle lifetime, trail length and bloom resolution. Above a density threshold, cosmetic particles also fade and desaturate so players and bullets stay readable.
 - **Readability guarantees:** players render after particles with a rim/outline pass, and every projectile carries its owner color in its core.
+  *(Implemented in M2.)* Players are drawn twice: once in HDR, which feeds their rim glow into bloom, and once on the tonemapped output, so they're never washed out.
+  A screen-density factor shrinks and dims bullet halos, trails, flashes, bloom and exposure as the arena fills, while bullet cores keep their owner colour.
 
 ## 7. Determinism strategy
 
@@ -236,8 +241,8 @@ The pick changes palettes, map shapes and post-FX defaults. The rendering tech i
 
 ## Milestone status
 
-- [ ] M1 – Core skeleton + look
-- [ ] M2 – Projectiles, collision & trails
+- [x] M1 – Core skeleton + look
+- [x] M2 – Projectiles, collision & trails (see README for measured results)
 - [ ] M3 – GPU particles & juice
 - [ ] M4 – Effects & cards
 - [ ] M5 – Modding
