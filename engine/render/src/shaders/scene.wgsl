@@ -39,6 +39,14 @@ fn block_shadow(w: vec2<f32>) -> f32 {
     return s;
 }
 
+// 1D value noise (cheap: two hashes).
+fn vnoise1(x: f32) -> f32 {
+    let i = floor(x);
+    let f = fract(x);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(hash11(i), hash11(i + 1.0), u);
+}
+
 fn dust_motes(w: vec2<f32>, t: f32) -> f32 {
     var m = 0.0;
     for (var l = 0; l < 2; l = l + 1) {
@@ -48,11 +56,14 @@ fn dust_motes(w: vec2<f32>, t: f32) -> f32 {
         let cell = floor(q);
         let f = fract(q);
         let h1 = hash21(cell + vec2<f32>(fl * 17.0, 3.0));
+        if (h1 < 0.62) {
+            continue;
+        }
         let h2 = hash21(cell.yx * 1.37 + vec2<f32>(5.0 + fl, 9.0));
         let c = vec2<f32>(0.2 + 0.6 * h1, 0.2 + 0.6 * h2);
         let d = length((f - c) * sz);
         let tw = 0.5 + 0.5 * sin(t * (0.7 + h1 * 1.4) + h2 * 6.2831);
-        m += smoothstep(0.055, 0.015, d) * tw * step(0.62, h1);
+        m += smoothstep(0.055, 0.015, d) * tw;
     }
     return m;
 }
@@ -66,14 +77,14 @@ fn fs_background(i: FullscreenOut) -> @location(0) vec4<f32> {
     let d = length((w - centre) / vec2<f32>(26.0, 15.0));
     var col = mix(P.bg_b.rgb, P.bg_a.rgb, smoothstep(1.25, 0.0, d));
     // Soft painted mottling.
-    col *= 0.86 + 0.28 * value_noise(w * 0.16 + vec2<f32>(tt * 0.01, 0.0));
+    col *= 0.86 + 0.28 * (0.5 + 0.28 * sin(w.x * 0.23 + tt * 0.07) + 0.22 * sin(w.y * 0.37 - w.x * 0.11 + 1.7));
 
     // Diagonal light shafts: wide soft bands across the light direction.
     let across = dot(w, vec2<f32>(-LIGHT_DIR.y, LIGHT_DIR.x));
     let along = dot(w, LIGHT_DIR);
     let sway = sin(tt * 0.08) * 1.2;
-    let band = smoothstep(0.50, 0.92, value_noise(vec2<f32>(across * 0.17 + sway * 0.2, 3.7)))
-             + 0.5 * smoothstep(0.55, 0.95, value_noise(vec2<f32>(across * 0.41 - 11.0, 8.1)));
+    let band = smoothstep(0.50, 0.92, vnoise1(across * 0.17 + sway * 0.2 + 7.3))
+             + 0.5 * smoothstep(0.55, 0.95, vnoise1(across * 0.41 - 11.0));
     let reach = 1.0 - 0.75 * smoothstep(-18.0, 26.0, along);
     let shadow = block_shadow(w);
     let lit = 1.0 - shadow;
