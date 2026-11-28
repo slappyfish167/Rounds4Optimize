@@ -79,7 +79,7 @@ about 120 MB.
 ## Tests
 
 * `engine/sim/tests/rollback.rs`: save / load / re-simulate equals a straight run, over whole matches (fights, picks, votes, abilities,
-  deployables, merging), including re-simulating **after simulating wrong inputs**, 2 and 4 players, a 20k-bullet crowd, and an exhaustive
+  deployables, merging), including re-simulating **after simulating wrong inputs**, 2, 4 and 16 players, a 20k-bullet crowd, and an exhaustive
   "every single tick is repeatable from its snapshot" check. Mutation-checked: removing RNG or deferred-event restore fails them.
 * `engine/sim/tests/zero_alloc.rs`: save and load do not allocate after warm-up.
 * `engine/script`: `scripts_are_stateless_across_calls`, `scripted_cards_survive_rollback` (neon_pack cards, rollback every 53 ticks).
@@ -106,6 +106,77 @@ about 120 MB.
 window absorbs a slow tick (the sim catches up), but a sustained 50k-bullet match online will need the sim itself to be faster or the
 bullet budget lower: see "Known gaps".
 
+## 16 players
+
+Online caps (`ss_net::lobby::check_players`): **plain UDP 2 to 8** (every peer must reach every other peer; a full mesh behind home
+NATs gets unreliable past 8), **Steam relay 2 to 16**. Local and bot matches take up to 16 (`ss_sim::MAX_PLAYERS`). Anything else is
+refused with a readable reason (e.g. "plain-UDP matches allow 2 to 8 players, not 12 (host through Steam for up to 16, or play
+locally with bots)"). The topology is unchanged (full mesh); a host-relayed star is future work.
+
+**Packets.** Unchanged format: a packet holds one sender's unacked inputs (at most 64 x 8 bytes) plus up to 4 checksums, at most 589
+bytes at any player count. The cost of a big lobby is fan-out: 15 packets per sent tick per peer at 16 players. Estimated upstream
+per peer at 16 players: ~200-byte steady-state packets (100 ms RTT) x 15 x 120 Hz ≈ 0.4 MB/s, worst case (64 unacked inputs) ≈ 1 MB/s.
+That is fine on the relay for friends' lobbies but is the main reason to consider a star topology or 60 Hz input bundling later.
+
+**Snapshots** (`snapshot_cost`, every player holding a 6-card loadout, stress bullets, 4 threads):
+
+| players | bullets | tick | save | load | snapshot |
+|---|---|---|---|---|---|
+| 2 | 10,000 | 0.25 ms | 0.014 ms | 0.014 ms | 0.76 MB |
+| 16 | 10,000 | 0.39 ms | 0.015 ms | 0.015 ms | 0.76 MB |
+| 2 | 50,000 | 0.80 ms | 0.21 ms | 0.21 ms | 3.8 MB |
+| 16 | 50,000 | 1.51 ms | 0.23 ms | 0.23 ms | 3.8 MB |
+| 2 | 112,000 | 4.1 ms | 0.34 ms | 0.35 ms | 6.1 MB |
+| 16 | 111,000 | 4.4 ms | 0.34 ms | 0.34 ms | 6.0 MB |
+
+Save/load do not depend on the player count (players and loadouts are a few KB; loadouts are shared by `Arc`). The tick does: each
+bullet tests every living enemy target in the integrate pass, so it is O(bullets x targets) (19 targets at 16 players vs 1 to 3).
+
+**`World::step` with N bots really fighting** (`cargo run --release -p ss_sim --features profile --example melee -- N 120 CARDS`,
+full matches with picks and votes, CARDS = bullet-heavy cards each player starts with; fighting ticks only):
+
+| bots | start cards | avg | p99 | max | ticks > 8.33 ms | peak bullets |
+|---|---|---|---|---|---|---|
+| 4 | 0 | 0.001 ms | 0.002 ms | 0.04 ms | 0 | 34 |
+| 16 | 0 | 0.13 ms | 1.4 ms | 12-17 ms | 2 | 139k |
+| 4 | 6 | 0.21 ms | 3.5 ms | 25 ms | 30 | 154k |
+| 16 | 6 | 0.70 ms | 9.7 ms | 14 ms | 29 | 151k |
+| 4 | 12 | 0.44 ms | 4.5 ms | 26 ms | 63 | 155k |
+| 16 | 12 | 1.8 ms | 14 ms | 20 ms | 88 | 154k |
+
+Every tick over budget at every player count is the **L2 merge pass** (10 to 28 ms in one tick), which runs every 4th tick once live
+bullets pass 50% of the pool (131k). That spike is pre-existing (4 bots hit it too); 16 players reach the cap sooner and more often, and
+the average tick grows with the target count. With the sequential draft a 16-bot match spends about 2/3 of its time in pick screens.
+
+**Soak** (`soak -- BULLETS 60 0.05 SECONDS 2 PLAYERS`, all peers in one thread, per-peer update cost):
+
+| peers | bullets | avg | p99 | max | rollbacks (all peers) | stalls | checkpoints |
+|---|---|---|---|---|---|---|---|
+| 2 | 10,000 | 1.4 ms | 3.5 ms | 64 ms* | 3,544 | 0 | 119 equal |
+| 16 | 10,000 | 2.5 ms | 6.1 ms | 38 ms* | 28,635 | 0 | 1,785 equal |
+| 2 | 50,000 | 4.9 ms | 12.1 ms | 21 ms | 3,546 | 0 | 119 equal |
+| 8 | 50,000 | 7.0 ms | 17.4 ms | 72 ms* | 7,112 | 0 | 413 equal |
+| 16 | 50,000 | 8.6 ms | 20.7 ms | 57 ms* | 14,235 | 0 | 885 equal |
+
+(*single outliers while 2 to 16 peers share one thread; p99 is the meaningful column.) No stalls and no desyncs with 8 or 16 peers
+(`max_prediction` 24 ticks is never reached at 60 ms + jitter + 5% loss). Up to about 10k bullets, 16 players stay inside the 8.3 ms
+budget with rollbacks. **At 50k bullets 16 players are over budget** (avg 8.6 ms, p99 21 ms per peer), as 2 players already were at p99.
+
+**Proposed fixes** (not done here; budgets are unchanged):
+1. *Merge spikes:* make L2 merging incremental (a quarter of the spatial cells per tick, deterministic order) or run its per-cell
+   merges in parallel (cells are independent; write results back in cell order). This removes the 10-28 ms single-tick spikes at
+   every player count.
+2. *Target scaling:* bin living targets into a coarse grid once per tick (16 players + deployables) so each bullet tests only nearby
+   targets instead of all ~19; integer threat counts stay deterministic. Expected to bring the 16-player integrate back near the
+   2-player cost.
+3. *Online big lobbies:* until 1-2 land, a per-lobby bullet budget for 9+ player online matches (a `Ruleset` field) is the safe
+   lever. It would be a deliberate, visible setting, not a silent budget cut.
+4. *Draft time:* simultaneous picks for large lobbies (the `draft_style` default proposed in GAMEMODES.md).
+
+Tests: `rollback_matches_with_sixteen_players` (9,000 ticks, wrong-input re-simulation), 16-player golden checksum and zero-alloc tick +
+save/load, `eight_players_lossy_network` and `sixteen_players_relay_network` (simulated network, every checkpoint equals the
+authoritative replay, no stalls), UDP lobby caps and an 8-player loopback handshake, Steam lobby flow with 16 and 17 players.
+
 ## Known gaps
 
 * **Cross-platform determinism is not verified here.** All checks ran on one Linux machine. `engine/sim/tests/golden.rs` pins exact
@@ -113,5 +184,5 @@ bullet budget lower: see "Known gaps".
 * Plain-UDP mode has no NAT traversal (Steam mode does, via the relay). No public matchmaking, spectators or replay file format (the session can record confirmed inputs, `record_inputs`).
 * Peers that drop end the match (no AI takeover).
 * Input delay is fixed per match (no adaptive delay).
-* Rollback cost scales with bullets: see the soak above.
+* Rollback cost scales with bullets, and with players through the per-bullet target test: see the soak above and "16 players".
 * Verified over loopback and a simulated link only; real internet conditions are untested.
