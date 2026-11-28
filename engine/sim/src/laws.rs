@@ -1,8 +1,10 @@
 //! Arena Laws: voted global modifiers that change the rules for everyone.
 //!
-//! Every 2 rounds (or when someone reaches match point) players vote between 3
-//! random laws. The winner is active for the next 2 rounds and replaces the
-//! previous law. Ties go to the trailing player's vote.
+//! By default, every 2 rounds (or when someone reaches match point) players vote
+//! between 3 random laws. The winner is active for the next 2 rounds and replaces
+//! the previous law. Ties go to the trailing player's vote. The ruleset can change
+//! the cadence, duration, allowed laws, or pick laws at random / fix one / turn
+//! them off (`ruleset::LawMode`).
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Law {

@@ -15,7 +15,7 @@
 //!   stackshot --join HOST:PORT                      join one (mod set, sim version and initial state are verified)
 //!   stackshot --net-sim LAT[,JITTER[,LOSS]]         bot opponent in this process over a simulated lossy network
 //!   stackshot --net-delay TICKS                     input delay in 120 Hz ticks (default 3)
-//!   stackshot --mode teams [--teams N] [--rounds N] [--round-time SECS] [--timeout most-hp|draw|ring] [--ff]
+//!   stackshot --mode teams [--teams N] [--rounds N] [--round-time SECS] [--timeout most-hp|draw|ring] [--ff] [--respawn SECS]
 //!                                                   match rules (also the menu's MODE / RULES screens; synced online)
 //!   stackshot --steam-host [N]                      Steam lobby for N players; friends are invited via the overlay
 //!   stackshot --steam-join LOBBY_ID                 join a Steam lobby (Steam also passes +connect_lobby ID)
@@ -290,6 +290,7 @@ fn parse_args() -> Args {
                 };
             }
             "--ff" => a.ruleset.friendly_fire_bullets = true,
+            "--respawn" => a.ruleset.respawn_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5),
             "-h" | "--help" => {
                 println!("{}", include_str!("main.rs").lines().take(31).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);

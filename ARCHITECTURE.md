@@ -274,7 +274,10 @@ Palette tokens: owner colours `#FF3D7F #3DF5FF #B6FF3D #FFB23D`, ink `#0A0D1A`, 
 - **Targets**: integrate tests bullets against up to 8 targets (players, then decoys/turrets); effect fields (attract / erase / slow)
   and dynamic props are applied in the same parallel pass. All entity lists are capped and preallocated.
 - **Round flow**: Fighting → Ending → Picking (losers, gated + weighted offers, underdog 4) → Voting (every 2 rounds / match point)
-  → Fighting; first to `ROUNDS_TO_WIN` → MatchOver → reset. All driven by `PlayerInput`, so it is deterministic and netcode-ready.
+  → Fighting; first to `rounds_to_win` → MatchOver → reset. All driven by `PlayerInput`, so it is deterministic and netcode-ready.
+  Since the game-modes work every number here comes from `World.ruleset` (`engine/sim/src/ruleset.rs`; defaults = the values
+  above), the round winner is mode-dispatched (`World::round_winner`, `Winner::{Player, Team, Draw}`), and players carry a
+  `team` (free-for-all: their own index, so team checks reduce to "anyone else"). See `docs/GAMEMODES.md`.
 
 ## 10. Top risks
 
