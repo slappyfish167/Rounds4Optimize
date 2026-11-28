@@ -6,10 +6,11 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
+use ss_sim::MAX_PLAYERS;
 use ss_sim::world::World;
 use wgpu::util::DeviceExt;
 
-use crate::color::{Style, Theme, hex};
+use crate::color::{OWNER_COLORS, Style, Theme, hex};
 use crate::text::TextBatch;
 use crate::visuals::Visuals;
 use ss_vfx::juice::CameraFx;
@@ -32,7 +33,7 @@ struct Globals {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Palette {
-    owner: [[f32; 4]; 8],
+    owner: [[f32; 4]; OWNER_COLORS],
     arch: [[f32; 4]; MAX_ARCH],
     map_fill: [f32; 4],
     map_rim: [f32; 4],
@@ -506,7 +507,7 @@ impl Renderer {
         };
         let player_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("players"),
-            size: 64 * 4,
+            size: (64 * MAX_PLAYERS) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -681,11 +682,7 @@ impl Renderer {
     }
 
     fn build_palette(world: &World, theme: &Theme, trail_scale: f32, styles: &[u32]) -> Palette {
-        let mut owner = [[1.0; 4]; 8];
-        for (i, c) in Style::owners().iter().enumerate() {
-            owner[i] = hex(*c);
-            owner[i + 4] = hex(*c);
-        }
+        let owner = Style::owners().map(hex);
         let mut arch = [[0.0; 4]; MAX_ARCH];
         for (i, a) in world.archetypes.iter().take(MAX_ARCH).enumerate() {
             // x = trail seconds, scaled by the VFX budget (shorter trails under load).
@@ -1002,16 +999,16 @@ impl Renderer {
         }
 
         // Players.
-        let mut players = [PlayerInst::zeroed(); 4];
+        let mut players = [PlayerInst::zeroed(); MAX_PLAYERS];
         let mut np = 0;
-        for pl in world.players.iter().take(4) {
+        for pl in world.players.iter().take(MAX_PLAYERS) {
             if !pl.alive {
                 continue;
             }
-            let a = &vis.players[pl.index as usize & 3];
+            let a = &vis.players[pl.index as usize % MAX_PLAYERS];
             let pos = pl.prev.lerp(pl.pos, alpha);
             let sc = a.scale();
-            let col = hex(Style::owners()[pl.index as usize & 3]);
+            let col = hex(Style::owner(pl.index as usize));
             let block_cd = (pl.block_cooldown / pl.tuning.block_cooldown.max(0.01)).clamp(0.0, 1.0);
             players[np] = PlayerInst {
                 a: [pos.x, pos.y, sc.x, sc.y],

@@ -2,10 +2,11 @@
 //! flashes. Driven by the sim's one-way visual event stream; never feeds back.
 
 use glam::Vec2;
+use ss_sim::MAX_PLAYERS;
 use ss_sim::events::{VisualEvent, VisualKind};
 use ss_sim::world::World;
 
-use crate::color::{Style, hex};
+use crate::color::{OWNER_COLORS, Style, hex};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Flash {
@@ -54,9 +55,9 @@ pub struct Visuals {
     pub max_flashes: usize,
     /// Cap on flashes spawned per frame (cheap VFX budget until M3's scaler).
     pub spawn_per_frame: usize,
-    pub players: [PlayerAnim; 4],
+    pub players: [PlayerAnim; MAX_PLAYERS],
     pub time: f32,
-    owner_colors: [[f32; 3]; 4],
+    owner_colors: [[f32; 3]; OWNER_COLORS],
     rng: u32,
     pub dropped: u64,
 }
@@ -77,7 +78,7 @@ impl Visuals {
             flashes: Vec::with_capacity(8192),
             max_flashes: 8192,
             spawn_per_frame: 768,
-            players: [PlayerAnim { blink_timer: 2.0, last_hp: -1.0, ..Default::default() }; 4],
+            players: [PlayerAnim { blink_timer: 2.0, last_hp: -1.0, ..Default::default() }; MAX_PLAYERS],
             time: 0.0,
             owner_colors,
             rng: 0x9E37_79B9,
@@ -104,7 +105,7 @@ impl Visuals {
     }
 
     fn color(&self, owner: u8) -> [f32; 3] {
-        self.owner_colors[(owner & 3) as usize]
+        self.owner_colors[owner as usize % OWNER_COLORS]
     }
 
     fn push(&mut self, f: Flash) -> bool {
@@ -190,7 +191,7 @@ impl Visuals {
                     }
                 }
                 VisualKind::Muzzle => {
-                    let p = &mut self.players[(e.owner & 3) as usize];
+                    let p = &mut self.players[e.owner as usize % MAX_PLAYERS];
                     p.recoil = 1.0;
                     Flash {
                         pos: e.pos + e.dir * 0.15,
@@ -456,7 +457,7 @@ impl Visuals {
                     }
                 }
                 VisualKind::Land => {
-                    let p = &mut self.players[(e.owner & 3) as usize];
+                    let p = &mut self.players[e.owner as usize % MAX_PLAYERS];
                     p.squash_vel -= (e.magnitude * 0.22).min(6.0);
                     Flash {
                         pos: e.pos - Vec2::new(0.0, 0.45),
@@ -471,7 +472,7 @@ impl Visuals {
                     }
                 }
                 VisualKind::Jump => {
-                    let p = &mut self.players[(e.owner & 3) as usize];
+                    let p = &mut self.players[e.owner as usize % MAX_PLAYERS];
                     p.squash_vel += 4.0;
                     continue;
                 }
@@ -490,7 +491,7 @@ impl Visuals {
         }
         self.flashes.retain(|f| f.age < f.life);
 
-        for (i, p) in world.players.iter().enumerate().take(4) {
+        for (i, p) in world.players.iter().enumerate().take(MAX_PLAYERS) {
             let mut a = self.players[i];
             // Stretch with vertical speed while airborne; spring back to neutral.
             let target = if p.grounded { 0.0 } else { (p.vel.y * 0.012).clamp(-0.18, 0.22) };

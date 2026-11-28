@@ -27,17 +27,57 @@ pub struct Style;
 impl Style {
     /// Ink used for the thin player outline, eyes and mouths.
     pub const INK: u32 = 0x0A0D1A;
-    /// Player / owner colours: hot pink, cyan, lime, amber.
-    pub const OWNERS: [u32; 4] = [0xFF3D7F, 0x3DF5FF, 0xB6FF3D, 0xFFB23D];
-    /// Colourblind-safe owner colours, after the Okabe-Ito set (orange, sky blue,
-    /// yellow, reddish purple), brightened for a dark backdrop. They differ in
-    /// lightness as well as hue, so they stay apart under protan, deutan and tritan
-    /// vision and in greyscale.
-    pub const OWNERS_COLORBLIND: [u32; 4] = [0xFF8A1F, 0x4DB8FF, 0xF6EE5A, 0xD77FC6];
+    /// Player / owner colours, one per player slot (`ss_sim::MAX_PLAYERS`). The first
+    /// four are the original hot pink, cyan, lime and amber; the rest alternate hue
+    /// families and lightness so neighbouring slots never look alike, and all of them
+    /// stay bright on the dark navy backdrop (tested below).
+    pub const OWNERS: [u32; OWNER_COLORS] = [
+        0xFF3D7F, 0x3DF5FF, 0xB6FF3D, 0xFFB23D, // pink, cyan, lime, amber
+        0xA66BFF, 0xFF5A36, 0x2BFFB0, 0xFFF35C, // violet, red, mint, yellow
+        0x4D7DFF, 0xFF5CF0, 0xE8E8F2, 0xFF9EC8, // blue, magenta, white, rose
+        0xC98A4B, 0x9DB8FF, 0x2DB84D, 0xFFCFA0, // bronze, periwinkle, green, peach
+    ];
+    /// Colourblind-safe owner colours. The first four follow the Okabe-Ito set
+    /// (orange, sky blue, yellow, reddish purple), brightened for a dark backdrop;
+    /// they differ in lightness as well as hue, so they stay apart under protan,
+    /// deutan and tritan vision and in greyscale. Slots 5..16 were picked greedily to
+    /// stay apart from every earlier slot under normal, protan, deutan and tritan
+    /// vision (simulated, tested below). Sixteen colours can't be as far apart as
+    /// four, so the HUD's numbered player tags carry identity too.
+    pub const OWNERS_COLORBLIND: [u32; OWNER_COLORS] = [
+        0xFF8A1F, 0x4DB8FF, 0xF6EE5A, 0xD77FC6, // orange, sky blue, yellow, purple
+        0x8844FF, 0xDD0044, 0xCCFFDD, 0xAA9988, // violet, crimson, pale mint, taupe
+        0x5566CC, 0x66FF99, 0xAA6600, 0xCC3388, // slate blue, spring green, ochre, plum
+        0xFFBBEE, 0x88BB66, 0x008855, 0xBBDD66, // pale pink, sage, teal green, pear
+    ];
+    /// Short names for the default colours (win banners, lobby lists).
+    pub const OWNER_NAMES: [&'static str; OWNER_COLORS] = [
+        "PINK",
+        "CYAN",
+        "LIME",
+        "AMBER",
+        "VIOLET",
+        "RED",
+        "MINT",
+        "YELLOW",
+        "BLUE",
+        "MAGENTA",
+        "WHITE",
+        "ROSE",
+        "BRONZE",
+        "PERIWINKLE",
+        "GREEN",
+        "PEACH",
+    ];
 
     /// The active owner palette (see [`Style::set_colorblind`]).
-    pub fn owners() -> [u32; 4] {
+    pub fn owners() -> [u32; OWNER_COLORS] {
         if COLORBLIND.load(std::sync::atomic::Ordering::Relaxed) { Self::OWNERS_COLORBLIND } else { Self::OWNERS }
+    }
+
+    /// The active colour of owner `i` (non-player owners wrap around).
+    pub fn owner(i: usize) -> u32 {
+        Self::owners()[i % OWNER_COLORS]
     }
 
     /// Switch the owner palette. Cosmetic only; the renderer must refresh its
@@ -50,6 +90,9 @@ impl Style {
         COLORBLIND.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
+
+/// One colour per player slot.
+pub const OWNER_COLORS: usize = ss_sim::MAX_PLAYERS;
 
 static COLORBLIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -142,6 +185,74 @@ impl Default for Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn luminance(rgb: u32) -> f32 {
+        let c = hex(rgb);
+        0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    }
+
+    /// CIE L*a*b* (D65) of an sRGB hex colour, optionally seen through a colour
+    /// vision deficiency (Machado et al. 2009, severity 1, on linear RGB).
+    fn lab_cvd(rgb: u32, cvd: Option<&[[f32; 3]; 3]>) -> [f32; 3] {
+        let mut c = hex(rgb);
+        if let Some(m) = cvd {
+            let s = c;
+            for i in 0..3 {
+                c[i] = (m[i][0] * s[0] + m[i][1] * s[1] + m[i][2] * s[2]).clamp(0.0, 1.0);
+            }
+        }
+        let x = (0.4124 * c[0] + 0.3576 * c[1] + 0.1805 * c[2]) / 0.9505;
+        let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let z = (0.0193 * c[0] + 0.1192 * c[1] + 0.9505 * c[2]) / 1.089;
+        let f = |t: f32| if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 };
+        let (fx, fy, fz) = (f(x), f(y), f(z));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
+    fn lab(rgb: u32) -> [f32; 3] {
+        lab_cvd(rgb, None)
+    }
+
+    fn de(a: [f32; 3], b: [f32; 3]) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    }
+
+    const PROTAN: [[f32; 3]; 3] = [[0.152286, 1.052583, -0.204868], [0.114503, 0.786281, 0.099216], [-0.003882, -0.048116, 1.051998]];
+    const DEUTAN: [[f32; 3]; 3] = [[0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.011820, 0.042940, 0.968881]];
+    const TRITAN: [[f32; 3]; 3] = [[1.255528, -0.076749, -0.178779], [-0.078411, 0.930809, 0.147602], [0.004733, 0.691367, 0.303900]];
+
+    #[test]
+    fn colourblind_palette_stays_apart_under_simulated_cvd() {
+        for (name, m) in [("protan", &PROTAN), ("deutan", &DEUTAN), ("tritan", &TRITAN)] {
+            let pal = Style::OWNERS_COLORBLIND;
+            for (i, &a) in pal.iter().enumerate() {
+                for (j, &b) in pal.iter().enumerate().skip(i + 1) {
+                    let d = de(lab_cvd(a, Some(m)), lab_cvd(b, Some(m)));
+                    assert!(d >= 15.0, "{name}: colourblind colours {i} ({a:06x}) and {j} ({b:06x}) look alike: dE {d:.1}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sixteen_owner_colours_are_distinct_and_readable() {
+        let bg = luminance(Theme::DEFAULT.bg_center).max(luminance(Theme::ICE.bg_center)).max(luminance(Theme::SAND.bg_center));
+        for (name, pal, min_de) in [("default", Style::OWNERS, 25.0), ("colourblind", Style::OWNERS_COLORBLIND, 20.0)] {
+            for (i, &a) in pal.iter().enumerate() {
+                // WCAG contrast against the brightest backdrop centre.
+                let contrast = (luminance(a) + 0.05) / (bg + 0.05);
+                assert!(contrast >= 3.0, "{name} colour {i} ({a:06x}) contrast {contrast:.2}");
+                for (j, &b) in pal.iter().enumerate().skip(i + 1) {
+                    let de = de(lab(a), lab(b));
+                    assert!(de >= min_de, "{name} colours {i} ({a:06x}) and {j} ({b:06x}) too close: dE {de:.1}");
+                }
+            }
+            let mut uniq = pal.to_vec();
+            uniq.sort_unstable();
+            uniq.dedup();
+            assert_eq!(uniq.len(), OWNER_COLORS, "{name} palette has duplicates");
+        }
+    }
 
     #[test]
     fn themes_resolve_by_name_and_cycle() {

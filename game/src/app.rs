@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ss_core::time::FixedTimestep;
-use ss_net::lobby::{Client, ClientStatus, Host, HostStatus, Setup};
+use ss_net::lobby::{Client, ClientStatus, Host, HostStatus, Route, Setup, check_players};
 use ss_render::color::{Style, Theme};
 use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
 use ss_sim::bot::Bot;
 use ss_sim::events::VisualEvent;
-use ss_sim::{PlayerInput, World};
+use ss_sim::{MAX_PLAYERS, PlayerInput, World};
 use ss_vfx::{Quality, SliderKind};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -96,8 +96,8 @@ pub struct Game {
     udp: Option<UdpLobby>,
     lobby_lines: Vec<String>,
     pads: Vec<(usize, String)>,
-    hp_last: [f32; 4],
-    alive_last: [bool; 4],
+    hp_last: [f32; MAX_PLAYERS],
+    alive_last: [bool; MAX_PLAYERS],
 }
 
 impl Game {
@@ -225,7 +225,7 @@ impl Game {
     fn simulate(&mut self, ticks: u32, menu_open: bool) {
         ss_core::zone!("simulate");
         let n = self.world.players.len();
-        let mut inputs = [PlayerInput::default(); 4];
+        let mut inputs = [PlayerInput::default(); MAX_PLAYERS];
         for _ in 0..ticks {
             if self.net.is_some() {
                 // Netplay: our input goes to the rollback session, which simulates (and
@@ -272,7 +272,7 @@ impl Game {
 
     /// Rumble the pads of local players who got hurt or died.
     fn rumble(&mut self) {
-        for (i, p) in self.world.players.iter().enumerate().take(4) {
+        for (i, p) in self.world.players.iter().enumerate().take(MAX_PLAYERS) {
             let was = (self.hp_last[i], self.alive_last[i]);
             self.hp_last[i] = p.hp;
             self.alive_last[i] = p.alive;
@@ -507,13 +507,13 @@ impl Game {
 
     fn after_new_world(&mut self) {
         self.timestep = FixedTimestep::default();
-        self.bots = (0..4).map(|i| Bot::new(random_seed() ^ (i + 1))).collect();
+        self.bots = (0..MAX_PLAYERS as u64).map(|i| Bot::new(random_seed() ^ (i + 1))).collect();
         self.audio.stop_all();
         self.audio.set_arena(self.world.map.size.x);
         self.cues.reset();
         self.input.keys.release();
-        self.hp_last = [0.0; 4];
-        self.alive_last = [false; 4];
+        self.hp_last = [0.0; MAX_PLAYERS];
+        self.alive_last = [false; MAX_PLAYERS];
         self.rebuild_renderer();
     }
 
@@ -523,7 +523,7 @@ impl Game {
     }
 
     pub fn start_local(&mut self, controls: Vec<Control>, map: Option<String>, rounds: u32) {
-        let controls: Vec<Control> = controls.into_iter().take(4).collect();
+        let controls: Vec<Control> = controls.into_iter().take(MAX_PLAYERS).collect();
         let mut controls = controls;
         while controls.len() < 2 {
             controls.push(Control::Bot);
@@ -543,7 +543,10 @@ impl Game {
             self.glue.track(&self.world, self.me, false, ss_sim::cards::CardPool::builtin().len());
         }
         let humans = self.controls.iter().filter(|c| **c != Control::Bot).count();
-        self.perf.toast(format!("{} PLAYERS, {humans} HUMAN: FIRST TO {}", n, self.world.rounds_to_win));
+        match self.world.map.spawn_warning(n as usize) {
+            Some(w) => self.perf.toast(format!("! {}", w.to_uppercase())),
+            None => self.perf.toast(format!("{} PLAYERS, {humans} HUMAN: FIRST TO {}", n, self.world.rounds_to_win)),
+        }
     }
 
     fn start_netsim(&mut self, players: u8, link: ss_net::transport::Link) {
@@ -561,6 +564,11 @@ impl Game {
     }
 
     fn host_udp(&mut self, port: u16, players: u8) {
+        if let Err(why) = check_players(players, Route::Udp) {
+            eprintln!("cannot host: {why}");
+            self.perf.toast(why.to_uppercase());
+            return;
+        }
         let mut setup = Setup {
             seed: if self.args.seed_set { self.args.seed } else { random_seed() },
             players,
@@ -658,6 +666,10 @@ impl Game {
     fn steam_host(&mut self, players: u8) {
         if !self.glue.p.online_services() {
             self.perf.toast("STEAM IS NOT RUNNING".into());
+            return;
+        }
+        if let Err(why) = check_players(players, Route::SteamRelay) {
+            self.perf.toast(why.to_uppercase());
             return;
         }
         // Practice against a bot until friends arrive; the online match starts then.
@@ -844,7 +856,7 @@ impl ApplicationHandler for App {
             renderer,
             world,
             visuals: Visuals::new(),
-            bots: (0..4).map(|i| Bot::new(self.args.seed ^ (i + 1))).collect(),
+            bots: (0..MAX_PLAYERS as u64).map(|i| Bot::new(self.args.seed ^ (i + 1))).collect(),
             net,
             me,
             controls,
@@ -879,8 +891,8 @@ impl ApplicationHandler for App {
             udp: None,
             lobby_lines: Vec::new(),
             pads: Vec::new(),
-            hp_last: [0.0; 4],
-            alive_last: [false; 4],
+            hp_last: [0.0; MAX_PLAYERS],
+            alive_last: [false; MAX_PLAYERS],
         };
         game.apply_settings();
         if self.args.reduced {

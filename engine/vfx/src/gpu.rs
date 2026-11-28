@@ -35,7 +35,7 @@ struct FrameU {
     ints: [u32; 4],
     caps: [u32; 4],
     map: [f32; 4],
-    owners: [[f32; 4]; 8],
+    owners: [[f32; 4]; crate::vfx::OWNER_SLOTS],
     rects: [[f32; 4]; MAX_RECTS],
 }
 

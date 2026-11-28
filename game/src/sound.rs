@@ -4,8 +4,8 @@
 //! netplay and in the attract-mode demo behind the menu.
 
 use ss_audio::{Audio, SoundId};
-use ss_sim::World;
 use ss_sim::world::RoundPhase;
+use ss_sim::{MAX_PLAYERS, World};
 
 #[derive(Default)]
 pub struct Cues {
@@ -17,7 +17,7 @@ enum Key {
     Fighting(u32),
     Ending(u32),
     Picking { round: u32, picker: u8, cursor: u8, chosen: bool },
-    Voting { round: u32, cursors: [u8; 4], votes: [u8; 4], result: bool },
+    Voting { round: u32, cursors: [u8; MAX_PLAYERS], votes: [u8; MAX_PLAYERS], result: bool },
     MatchOver,
 }
 

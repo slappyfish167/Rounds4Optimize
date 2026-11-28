@@ -166,7 +166,7 @@ impl Extras {
     pub fn build_world(&mut self, world: &World, alpha: f32) {
         self.ents.clear();
         let owner_col = |o: u8| {
-            let c = hex(Style::owners()[(o & 3) as usize]);
+            let c = hex(Style::owner(o as usize));
             [c[0], c[1], c[2], 1.0]
         };
         if let Some(r) = world.ring_radius() {

@@ -31,7 +31,7 @@ struct Frame {
     caps: vec4<u32>,
     // arena size xy, rect count, -
     map: vec4<f32>,
-    owners: array<vec4<f32>, 8>,
+    owners: array<vec4<f32>, 17>, // vfx::OWNER_SLOTS: 16 players + neutral
     rects: array<vec4<f32>, 64>,
 };
 

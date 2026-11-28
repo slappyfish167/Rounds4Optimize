@@ -33,7 +33,7 @@ fn vs_particle(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32)
     let p = particles[alive[base + ii]];
     let e = E[p.info & 63u];
     let t = clamp(p.age / p.life, 0.0, 1.0);
-    let owner = F.owners[(p.info >> 8u) & 7u].rgb;
+    let owner = F.owners[min((p.info >> 8u) & 0xFFu, 16u)].rgb;
     // Readability under chaos: cosmetic particles shrink, fade and desaturate
     // as the arena fills (F.t.z is the renderer's density factor).
     let dens = F.t.z;

@@ -11,10 +11,12 @@ use std::fmt::Write;
 
 use glam::Vec2;
 use ss_audio::SoundId;
+use ss_net::lobby::{MAX_RELAY_PLAYERS, MAX_UDP_PLAYERS};
 use ss_render::Renderer;
 use ss_render::color::{Style, hex};
 use ss_render::text::TextBatch;
 use ss_render::ui::{XInst, uik};
+use ss_sim::MAX_PLAYERS;
 use ss_vfx::Quality;
 
 use crate::input::{Action, Source};
@@ -64,7 +66,9 @@ pub enum SlotChoice {
 
 #[derive(Clone, Debug)]
 pub struct LocalSetup {
-    pub slots: [SlotChoice; 4],
+    /// One per player slot. Humans are limited by input devices (one keyboard, one
+    /// per pad); every other slot is a bot or off.
+    pub slots: [SlotChoice; MAX_PLAYERS],
     pub map: usize,
     pub rounds: u32,
 }
@@ -105,6 +109,8 @@ enum Id {
     Quit,
     Back,
     Slot(u8),
+    /// Total players: turns the first free slot into a bot / the last bot off.
+    Players,
     Map,
     Rounds,
     Start,
@@ -182,19 +188,30 @@ pub struct Front {
     pub text_focus: bool,
     /// Sounds to play (drained by the game).
     pub sfx: Vec<SoundId>,
-    hover: [f32; 24],
+    hover: [f32; MAX_ROWS],
     opened_t: f32,
     time: f32,
-    rows: Vec<(Vec2, Vec2)>,
+    /// Drawn rows: (item index, centre, half size), for mouse hit tests.
+    rows: Vec<(usize, Vec2, Vec2)>,
+    /// First item shown when a screen has more rows than fit (Local with 16 slots).
+    scroll: usize,
 }
 
-const MAX_ROWS: usize = 24;
+const MAX_ROWS: usize = 32;
+
+/// Default local slots: keyboard vs one bot.
+fn default_slots() -> [SlotChoice; MAX_PLAYERS] {
+    let mut s = [SlotChoice::Off; MAX_PLAYERS];
+    s[0] = SlotChoice::Keyboard;
+    s[1] = SlotChoice::Bot;
+    s
+}
 
 impl Front {
     pub fn new(settings: &Settings) -> Self {
         Self {
             stack: Vec::new(),
-            local: LocalSetup { slots: [SlotChoice::Keyboard, SlotChoice::Bot, SlotChoice::Off, SlotChoice::Off], map: 0, rounds: 5 },
+            local: LocalSetup { slots: default_slots(), map: 0, rounds: 5 },
             host_players: 2,
             port_text: settings.host_port.to_string(),
             join_text: settings.last_join.clone(),
@@ -205,6 +222,7 @@ impl Front {
             opened_t: 0.0,
             time: 0.0,
             rows: Vec::with_capacity(MAX_ROWS),
+            scroll: 0,
         }
     }
 
@@ -219,6 +237,7 @@ impl Front {
     pub fn open(&mut self, s: Screen) {
         self.stack.push((s, 0));
         self.opened_t = 0.0;
+        self.scroll = 0;
     }
 
     /// Replace the whole stack (e.g. back to the main menu).
@@ -235,6 +254,7 @@ impl Front {
     fn pop(&mut self) {
         self.stack.pop();
         self.opened_t = 0.0;
+        self.scroll = 0;
         self.sfx.push(SoundId::UiBack);
     }
 
@@ -251,11 +271,16 @@ impl Front {
 
     /// Defaults for the local screen: keyboard + every connected pad, else a bot.
     pub fn default_local(&mut self, pads: &[(usize, String)]) {
-        let mut slots = [SlotChoice::Keyboard, SlotChoice::Bot, SlotChoice::Off, SlotChoice::Off];
-        for (k, (id, _)) in pads.iter().take(3).enumerate() {
+        let mut slots = default_slots();
+        for (k, (id, _)) in pads.iter().take(MAX_PLAYERS - 1).enumerate() {
             slots[k + 1] = SlotChoice::Pad(*id);
         }
         self.local.slots = slots;
+    }
+
+    /// Players in the local setup (slots not off).
+    pub fn local_players(&self) -> usize {
+        self.local.slots.iter().filter(|s| **s != SlotChoice::Off).count()
     }
 
     fn items(&self, s: Screen, set: &Settings, ctx: &Ctx) -> Vec<Item> {
@@ -271,12 +296,11 @@ impl Front {
                 item(Id::Quit, "QUIT"),
             ],
             Screen::Local => {
-                let mut v: Vec<Item> = (0..4)
-                    .map(|k| {
-                        let label = format!("PLAYER {}", k + 1);
-                        value(Id::Slot(k as u8), &label, slot_name(self.local.slots[k], ctx))
-                    })
-                    .collect();
+                let mut v = vec![value(Id::Players, "PLAYERS", self.local_players().to_string())];
+                v.extend((0..MAX_PLAYERS).map(|k| {
+                    let label = format!("PLAYER {}", k + 1);
+                    value(Id::Slot(k as u8), &label, slot_name(self.local.slots[k], ctx))
+                }));
                 let map = ctx.maps.get(self.local.map).cloned().unwrap_or_else(|| "Foundry".into());
                 v.push(value(Id::Map, "MAP", map.to_uppercase()));
                 v.push(value(Id::Rounds, "FIRST TO", format!("{} ROUNDS", self.local.rounds)));
@@ -362,7 +386,7 @@ impl Front {
         // Mouse: hover selects, click activates (value rows step forward).
         let mut clicked = false;
         if let Some((p, click)) = mouse
-            && let Some(k) = self.rows.iter().position(|(c, h)| (p - *c).abs().cmple(*h).all())
+            && let Some(&(k, _, _)) = self.rows.iter().find(|(_, c, h)| (p - *c).abs().cmple(*h).all())
             && k < n
         {
             if k != cur && items[k].enabled {
@@ -558,7 +582,7 @@ impl Front {
                     opts.push(SlotChoice::Off);
                 }
                 // A device drives one player at most.
-                let taken = |c: SlotChoice, slots: &[SlotChoice; 4]| {
+                let taken = |c: SlotChoice, slots: &[SlotChoice; MAX_PLAYERS]| {
                     matches!(c, SlotChoice::Keyboard | SlotChoice::Pad(_)) && slots.iter().enumerate().any(|(j, s)| j != k && *s == c)
                 };
                 let cur = opts.iter().position(|c| *c == self.local.slots[k]).unwrap_or(0) as i32;
@@ -584,8 +608,26 @@ impl Front {
                 self.local.rounds = R[(i + d).rem_euclid(4) as usize];
                 true
             }
+            Id::Players => {
+                let slots = &mut self.local.slots;
+                if d > 0 {
+                    match slots.iter_mut().find(|s| **s == SlotChoice::Off) {
+                        Some(s) => *s = SlotChoice::Bot,
+                        None => return false,
+                    }
+                } else {
+                    // Never below 2 players; humans stay (change their slot to remove them).
+                    match slots.iter().enumerate().skip(2).rev().find(|(_, s)| **s == SlotChoice::Bot) {
+                        Some((k, _)) => slots[k] = SlotChoice::Off,
+                        None => return false,
+                    }
+                }
+                true
+            }
             Id::HostPlayers => {
-                self.host_players = (self.host_players as i32 - 2 + d).rem_euclid(3) as u8 + 2;
+                // 2..=16; plain UDP refuses more than 8 when hosting (see the info line).
+                let span = MAX_RELAY_PLAYERS as i32 - 1;
+                self.host_players = (self.host_players as i32 - 2 + d).rem_euclid(span) as u8 + 2;
                 true
             }
             Id::Master => step(&mut s.master, d * 10),
@@ -710,6 +752,20 @@ impl Front {
             }
             rts -= 1.0;
         };
+        // Still too many rows (16 player slots on a small screen): show a window that
+        // follows the cursor, with "more" markers above / below.
+        let n_items = items.len().min(MAX_ROWS);
+        let mut visible = n_items;
+        let marker_h = 10.0 * rts;
+        if y + row_h * n_items as f32 > footer_top {
+            // Reserve a line above and below the window for the "more" markers.
+            y += marker_h;
+            visible = ((footer_top - y - marker_h) / row_h).floor().max(0.0) as usize;
+            visible = visible.clamp(3, n_items);
+        }
+        let first = scroll_window(&mut self.scroll, cur, visible, n_items);
+        let more_above = first > 0;
+        let more_below = first + visible < n_items;
         let ts_full = ts;
         let ts = rts;
         let half_w = (230.0 * u)
@@ -723,11 +779,16 @@ impl Front {
             .min(wf * 0.5 - 8.0 * u);
         let gap = 4.0 * u;
         self.rows.clear();
-        for (k, it) in items.iter().enumerate().take(MAX_ROWS) {
-            let slide = ((self.opened_t * 6.0 - k as f32 * 0.25).clamp(0.0, 1.0) - 1.0) * 30.0 * u;
+        let more_col = [0.6, 0.64, 0.78, 1.0];
+        if more_above {
+            let m = "^ MORE";
+            r.text.draw(wf * 0.5 - TextBatch::width(m, ts) * 0.5, y - marker_h + 1.0 * u, ts, more_col, m);
+        }
+        for (j, (k, it)) in items.iter().enumerate().skip(first).take(visible).enumerate() {
+            let slide = ((self.opened_t * 6.0 - j as f32 * 0.25).clamp(0.0, 1.0) - 1.0) * 30.0 * u;
             let c = Vec2::new(wf * 0.5 + slide, y + row_h * 0.5);
             let half = Vec2::new(half_w, row_h * 0.5 - gap * 0.5);
-            self.rows.push((c, half));
+            self.rows.push((k, c, half));
             let hv = self.hover[k];
             let sel = k == cur;
             let fill = if sel { [0.08 + 0.05 * hv, 0.09 + 0.05 * hv, 0.16 + 0.08 * hv, 0.92] } else { [0.03, 0.035, 0.07, 0.78] };
@@ -752,9 +813,13 @@ impl Front {
             }
             y += row_h;
         }
+        if more_below {
+            let m = "v MORE";
+            r.text.draw(wf * 0.5 - TextBatch::width(m, ts) * 0.5, y + 2.0 * u, ts, more_col, m);
+        }
         // The mascot blob on the main menu watches the selected row.
         if screen == Screen::Main
-            && let Some((c, half)) = self.rows.get(cur)
+            && let Some((_, c, half)) = self.rows.iter().find(|(k, _, _)| *k == cur)
         {
             let br = 48.0 * u;
             let look = ((c.y - hf * 0.5) / (hf * 0.5)).clamp(-1.0, 1.0);
@@ -788,18 +853,26 @@ impl Front {
             Screen::Local => {
                 let humans = self.local.slots.iter().filter(|s| matches!(s, SlotChoice::Keyboard | SlotChoice::Pad(_))).count();
                 vec![format!(
-                    "{} PLAYERS, {humans} HUMAN   {} CONTROLLER(S) CONNECTED",
-                    self.local.slots.iter().filter(|s| **s != SlotChoice::Off).count(),
+                    "{} PLAYERS, {humans} HUMAN   {} CONTROLLER(S) CONNECTED   UP TO {MAX_PLAYERS}: EXTRA SLOTS ARE BOTS",
+                    self.local_players(),
                     ctx.pads.len()
                 )]
             }
             Screen::Online => {
-                let mut v = vec!["LAN / UDP: THE HOST'S PORT MUST BE REACHABLE (LAN, VPN OR A FORWARDED PORT)".to_string()];
+                let mut v = vec![format!(
+                    "LAN / UDP: UP TO {MAX_UDP_PLAYERS} PLAYERS; THE HOST'S PORT MUST BE REACHABLE (LAN, VPN OR A FORWARDED PORT)"
+                )];
                 v.push(if ctx.steam {
-                    "STEAM: FRIENDS JOIN THROUGH INVITES OR YOUR FRIENDS LIST".into()
+                    format!("STEAM: UP TO {MAX_RELAY_PLAYERS} PLAYERS; FRIENDS JOIN THROUGH INVITES OR YOUR FRIENDS LIST")
                 } else {
                     format!("! {}", ctx.steam_note)
                 });
+                if self.host_players > MAX_UDP_PLAYERS {
+                    v.push(format!(
+                        "! {} PLAYERS: LAN / UDP HOSTING ALLOWS {MAX_UDP_PLAYERS}; HOST A STEAM LOBBY FOR UP TO {MAX_RELAY_PLAYERS}",
+                        self.host_players
+                    ));
+                }
                 v
             }
             Screen::Lobby => ctx.lobby_lines.iter().map(|l| l.to_uppercase()).collect(),
@@ -837,6 +910,21 @@ impl Front {
             _ => Vec::new(),
         }
     }
+}
+
+/// Keep `cur` inside a `visible`-row window over `n` rows; returns the first shown row.
+fn scroll_window(scroll: &mut usize, cur: usize, visible: usize, n: usize) -> usize {
+    if visible >= n {
+        *scroll = 0;
+        return 0;
+    }
+    if cur < *scroll {
+        *scroll = cur;
+    } else if cur >= *scroll + visible {
+        *scroll = cur + 1 - visible;
+    }
+    *scroll = (*scroll).min(n - visible);
+    *scroll
 }
 
 fn slot_name(s: SlotChoice, ctx: &Ctx) -> String {
@@ -892,7 +980,8 @@ mod tests {
         // The connected pad got player 2 by default.
         assert_eq!(f.local.slots[..2], [SlotChoice::Keyboard, SlotChoice::Pad(7)]);
         // Cycling player 2 back skips the keyboard (player 1 has it) and lands on Bot.
-        press(&mut f, &mut set, &c, k, Action::Down);
+        press(&mut f, &mut set, &c, k, Action::Down); // player 1
+        press(&mut f, &mut set, &c, k, Action::Down); // player 2
         press(&mut f, &mut set, &c, k, Action::Left);
         assert_eq!(f.local.slots[1], SlotChoice::Bot, "{:?}", f.local.slots);
         // The pad presses Start to join: it takes the first bot slot.
@@ -901,8 +990,8 @@ mod tests {
         // A pad pressing Start can't claim a second slot.
         press(&mut f, &mut set, &c, Source::Pad(7), Action::Pause);
         assert_eq!(f.local.slots.iter().filter(|s| **s == SlotChoice::Pad(7)).count(), 1);
-        // Map and start.
-        for _ in 0..3 {
+        // Map and start (past the 14 remaining player slots).
+        for _ in 0..MAX_PLAYERS - 1 {
             press(&mut f, &mut set, &c, k, Action::Down);
         }
         press(&mut f, &mut set, &c, k, Action::Right);
@@ -913,6 +1002,67 @@ mod tests {
         // Back returns to main.
         press(&mut f, &mut set, &c, k, Action::Back);
         assert_eq!(f.screen(), Some(Screen::Main));
+    }
+
+    #[test]
+    fn local_setup_fills_sixteen_slots_with_bots() {
+        let pads = [(1usize, "Pad A".to_string()), (2usize, "Pad B".to_string())];
+        let c = ctx(&pads, &[]);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        f.reset_to(Screen::Main);
+        let k = Source::Keyboard;
+        press(&mut f, &mut set, &c, k, Action::Down);
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.local_players(), 3, "keyboard + two pads");
+        // The PLAYERS row (first) adds bots up to 16, then stops.
+        for _ in 0..20 {
+            press(&mut f, &mut set, &c, k, Action::Right);
+        }
+        assert_eq!(f.local_players(), MAX_PLAYERS);
+        assert_eq!(f.local.slots.iter().filter(|s| **s == SlotChoice::Bot).count(), MAX_PLAYERS - 3);
+        // Removing goes down to 2 players but keeps the humans.
+        for _ in 0..20 {
+            press(&mut f, &mut set, &c, k, Action::Left);
+        }
+        assert_eq!(f.local_players(), 3);
+        assert!(f.local.slots[..3].iter().all(|s| matches!(s, SlotChoice::Keyboard | SlotChoice::Pad(_))));
+        // Player 16 is reachable (Up wraps: BACK, START, FIRST TO, MAP, PLAYER 16) and can be a bot,
+        // but no third pad exists for it.
+        for _ in 0..5 {
+            press(&mut f, &mut set, &c, k, Action::Up);
+        }
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.local.slots[MAX_PLAYERS - 1], SlotChoice::Bot);
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.local.slots[MAX_PLAYERS - 1], SlotChoice::Off, "keyboard and pads are taken");
+    }
+
+    #[test]
+    fn scroll_window_follows_the_cursor() {
+        let mut s = 0;
+        assert_eq!(scroll_window(&mut s, 0, 8, 21), 0);
+        assert_eq!(scroll_window(&mut s, 7, 8, 21), 0);
+        assert_eq!(scroll_window(&mut s, 8, 8, 21), 1);
+        assert_eq!(scroll_window(&mut s, 20, 8, 21), 13);
+        assert_eq!(scroll_window(&mut s, 14, 8, 21), 13);
+        assert_eq!(scroll_window(&mut s, 2, 8, 21), 2);
+        assert_eq!(scroll_window(&mut s, 2, 30, 21), 0, "everything fits");
+    }
+
+    #[test]
+    fn host_players_step_from_2_to_16_and_warn_past_the_udp_cap() {
+        let c = ctx(&[], &[]);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        f.reset_to(Screen::Online);
+        let k = Source::Keyboard;
+        press(&mut f, &mut set, &c, k, Action::Left);
+        assert_eq!(f.host_players, MAX_RELAY_PLAYERS, "wraps from 2 to 16");
+        assert!(f.info(Screen::Online, &c).iter().any(|l| l.contains("LAN / UDP HOSTING ALLOWS 8")));
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.host_players, 2);
+        assert!(!f.info(Screen::Online, &c).iter().any(|l| l.starts_with('!') && l.contains("UDP")));
     }
 
     #[test]

@@ -234,7 +234,7 @@ fn halo_extent() -> f32 {
 @vertex
 fn vs_projectile(@builtin(vertex_index) vi: u32, inst: ProjIn) -> ProjOut {
     let p = mix(inst.prev, inst.pos, G.t.y);
-    let owner = (inst.pmeta >> 16u) & 7u;
+    let owner = (inst.pmeta >> 16u) & 15u;
     let arch = inst.pmeta & 63u;
     let c = quad_corner(vi);
     // Never smaller than ~1.5 px so tiny bullets stay visible.
@@ -340,7 +340,7 @@ struct TrailOut {
 @vertex
 fn vs_trail(@builtin(vertex_index) vi: u32, inst: ProjIn) -> TrailOut {
     let head = mix(inst.prev, inst.pos, G.t.y);
-    let owner = (inst.pmeta >> 16u) & 7u;
+    let owner = (inst.pmeta >> 16u) & 15u;
     let arch = inst.pmeta & 63u;
     let speed = length(inst.vel);
     var o: TrailOut;

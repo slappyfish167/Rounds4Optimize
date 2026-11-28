@@ -63,7 +63,7 @@ impl PerfStats {
 pub struct HudOpts {
     /// Text size multiplier (1, 1.5, 2).
     pub scale: f32,
-    /// "P1".."P4" tags above players.
+    /// "P1".."P16" tags above players.
     pub tags: bool,
     /// Attract demo behind the menu: no scores, no pick/vote screens.
     pub hidden: bool,
@@ -93,10 +93,38 @@ impl MenuAnim {
     }
 }
 
-const NAMES: [&str; 4] = ["PINK", "CYAN", "LIME", "AMBER"];
+const NAMES: [&str; ss_render::color::OWNER_COLORS] = Style::OWNER_NAMES;
+
+fn name(i: usize) -> &'static str {
+    NAMES[i % NAMES.len()]
+}
 
 fn owner(i: usize) -> [f32; 4] {
-    hex(Style::owners()[i & 3])
+    hex(Style::owner(i))
+}
+
+/// Per-player scores in owner colours, centred in one row that always fits the
+/// screen (64 px apart at 4 players, closer and smaller for big lobbies).
+fn score_row(r: &mut Renderer, world: &World, y: f32, ui: f32, wf: f32, line: &mut String) {
+    let n = world.players.len();
+    let spacing = (64.0 * ui).min((wf - 32.0 * ui) / n.max(1) as f32);
+    let scale = if spacing < 40.0 * ui { (ui * 1.5).round().max(1.0) } else { ui * 2.0 };
+    for (i, p) in world.players.iter().enumerate() {
+        line.clear();
+        let _ = write!(line, "{}", p.score);
+        let tw = TextBatch::width(line, scale);
+        let x = wf * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * spacing - tw * 0.5;
+        r.text.draw(x, y, scale, owner(i), line);
+    }
+}
+
+/// Where player `p`'s vote marker sits under a card centred at `x`: one row for up
+/// to 8 players, two rows of 8 for bigger lobbies.
+fn marker_pos(p: usize, n: usize, x: f32, y: f32, u: f32) -> Vec2 {
+    let per_row = n.min(8);
+    let (row, col) = (p / per_row, p % per_row);
+    let in_row = if n > per_row && row == n / per_row && !n.is_multiple_of(per_row) { n % per_row } else { per_row };
+    Vec2::new(x + (col as f32 - (in_row as f32 - 1.0) * 0.5) * 22.0 * u, y + row as f32 * 18.0 * u)
 }
 
 fn parse_hex(s: &str) -> [f32; 4] {
@@ -336,11 +364,16 @@ pub fn build(
         let rw = TextBatch::width(line, ui);
         r.text.draw(wf * 0.5 - rw * 0.5, 8.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], line);
         let n = world.players.len();
-        for (i, p) in world.players.iter().enumerate() {
-            line.clear();
-            let _ = write!(line, "{}", p.score);
-            let x = wf * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * 64.0 * ui - 8.0 * ui;
-            r.text.draw(x, 20.0 * ui, ui * 2.0, owner(i), line);
+        if n <= 4 {
+            for (i, p) in world.players.iter().enumerate() {
+                line.clear();
+                let _ = write!(line, "{}", p.score);
+                let x = wf * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * 64.0 * ui - 8.0 * ui;
+                r.text.draw(x, 20.0 * ui, ui * 2.0, owner(i), line);
+            }
+        } else {
+            // Below the law tag / overflow line so a wide row never runs into them.
+            score_row(r, world, 26.0 * ui, ui, wf, line);
         }
     }
     if let Some(law) = world.law {
@@ -366,7 +399,7 @@ pub fn build(
     match world.phase {
         RoundPhase::Ending { winner, .. } => {
             let (msg, col) = match winner {
-                Some(i) => (format!("{} TAKES THE ROUND", NAMES[i as usize & 3]), owner(i as usize)),
+                Some(i) => (format!("{} TAKES THE ROUND", name(i as usize)), owner(i as usize)),
                 None => ("DRAW".to_string(), [1.0; 4]),
             };
             centered(r, hf * 0.3, ui * 3.0, col, &msg);
@@ -410,7 +443,7 @@ pub fn build(
                 );
             }
             line.clear();
-            let _ = write!(line, "{} PICKS A CARD", NAMES[picker & 3]);
+            let _ = write!(line, "{} PICKS A CARD", name(picker));
             centered(r, 40.0 * ui, ui * 2.0, col, line);
             if n == 4 {
                 centered(r, 62.0 * ui, ui, [1.0, 0.85, 0.4, 1.0], "UNDERDOG: 4 CHOICES");
@@ -433,13 +466,14 @@ pub fn build(
                 let x = slot_x(i, n, wf, u);
                 draw_card(r, &face, Vec2::new(x, hf * 0.47), u, flip, menu.hover[i], chosen, fade, i as f32 * 0.5 + 3.0);
                 // Vote markers under the card: filled = voted, hollow = still choosing.
-                for p in 0..world.players.len().min(4) {
+                let np = world.players.len().min(vs.votes.len());
+                for p in 0..np {
                     let voted = vs.votes[p] == i as u8;
                     let hovering = vs.votes[p] == u8::MAX && vs.cursors[p] == i as u8;
                     if voted || hovering {
-                        let mx = x + (p as f32 - (world.players.len() as f32 - 1.0) * 0.5) * 22.0 * u;
+                        let m = marker_pos(p, np, x, hf * 0.47 + 150.0 * u, u);
                         r.extras.ui.push(XInst {
-                            a: [mx, hf * 0.47 + 150.0 * u, 7.0 * u, 7.0 * u],
+                            a: [m.x, m.y, 7.0 * u, 7.0 * u],
                             b: owner(p),
                             c: [uik::MARKER, voted as u8 as f32, 0.0, 0.0],
                             d: [0.0; 4],
@@ -457,16 +491,20 @@ pub fn build(
             backdrop(r, 0.6);
             let col = owner(winner as usize);
             line.clear();
-            let _ = write!(line, "{} WINS THE MATCH", NAMES[winner as usize & 3]);
+            let _ = write!(line, "{} WINS THE MATCH", name(winner as usize));
             centered(r, hf * 0.36, ui * 3.0, col, line);
-            line.clear();
-            for (i, p) in world.players.iter().enumerate() {
-                if i > 0 {
-                    line.push_str("  -  ");
+            if world.players.len() <= 4 {
+                line.clear();
+                for (i, p) in world.players.iter().enumerate() {
+                    if i > 0 {
+                        line.push_str("  -  ");
+                    }
+                    let _ = write!(line, "{}", p.score);
                 }
-                let _ = write!(line, "{}", p.score);
+                centered(r, hf * 0.36 + 34.0 * ui, ui * 2.0, [0.9, 0.92, 1.0, 1.0], line);
+            } else {
+                score_row(r, world, hf * 0.36 + 34.0 * ui, ui, wf, line);
             }
-            centered(r, hf * 0.36 + 34.0 * ui, ui * 2.0, [0.9, 0.92, 1.0, 1.0], line);
             menu.ease(None, dt);
         }
         RoundPhase::Fighting => menu.ease(None, dt),
@@ -559,4 +597,40 @@ fn overlay(r: &mut Renderer, world: &World, perf: &PerfStats, adapter: &str, mod
     }
     let nlines = line.lines().count() as f32;
     r.text.draw(10.0, hf - (nlines * 10.0 + 1.0) * ui - 10.0, ui, [0.85, 0.9, 1.0, 1.0], line);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vote_markers_fit_under_a_card_for_sixteen_players() {
+        let u = 1.0;
+        // Up to 4 players: the original single row, 22 px apart.
+        for p in 0..4 {
+            assert_eq!(marker_pos(p, 4, 100.0, 50.0, u), Vec2::new(100.0 + (p as f32 - 1.5) * 22.0, 50.0));
+        }
+        for n in [8, 12, 16] {
+            for p in 0..n {
+                let m = marker_pos(p, n, 0.0, 0.0, u);
+                assert!(m.x.abs() <= 3.5 * 22.0 + 0.01, "{n} players: marker {p} at {m:?}");
+                assert_eq!(m.y, (p / 8) as f32 * 18.0);
+            }
+        }
+        // Distinct positions.
+        let all: Vec<Vec2> = (0..16).map(|p| marker_pos(p, 16, 0.0, 0.0, u)).collect();
+        for (i, a) in all.iter().enumerate() {
+            assert!(all[i + 1..].iter().all(|b| b != a));
+        }
+    }
+
+    #[test]
+    fn every_player_slot_has_a_name() {
+        assert_eq!(name(0), "PINK");
+        assert_eq!(name(3), "AMBER");
+        let mut names: Vec<&str> = (0..ss_sim::MAX_PLAYERS).map(name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), ss_sim::MAX_PLAYERS);
+    }
 }

@@ -14,7 +14,7 @@ struct Globals {
 };
 
 struct Palette {
-    owner: array<vec4<f32>, 8>,
+    owner: array<vec4<f32>, 16>, // color::OWNER_COLORS
     // x = trail seconds, y = glow, zw unused
     arch: array<vec4<f32>, 64>,
     map_fill: vec4<f32>,

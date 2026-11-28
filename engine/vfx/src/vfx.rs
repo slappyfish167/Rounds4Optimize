@@ -11,6 +11,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
+use ss_sim::MAX_PLAYERS;
 use ss_sim::events::{VisualEvent, VisualKind};
 
 use crate::budget::VfxBudget;
@@ -94,6 +95,12 @@ pub enum SliderKind {
     Shake,
 }
 
+/// Colour slots: one per player, then [`NEUTRAL_SLOT`]. Matches `owners` in `vfx_common.wgsl`.
+pub const OWNER_SLOTS: usize = MAX_PLAYERS + 1;
+/// Grey slot for dust and owners that are not players.
+pub const NEUTRAL_SLOT: usize = MAX_PLAYERS;
+const NEUTRAL_COLOR: [f32; 3] = [0.6, 0.62, 0.7];
+
 const EST_BINS: usize = 512;
 const EST_BIN_S: f32 = 1.0 / 32.0;
 
@@ -148,7 +155,7 @@ pub struct Vfx {
     custom: Vec<(u32, String, EffectDef)>,
     /// Custom events whose effect name is unknown (counted, never fatal).
     pub unknown_custom: u64,
-    owner_colors: [[f32; 3]; 8],
+    owner_colors: [[f32; 3]; OWNER_SLOTS],
     requests: Vec<SpawnRequest>,
     spawn_total: u32,
     decals: Vec<DecalStamp>,
@@ -185,8 +192,8 @@ fn norm_or(v: Vec2, fallback: Vec2) -> Vec2 {
 impl Vfx {
     pub fn new(quality: Quality) -> Self {
         let params = quality.params();
-        let mut owner_colors = [[0.8, 0.8, 0.85]; 8];
-        owner_colors[4] = [0.6, 0.62, 0.7];
+        let mut owner_colors = [[0.8, 0.8, 0.85]; OWNER_SLOTS];
+        owner_colors[NEUTRAL_SLOT] = NEUTRAL_COLOR;
         Self {
             quality,
             params,
@@ -229,15 +236,16 @@ impl Vfx {
 
     // ------------------------------------------------------------ configuration
 
-    /// Owner colours (linear RGB) for slots 0..4. Slots 4..8 are neutral.
+    /// Owner colours (linear RGB) for the player slots `0..MAX_PLAYERS`. Slot
+    /// [`NEUTRAL_SLOT`] (dust, non-player owners) stays grey.
     pub fn set_owner_colors(&mut self, colors: &[[f32; 3]]) {
-        for (i, c) in colors.iter().take(4).enumerate() {
+        for (i, c) in colors.iter().take(MAX_PLAYERS).enumerate() {
             self.owner_colors[i] = *c;
-            self.owner_colors[i + 4] = [0.6, 0.62, 0.7];
         }
+        self.owner_colors[NEUTRAL_SLOT] = NEUTRAL_COLOR;
     }
 
-    pub fn owner_colors(&self) -> &[[f32; 3]; 8] {
+    pub fn owner_colors(&self) -> &[[f32; 3]; OWNER_SLOTS] {
         &self.owner_colors
     }
 
@@ -601,9 +609,9 @@ impl Vfx {
     fn handle(&mut self, fx: &EffectDef, ev: &VisualEvent) {
         let mag = (ev.magnitude / fx.mag_ref).clamp(fx.mag_clamp[0], fx.mag_clamp[1]);
         let dens = self.density;
-        let owner = (ev.owner & 3) as usize;
+        let owner = (ev.owner as usize).min(NEUTRAL_SLOT);
         let slot = match ev.kind {
-            VisualKind::Land | VisualKind::Jump => 4,
+            VisualKind::Land | VisualKind::Jump => NEUTRAL_SLOT,
             _ => owner,
         };
         let base_dir = norm_or(ev.dir, Vec2::Y);

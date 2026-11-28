@@ -2,7 +2,7 @@
 //!
 //! Usage:
 //!   stackshot                       play (keyboard + mouse vs bot)
-//!   stackshot --bots                watch two bots
+//!   stackshot --bots [--players N]  watch N bots (2..16, default 2)
 //!   stackshot --stress 50000        stress scene (chaos projectiles, invulnerable players)
 //!   stackshot --novsync             uncapped frame rate
 //!   stackshot --theme ice           map skin: slate-pink (default), ice, sand   [T cycles]
@@ -11,11 +11,11 @@
 //!   stackshot --particles 1000000                   particle soak test (keeps ~N particles alive)
 //!   stackshot --vfx-off lights,decals,distortion,particles,shake   disable effect categories (A/B costs)
 //!   stackshot --legacy-flashes                      also feed wall-impact events to the CPU flash system
-//!   stackshot --host [PORT] [--players N]           host a rollback netplay match (default port 7777)
+//!   stackshot --host [PORT] [--players N]           host a rollback netplay match (default port 7777, N = 2..8)
 //!   stackshot --join HOST:PORT                      join one (mod set, sim version and initial state are verified)
 //!   stackshot --net-sim LAT[,JITTER[,LOSS]]         bot opponent in this process over a simulated lossy network
 //!   stackshot --net-delay TICKS                     input delay in 120 Hz ticks (default 3)
-//!   stackshot --steam-host [N]                      Steam lobby for N players; friends are invited via the overlay
+//!   stackshot --steam-host [N]                      Steam lobby for N = 2..16 players; friends are invited via the overlay
 //!   stackshot --steam-join LOBBY_ID                 join a Steam lobby (Steam also passes +connect_lobby ID)
 //!   stackshot --workshop-upload DIR [--change-note TEXT]   publish / update a mod folder on the Steam Workshop
 //!   stackshot --no-steam                            skip Steam even in a Steam build; --fullscreen for borderless fullscreen
@@ -235,13 +235,13 @@ fn parse_args() -> Args {
                 a.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.seed);
                 a.seed_set = true;
             }
-            "--players" => a.players = it.next().and_then(|v| v.parse().ok()).unwrap_or(2u8).clamp(2, 4),
+            "--players" => a.players = it.next().and_then(|v| v.parse().ok()).unwrap_or(2u8).clamp(2, ss_sim::MAX_PLAYERS as u8),
             "--net-delay" => a.net_delay = it.next().and_then(|v| v.parse().ok()).unwrap_or(3u32).min(12),
             "--no-steam" => a.no_steam = true,
             "--fullscreen" => a.fullscreen = true,
             "--steam-host" => {
                 let n = it.next_if(|v| v.parse::<u8>().is_ok()).and_then(|v| v.parse().ok()).unwrap_or(2u8);
-                a.steam_host = Some(n.clamp(2, 4));
+                a.steam_host = Some(n.clamp(2, ss_net::lobby::MAX_RELAY_PLAYERS));
             }
             "--steam-join" | "+connect_lobby" => a.steam_join = it.next().and_then(|v| v.parse().ok()),
             "--workshop-upload" => a.workshop_upload = it.next().map(std::path::PathBuf::from),
@@ -366,6 +366,9 @@ pub(crate) fn make_world_spec(
         }),
         None => ss_sim::map::Map::foundry(),
     };
+    if let Some(warn) = map.spawn_warning(players as usize) {
+        eprintln!("warning: {warn}");
+    }
     let mut w = World::new(SimConfig {
         seed,
         players,
@@ -490,7 +493,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let mut cues = sound::Cues::default();
     let mut pcm: Vec<f32> = Vec::new();
     let mut tick_buf = vec![0.0f32; 800];
-    let mut bots: Vec<Bot> = (0..4).map(|i| Bot::new(args.seed ^ (i + 1))).collect();
+    let mut bots: Vec<Bot> = (0..ss_sim::MAX_PLAYERS as u64).map(|i| Bot::new(args.seed ^ (i + 1))).collect();
     let mut vclock = 0u64;
     // `--screen NAME`: draw a front-end screen over the frame (the match behind is the demo, or paused for `pause`).
     let set = settings::Settings { colorblind: args.colorblind, player_tags: args.tags, hud_scale: args.hud_scale, ..Default::default() };
@@ -541,8 +544,8 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
             n.tick_at(now, world, input, &mut |_, ev| feed_visuals(&mut sinks, present, ev));
             *net_lines.borrow_mut() = n.lines();
         } else {
-            let n = world.players.len().min(4);
-            let mut inputs = [ss_sim::PlayerInput::default(); 4];
+            let n = world.players.len().min(ss_sim::MAX_PLAYERS);
+            let mut inputs = [ss_sim::PlayerInput::default(); ss_sim::MAX_PLAYERS];
             for (i, slot) in inputs.iter_mut().enumerate().take(n) {
                 *slot = bots[i].think(world, i);
             }
