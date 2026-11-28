@@ -294,4 +294,18 @@ Palette tokens: owner colours `#FF3D7F #3DF5FF #B6FF3D #FFB23D`, ink `#0A0D1A`, 
 - [x] M4 – Effects & cards, plus the ability slot / parry / arena-law design additions (see README)
 - [x] M5 – Modding (see README and MODDING.md; WASM ABI is core-WASM records instead of WIT, see §8)
 - [x] M6 – Netcode (see NETCODE.md and README; cross-platform determinism still unverified)
-- [ ] M7 – Polish
+- [ ] M7 – Polish (plan below)
+
+### M7 plan
+
+The rule from M3 and M6 still holds: everything in M7 is cosmetic or front-end. Nothing here feeds back into the sim. The sim only
+ever sees `PlayerInput`s, so `ss_sim`'s determinism, rollback, zero-alloc and golden tests must stay green without edits.
+
+| Increment | What | Where |
+|---|---|---|
+| 1. Audio | New crate `engine/audio` (`ss_audio`). All sounds are **synthesized at startup** (oscillators, noise, envelopes, filters) into a small PCM bank, so there are no audio assets at all. A fixed **voice pool** (32 voices) with per-category caps, priority stealing (quietest/oldest goes first), a **per-frame rate gate** that merges same-kind events into one louder voice (10k impacts in a frame → a handful of voices), per-event pitch/volume jitter and stereo pan from the world x. Events come from the same `VisualEvent` stream as the VFX, through the netplay dedupe, plus its own `EventDedupe` and a staleness cutoff (an event re-emitted by a rollback more than ~120 ms late is dropped rather than played late). The mixer is plain Rust and testable offline; the `cpal` output stream is behind the default `device` feature. The audio thread gets commands through a bounded lock-free ring and never allocates. | `engine/audio`, `game` |
+| 2. Input + local multiplayer | `gilrs` gamepads (Steam Deck: Steam Input exposes the Deck's controls as a standard gamepad, so the Deck no longer needs a keyboard/mouse template). A device layer maps keyboard+mouse or a gamepad to `PlayerInput` (left stick/d-pad move, right stick aim with a hold-last-aim fallback, triggers/bumpers fire/block, face buttons jump/ability). **Local matches for 2-4 players**: each slot is keyboard+mouse, a gamepad or a bot. | `game/src/input.rs` |
+| 3. Settings + accessibility | `settings.ron` in the user config dir: volumes (master/sfx/ui), VFX quality, theme, fullscreen, vsync; accessibility: separate **shake** and **flash** sliders (replacing the single reduced toggle), **colourblind-safe owner palette** (Okabe-Ito based, with player number tags over every blob), HUD text scale, hold vs toggle block, controller aim assist strength, rumble. | `game/src/settings.rs`, `ss_render::color` |
+| 4. Front end | Main menu over a live bot-vs-bot "attract" match; **Local match** setup (slots, devices, map, rounds); **Online**: host/join over UDP with an IP text field, **Steam lobby** host/join (Steam builds); **Settings**; **Mods** list (loaded mods, problems, mod-set hash); **pause menu** in matches (offline pauses, online doesn't). Keyboard, mouse and gamepad all drive the menus. The UDP lobby runs on a worker thread so the menu stays live and can cancel. Command-line flags keep working and skip the menu. | `game/src/frontend.rs` |
+| 5. Tracy | `tracy` cargo feature (off by default) on `ss_core`, `ss_sim`, `ss_render`, `stackshot`. A `zone!` macro is a no-op without the feature, so the zero-alloc test is unaffected. Zones cover the frame, sim phases, VFX, audio mixing and render encoding; plots for GPU ms, projectiles, particles and voices. | `ss_core::profile` |
+| 6. Perf pass | Re-measure every PROMPT target, add audio/UI cost to the table, and look at the known 50k rollback p99 gap. GPU targets can't be measured here (no GPU), so they stay marked unverified. | README |
