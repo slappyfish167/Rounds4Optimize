@@ -187,6 +187,8 @@ impl Input {
                         Button::East => Some(Action::Back),
                         Button::Start => Some(Action::Pause),
                         Button::Select => Some(Action::Back),
+                        // Reset a rules row / delete a saved preset (Backspace on keyboards).
+                        Button::West => Some(Action::Backspace),
                         Button::DPadUp => Some(Action::Up),
                         Button::DPadDown => Some(Action::Down),
                         Button::DPadLeft => Some(Action::Left),

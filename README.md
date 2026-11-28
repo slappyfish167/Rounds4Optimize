@@ -7,11 +7,13 @@ It's built for **massive performance and stability** (bullet hell that never cra
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): the design (tick pipeline, storage, budgets, degradation, render graph, mod API, determinism).
 - [`MODDING.md`](MODDING.md): how to make a mod (cards, maps, VFX, bullet shaders, WASM scripts).
 - [`NETCODE.md`](NETCODE.md): rollback netplay (lobby, prediction, rollback, desync detection, tests, soak).
+- [`docs/GAMEMODES.md`](docs/GAMEMODES.md): game modes design and rollout (ruleset, Teams, timed rounds; Hill, Potato, Survival, Last Stand next).
 - [`STEAM.md`](STEAM.md): Steamworks integration (lobbies + relay networking, achievements, rich presence, Workshop, Deck, packaging, partner-site checklist).
 
 **Status: M1–M7 done**: the ability-slot / parry / arena-law design additions, modding, rollback netplay, Steam, and M7 polish
 (audio, menus, local multiplayer with controllers, accessibility, Tracy, final perf pass). What is and isn't verified is in the
-[M7 report](#m7-report-polish).
+[M7 report](#m7-report-polish). **Game modes, steps 1 and 3**: the host-editable ruleset with custom settings screens, and
+Teams with timed rounds / sudden death ([report](#game-modes-ruleset-teams-timed-rounds)).
 
 ## Art direction (blob pass)
 
@@ -67,6 +69,8 @@ cargo run --release -- --no-mods            # vanilla (mods load from ./mods by 
 cargo run --release -- --map twin           # pick a map by name prefix (Foundry or a mod map)
 cargo run --release -- --dev                # hot-reload mod files while playing
 cargo run --release -- --vfx-editor         # VFX previewer/tuner; S saves mod effects as RON (--vfx-out)
+cargo run --release -- --play --players 4 --mode teams --round-time 90 --respawn 3   # 2v2 Teams, 90 s rounds, respawns
+cargo run --release -- --play --round-time 60 --timeout ring   # sudden death: the ring closes when time runs out
 cargo run --release -- --host --players 2   # host a rollback netplay match (UDP, port 7777)
 cargo run --release -- --join 192.168.1.5:7777
 cargo run --release -- --net-sim 80,30,8    # bot opponent over a simulated 80 ms / 30 ms jitter / 8% loss link
@@ -112,6 +116,60 @@ mod_api         ss_mod_api the versioned mod ABI (no_std) + guest SDK (`export_m
 mods/examples   neon_pack  example mod using every feature
 game            stackshot  the binary: front end, input + gamepads, settings, HUD, local/online matches, headless modes
 ```
+
+## Game modes: ruleset, Teams, timed rounds
+
+| 2v2 Teams: team markers and tags, team scores, alive counts, round clock | Custom rules: grouped pages, preset defaults shown |
+|---|---|
+| ![teams](docs/media/modes-teams.jpg) | ![rules](docs/media/modes-rules.jpg) |
+
+Steps 1 and 3 of the [game modes rollout](docs/GAMEMODES.md#rollout-order). The player cap (step 2) and the card pool / bans are
+separate work.
+
+### What's in
+- **`Ruleset`** (`engine/sim/src/ruleset.rs`): one flat `Copy` struct with every rule (match structure, players/teams, global
+  tuning %, draft, handicap, laws, and stub components for Hill / Potato / Survival / Last Stand). Modes are presets
+  (`Ruleset::preset`); `validate()` clamps every field; a fixed-size (96 bytes) versioned encoding goes over the wire and its
+  decoder is fuzz-tested. `World.ruleset` replaces `ROUNDS_TO_WIN`, `PICK_TIMEOUT`, the hardcoded underdog rule (gap, extra
+  offers), the law cadence and duration, and the 240-tick round-end pause. It is saved/loaded with snapshots and covered by
+  `checksum()` and so by the lobby's initial-state check.
+- **Draft styles**: losers pick (default), everyone picks, winner picks first, shared pool (one offer set, taken cards removed),
+  trailing team picks. Plus offers 2-4, pick time, rare-card weight, card limit, starting cards and a random starting ability.
+- **Law modes**: vote (default), random, fixed for the whole match, off; vote interval, law duration and an allowed-laws mask.
+- **Teams**: 2-8 teams, alternate / blocks / host-chosen per player, uneven sizes. Friendly fire is two flags (bullets, zaps and
+  lasers; explosions and burn). Every damage path checks it; homing, zaps, turrets, slow zones, Nullify, Gravity Pulse,
+  clear-projectiles, statuses, Equalizer and bots skip teammates; bullets fly through teammates without friendly fire. A team
+  win scores for every member; Bounty on the Leader and the leader handicap use the leading *team*. Respawns after
+  `respawn_secs` while a teammate lives (1 s spawn protection).
+- **Mode-dispatched round end**: `World::round_winner() -> Option<Winner>` (`Player`, `Team`, `Draw`).
+- **Timed rounds / sudden death**: a round timer with three timeout rules: most total HP wins, draw, or the Closing Ring appears
+  and shrinks right away whatever the law (`ForceRing`).
+- **Front end**: MODE and CUSTOM RULES on the Local screen, HOST MODE and HOST RULES on Online. Rules pages (Match, Players &
+  Teams, Draft, Handicap, Arena Laws, Tuning) with steppers and toggles, the preset value shown next to changed rows, Backspace /
+  pad X resets a row, plus reset page and reset all. Named presets are saved in `rulesets.ron` next to `settings.ron`. Lobbies
+  show the host's rules read-only (UDP and Steam). Tuned rules (global %, starting cards) turn achievements off.
+- **HUD**: team markers over players, team scores with alive counts, the round clock (red in the last 10 s), a sudden-death
+  notice, the timeout reason, respawn countdowns at spawn points, and the mode name and blurb at round start.
+- **Netcode**: the lobby `Setup` carries the ruleset (UDP Welcome packet; Steam lobby key `rules`); clients build their world
+  from it; unreadable rules are refused with a reason. `SIM_VERSION` 2 to 3.
+
+### Verified here
+- With the default ruleset Classic is unchanged: the existing golden test passed **unchanged** after the ruleset replaced the
+  constants, and again with all team / timer code in place before the new checksum fields were added. The golden constants
+  then changed only for the checksum layout (ruleset bytes, team, respawn timer, team scores); a new golden pins a 2v2 Teams
+  match with friendly fire, respawns and sudden death.
+- `cargo test --release --workspace` is green, including `ss_sim`'s determinism, rollback, zero-alloc and golden tests, and
+  the new `engine/sim/tests/modes.rs` (23 tests): checksum changes for every ruleset field, load restores the rules, tuning,
+  starting cards, each draft style, shared pool, pick time, card cap, rarity weight, law modes, allowed laws, a friendly-fire
+  matrix (bullets, explosions, burn), pass-through and team-aware homing, team wins / draws / uneven teams, respawns, the
+  leading-team bounty, the three timeout rules, sudden death, **rollback over a Teams match with mispredicted inputs**, a Teams
+  match deterministic on 1 and 4 threads, and zero allocation for Teams ticks and snapshots. The ruleset decoder survives
+  50,000 fuzzed inputs; menu tests cover navigation, value ranges, reset and presets. Clippy and rustfmt are clean.
+- Screenshots above are headless renders on llvmpipe.
+
+### Not verified
+- Teams have not been play-tested by people (balance of the defaults, readability of team markers in 4-player chaos).
+- Online Teams matches ran only through the sim-level rollback tests and the lobby tests, not over a real network.
 
 ## M7 report: polish
 

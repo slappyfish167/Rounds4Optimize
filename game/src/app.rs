@@ -48,8 +48,19 @@ impl Control {
 
 /// A plain-UDP lobby in progress (polled every frame; never blocks the window).
 enum UdpLobby {
-    Host { host: Option<Host>, setup: Setup, port: u16, players: u8 },
-    Join { client: Option<Client>, addr: String, started: Instant },
+    Host {
+        host: Option<Host>,
+        setup: Setup,
+        port: u16,
+        players: u8,
+    },
+    /// `rules`: the host's rules once welcomed (shown read-only).
+    Join {
+        client: Option<Client>,
+        addr: String,
+        started: Instant,
+        rules: Option<ss_sim::Ruleset>,
+    },
 }
 
 pub struct Game {
@@ -388,7 +399,7 @@ impl Game {
             println!("menu: {c:?}");
         }
         match c {
-            Cmd::Quick(src) => self.start_local(vec![Control::from_source(src), Control::Bot], None, 5),
+            Cmd::Quick(src) => self.start_local(vec![Control::from_source(src), Control::Bot], None, Default::default()),
             Cmd::StartLocal => {
                 let l = self.front.local.clone();
                 let controls: Vec<Control> = l
@@ -402,7 +413,7 @@ impl Game {
                     })
                     .collect();
                 let map = self.mods.map_names().get(l.map).cloned();
-                self.start_local(controls, map, l.rounds);
+                self.start_local(controls, map, l.ruleset);
             }
             Cmd::HostUdp { port, players } => self.host_udp(port, players),
             Cmd::JoinUdp(addr) => self.join_udp(addr),
@@ -432,6 +443,11 @@ impl Game {
                 self.apply_settings();
                 if let Err(e) = self.settings.save() {
                     self.perf.toast(format!("COULD NOT SAVE SETTINGS: {}", e.to_uppercase()));
+                }
+            }
+            Cmd::SavePresets => {
+                if let Err(e) = crate::settings::presets::save(&self.front.presets) {
+                    self.perf.toast(format!("COULD NOT SAVE RULES PRESETS: {}", e.to_uppercase()));
                 }
             }
             Cmd::ReloadMods => {
@@ -498,7 +514,7 @@ impl Game {
 
     /// A fresh bot-vs-bot demo world (the menu stays as it is).
     fn reset_demo(&mut self) {
-        self.world = make_world_spec(&self.args, &mut self.mods, 2, random_seed(), None, false, false);
+        self.world = make_world_spec(&self.args, &mut self.mods, 2, random_seed(), None, &Default::default(), false, false);
         self.controls = vec![Control::Bot; 2];
         self.me = 0;
         self.attract = true;
@@ -519,10 +535,15 @@ impl Game {
 
     fn fair(&self) -> bool {
         let a = &self.args;
-        a.stress.is_none() && !a.vfx_editor && a.particles.is_none() && a.cards.iter().all(|c| c.is_empty()) && a.law.is_none()
+        a.stress.is_none()
+            && !a.vfx_editor
+            && a.particles.is_none()
+            && a.cards.iter().all(|c| c.is_empty())
+            && a.law.is_none()
+            && crate::frontend::fair_rules(&self.world.ruleset)
     }
 
-    pub fn start_local(&mut self, controls: Vec<Control>, map: Option<String>, rounds: u32) {
+    pub fn start_local(&mut self, controls: Vec<Control>, map: Option<String>, ruleset: ss_sim::Ruleset) {
         let controls: Vec<Control> = controls.into_iter().take(MAX_PLAYERS).collect();
         let mut controls = controls;
         while controls.len() < 2 {
@@ -531,8 +552,7 @@ impl Game {
         let n = controls.len() as u8;
         self.net = None;
         self.udp = None;
-        self.world = make_world_spec(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), false, false);
-        self.world.rounds_to_win = rounds.max(1);
+        self.world = make_world_spec(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), &ruleset, false, false);
         self.me = controls.iter().position(|c| *c != Control::Bot).unwrap_or(0);
         self.controls = controls;
         self.attract = false;
@@ -543,16 +563,21 @@ impl Game {
             self.glue.track(&self.world, self.me, false, ss_sim::cards::CardPool::builtin().len());
         }
         let humans = self.controls.iter().filter(|c| **c != Control::Bot).count();
+        let rs = &self.world.ruleset;
         match self.world.map.spawn_warning(n as usize) {
             Some(w) => self.perf.toast(format!("! {}", w.to_uppercase())),
-            None => self.perf.toast(format!("{} PLAYERS, {humans} HUMAN: FIRST TO {}", n, self.world.rounds_to_win)),
+            None => {
+                self.perf.toast(format!("{}: {} PLAYERS, {humans} HUMAN: FIRST TO {}", rs.mode.name().to_uppercase(), n, rs.rounds_to_win))
+            }
         }
     }
 
     fn start_netsim(&mut self, players: u8, link: ss_net::transport::Link) {
         let seed = random_seed();
-        let world = make_world_spec(&self.args, &mut self.mods, players, seed, None, true, false);
-        let remote = (1..players).map(|_| make_world_spec(&self.args, &mut self.mods, players, seed, None, true, false)).collect();
+        let world = make_world_spec(&self.args, &mut self.mods, players, seed, None, &Default::default(), true, false);
+        let remote = (1..players)
+            .map(|_| make_world_spec(&self.args, &mut self.mods, players, seed, None, &Default::default(), true, false))
+            .collect();
         self.net = Some(netplay::NetPlay::simulated(players, link, self.args.net_delay, remote, &world));
         self.world = world;
         self.me = 0;
@@ -574,9 +599,11 @@ impl Game {
             players,
             input_delay: self.args.net_delay,
             map: self.args.map.clone().unwrap_or_else(|| "Foundry".into()),
+            ruleset: self.front.host_rules,
             initial_checksum: 0,
         };
-        setup.initial_checksum = make_world_spec(&self.args, &mut self.mods, players, setup.seed, Some(&setup.map), true, false).checksum();
+        setup.initial_checksum =
+            make_world_spec(&self.args, &mut self.mods, players, setup.seed, Some(&setup.map), &setup.ruleset, true, false).checksum();
         match Host::new(&format!("0.0.0.0:{port}"), setup.clone(), self.mods.set.hash) {
             Ok(h) => {
                 println!("hosting on {} for {players} players", h.local_addr());
@@ -592,7 +619,7 @@ impl Game {
         match Client::connect(&addr, self.mods.set.hash) {
             Ok(c) => {
                 println!("joining {addr}...");
-                self.udp = Some(UdpLobby::Join { client: Some(c), addr: addr.clone(), started: Instant::now() });
+                self.udp = Some(UdpLobby::Join { client: Some(c), addr: addr.clone(), started: Instant::now(), rules: None });
                 self.lobby_lines = vec![format!("JOINING {addr}...")];
                 if self.front.screen() != Some(Screen::Lobby) {
                     self.front.open(Screen::Lobby);
@@ -615,6 +642,7 @@ impl Game {
                         if let Some(ip) = lan_ip() {
                             v.push(format!("FRIENDS JOIN: {ip}:{port}"));
                         }
+                        v.extend(crate::frontend::rules_summary(&setup.ruleset));
                         v.extend(h.rejected.iter().rev().take(3).map(|r| format!("! REFUSED: {r}")));
                         self.lobby_lines = v;
                     }
@@ -625,14 +653,25 @@ impl Game {
                     HostStatus::Failed(e) => fail = Some(e),
                 }
             }
-            UdpLobby::Join { client, addr, started } => {
+            UdpLobby::Join { client, addr, started, rules } => {
                 let c = client.as_mut().expect("present until finished");
                 match c.poll() {
                     ClientStatus::Welcomed(i, setup) => {
+                        *rules = Some(setup.ruleset);
                         self.lobby_lines =
                             vec![format!("WELCOME: YOU ARE PLAYER {} OF {}", i + 1, setup.players), "CHECKING MATCH DATA...".into()];
-                        let sum = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false)
-                            .checksum();
+                        self.lobby_lines.extend(crate::frontend::rules_summary(&setup.ruleset));
+                        let sum = make_world_spec(
+                            &self.args,
+                            &mut self.mods,
+                            setup.players,
+                            setup.seed,
+                            Some(&setup.map),
+                            &setup.ruleset,
+                            true,
+                            false,
+                        )
+                        .checksum();
                         if let Err(e) = c.confirm(sum) {
                             fail = Some(e);
                         }
@@ -647,6 +686,10 @@ impl Game {
                             fail = Some("timed out waiting for the host".into());
                         } else {
                             self.lobby_lines = vec![format!("JOINING {addr}..."), "WAITING FOR THE HOST".into()];
+                            if let Some(r) = rules {
+                                self.lobby_lines.push("HOST'S RULES (READ-ONLY):".into());
+                                self.lobby_lines.extend(crate::frontend::rules_summary(r));
+                            }
                         }
                     }
                 }
@@ -674,17 +717,19 @@ impl Game {
         }
         // Practice against a bot until friends arrive; the online match starts then.
         let primary = self.primary;
-        self.start_local(vec![primary, Control::Bot], None, 5);
+        self.start_local(vec![primary, Control::Bot], None, Default::default());
         let a = &self.args;
         let mut setup = Setup {
             seed: if a.seed_set { a.seed } else { random_seed() },
             players,
             input_delay: a.net_delay,
             map: a.map.clone().unwrap_or_else(|| "Foundry".into()),
+            ruleset: self.front.host_rules,
             initial_checksum: 0,
         };
         setup.initial_checksum =
-            make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false).checksum();
+            make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), &setup.ruleset, true, false)
+                .checksum();
         let ws = self.mods.set.workshop_ids();
         if let Err(e) = self.glue.host(setup, self.mods.set.hash, ws) {
             eprintln!("{e}");
@@ -697,7 +742,9 @@ impl Game {
         match r {
             Request::Toast(t) => self.perf.toast(t),
             Request::Check(setup) => {
-                let sum = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false).checksum();
+                let sum =
+                    make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), &setup.ruleset, true, false)
+                        .checksum();
                 if let Err(e) = self.glue.confirm(sum) {
                     self.perf.toast(format!("CAN'T JOIN: {}", e.to_uppercase()));
                 }
@@ -706,7 +753,7 @@ impl Game {
             Request::ReloadMods { lobby } => {
                 self.reload_mods();
                 let in_menu = self.attract;
-                self.world = make_world_spec(&self.args, &mut self.mods, 2, random_seed(), None, false, false);
+                self.world = make_world_spec(&self.args, &mut self.mods, 2, random_seed(), None, &Default::default(), false, false);
                 self.after_new_world();
                 if !in_menu {
                     self.front.close();
@@ -719,7 +766,7 @@ impl Game {
 
     /// Switch to the online match a lobby just started.
     pub fn start_online(&mut self, transport: Box<dyn ss_net::Transport>, me: u8, setup: &Setup) {
-        let world = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false);
+        let world = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), &setup.ruleset, true, false);
         self.net = Some(netplay::NetPlay::from_transport(transport, me, setup, &world));
         self.world = world;
         self.me = me as usize;
@@ -865,7 +912,7 @@ impl ApplicationHandler for App {
             input,
             perf: hud::PerfStats::default(),
             menu: hud::MenuAnim::default(),
-            front: Front::new(&settings),
+            front: Front::new(&settings).with_rules(self.args.ruleset),
             settings,
             attract: false,
             quit: false,
@@ -894,6 +941,7 @@ impl ApplicationHandler for App {
             hp_last: [0.0; MAX_PLAYERS],
             alive_last: [false; MAX_PLAYERS],
         };
+        game.front.presets = crate::settings::presets::load();
         game.apply_settings();
         if self.args.reduced {
             game.renderer.vfx.set_reduced(true);

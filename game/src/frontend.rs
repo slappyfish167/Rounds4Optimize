@@ -17,6 +17,8 @@ use ss_render::color::{Style, hex};
 use ss_render::text::TextBatch;
 use ss_render::ui::{XInst, uik};
 use ss_sim::MAX_PLAYERS;
+use ss_sim::laws::Law;
+use ss_sim::ruleset::{DraftStyle, LawMode, Mode, RULESET_SLOTS, Ruleset, StartAbility, TeamAssign, TimeoutRule};
 use ss_vfx::Quality;
 
 use crate::input::{Action, Source};
@@ -35,6 +37,10 @@ pub enum Screen {
     Controls,
     Mods,
     Pause,
+    /// Custom match rules: mode + page list.
+    Rules,
+    RulesPage(RulesPage),
+    Presets,
 }
 
 impl Screen {
@@ -51,6 +57,9 @@ impl Screen {
             Screen::Controls => "CONTROLS",
             Screen::Mods => "MODS",
             Screen::Pause => "PAUSED",
+            Screen::Rules => "MATCH RULES",
+            Screen::RulesPage(p) => p.title(),
+            Screen::Presets => "SAVED PRESETS",
         }
     }
 }
@@ -70,7 +79,8 @@ pub struct LocalSetup {
     /// per pad); every other slot is a bot or off.
     pub slots: [SlotChoice; MAX_PLAYERS],
     pub map: usize,
-    pub rounds: u32,
+    /// Mode and every custom rule (`rounds_to_win` is the FIRST TO row).
+    pub ruleset: Ruleset,
 }
 
 /// What the game must do.
@@ -97,6 +107,8 @@ pub enum Cmd {
     /// Leaving the settings screens: apply and save.
     Save,
     ReloadMods,
+    /// The saved rules presets changed: write `rulesets.ron`.
+    SavePresets,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +157,18 @@ enum Id {
     Resume,
     ToMenu,
     CancelLobby,
+    Mode,
+    Rules,
+    HostMode,
+    HostRules,
+    RulesPage(RulesPage),
+    Rule(Rule),
+    ResetRules,
+    ResetPage,
+    Presets,
+    PresetName,
+    SavePreset,
+    LoadPreset(u8),
 }
 
 struct Item {
@@ -184,6 +208,13 @@ pub struct Front {
     pub port_text: String,
     pub join_text: String,
     pub steam_id_text: String,
+    /// Rules for matches this player hosts online.
+    pub host_rules: Ruleset,
+    /// Which ruleset the rules screens edit.
+    pub rules_for: RulesFor,
+    /// Saved named rulesets (loaded / saved by the game).
+    pub presets: Vec<NamedRules>,
+    pub preset_name: String,
     /// The cursor is on a text field: letters type instead of navigating.
     pub text_focus: bool,
     /// Sounds to play (drained by the game).
@@ -211,8 +242,12 @@ impl Front {
     pub fn new(settings: &Settings) -> Self {
         Self {
             stack: Vec::new(),
-            local: LocalSetup { slots: default_slots(), map: 0, rounds: 5 },
+            local: LocalSetup { slots: default_slots(), map: 0, ruleset: Ruleset::default() },
             host_players: 2,
+            host_rules: Ruleset::default(),
+            rules_for: RulesFor::Local,
+            presets: Vec::new(),
+            preset_name: String::new(),
             port_text: settings.host_port.to_string(),
             join_text: settings.last_join.clone(),
             steam_id_text: String::new(),
@@ -303,7 +338,9 @@ impl Front {
                 }));
                 let map = ctx.maps.get(self.local.map).cloned().unwrap_or_else(|| "Foundry".into());
                 v.push(value(Id::Map, "MAP", map.to_uppercase()));
-                v.push(value(Id::Rounds, "FIRST TO", format!("{} ROUNDS", self.local.rounds)));
+                v.push(value(Id::Mode, "MODE", self.local.ruleset.mode.name().to_uppercase()));
+                v.push(value(Id::Rounds, "FIRST TO", rule_text(Rule::Rounds, &self.local.ruleset)));
+                v.push(item(Id::Rules, "CUSTOM RULES"));
                 v.push(item(Id::Start, "START"));
                 v.push(item(Id::Back, "BACK"));
                 v
@@ -311,6 +348,8 @@ impl Front {
             Screen::Online => {
                 let mut v = vec![
                     value(Id::HostPlayers, "PLAYERS", self.host_players.to_string()),
+                    value(Id::HostMode, "HOST MODE", self.host_rules.mode.name().to_uppercase()),
+                    item(Id::HostRules, "HOST RULES"),
                     Item { text: true, ..value(Id::HostPort, "PORT", self.port_text.clone()) },
                     item(Id::Host, "HOST (LAN / UDP)"),
                     Item { text: true, ..value(Id::JoinAddr, "ADDRESS", self.join_text.clone()) },
@@ -363,6 +402,7 @@ impl Front {
                 v.push(item(Id::Quit, "QUIT GAME"));
                 v
             }
+            Screen::Rules | Screen::RulesPage(_) | Screen::Presets => self.rules_items(s),
         }
     }
 
@@ -398,7 +438,9 @@ impl Front {
         self.text_focus = items.get(cur).is_some_and(|i| i.text && i.enabled);
         if self.text_focus && !typed.is_empty() {
             let field = self.field_mut(items[cur].id);
-            for c in typed.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']')) {
+            let name = items[cur].id == Id::PresetName;
+            let ok = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']') || (name && matches!(c, ' ' | '_'));
+            for c in typed.chars().filter(ok) {
                 if field.len() < 64 {
                     field.push(c.to_ascii_lowercase());
                 }
@@ -434,6 +476,11 @@ impl Front {
                 }
                 Action::Backspace if self.text_focus => {
                     self.field_mut(it.id).pop();
+                }
+                Action::Backspace if it.enabled => {
+                    if let Some(c) = self.rules_erase(it.id) {
+                        out.push(c);
+                    }
                 }
                 Action::Confirm if it.enabled => {
                     if it.value.is_some() && !it.text {
@@ -502,6 +549,7 @@ impl Front {
         match id {
             Id::HostPort => &mut self.port_text,
             Id::SteamLobby => &mut self.steam_id_text,
+            Id::PresetName => &mut self.preset_name,
             _ => &mut self.join_text,
         }
     }
@@ -556,6 +604,14 @@ impl Front {
             }
             Id::ToMenu => Some(Cmd::QuitToMenu),
             Id::CancelLobby => Some(Cmd::CancelLobby),
+            Id::Rules
+            | Id::HostRules
+            | Id::RulesPage(_)
+            | Id::Presets
+            | Id::ResetRules
+            | Id::ResetPage
+            | Id::SavePreset
+            | Id::LoadPreset(_) => self.rules_activate(id),
             _ => None,
         }
     }
@@ -603,9 +659,10 @@ impl Front {
                 n > 1
             }
             Id::Rounds => {
-                const R: [u32; 4] = [3, 5, 7, 10];
-                let i = R.iter().position(|&r| r == self.local.rounds).unwrap_or(1) as i32;
-                self.local.rounds = R[(i + d).rem_euclid(4) as usize];
+                const R: [u8; 4] = [3, 5, 7, 10];
+                let rs = &mut self.local.ruleset;
+                let i = R.iter().position(|&r| r >= rs.rounds_to_win).unwrap_or(1) as i32;
+                rs.rounds_to_win = R[(i + d).rem_euclid(4) as usize];
                 true
             }
             Id::Players => {
@@ -624,6 +681,7 @@ impl Front {
                 }
                 true
             }
+            Id::Mode | Id::HostMode | Id::Rule(_) => self.rules_adjust(id, d),
             Id::HostPlayers => {
                 // 2..=16; plain UDP refuses more than 8 when hosting (see the info line).
                 let span = MAX_RELAY_PLAYERS as i32 - 1;
@@ -722,6 +780,8 @@ impl Front {
         // Footer (wrapped by hint groups), measured first so the rows can fit above it.
         let hint = if self.text_focus {
             "TYPE TO EDIT   BACKSPACE DELETE   UP/DOWN MOVE"
+        } else if matches!(screen, Screen::RulesPage(_) | Screen::Presets) {
+            "UP/DOWN MOVE   LEFT/RIGHT CHANGE   BACKSPACE / X RESET   ESC / B BACK"
         } else if screen == Screen::Local {
             "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER / A SELECT   START ON A PAD: JOIN   ESC / B BACK"
         } else {
@@ -852,11 +912,15 @@ impl Front {
             }
             Screen::Local => {
                 let humans = self.local.slots.iter().filter(|s| matches!(s, SlotChoice::Keyboard | SlotChoice::Pad(_))).count();
-                vec![format!(
-                    "{} PLAYERS, {humans} HUMAN   {} CONTROLLER(S) CONNECTED   UP TO {MAX_PLAYERS}: EXTRA SLOTS ARE BOTS",
-                    self.local_players(),
-                    ctx.pads.len()
-                )]
+                let r = &self.local.ruleset;
+                vec![
+                    format!(
+                        "{} PLAYERS, {humans} HUMAN   {} CONTROLLER(S) CONNECTED   UP TO {MAX_PLAYERS}: EXTRA SLOTS ARE BOTS",
+                        self.local_players(),
+                        ctx.pads.len()
+                    ),
+                    format!("{}: {}", r.mode.name().to_uppercase(), r.mode.blurb().to_uppercase()),
+                ]
             }
             Screen::Online => {
                 let mut v = vec![format!(
@@ -906,6 +970,7 @@ impl Front {
                 v
             }
             Screen::Access => vec!["CHANGES APPLY IMMEDIATELY AND ARE SAVED WHEN YOU LEAVE".into()],
+            Screen::Rules | Screen::RulesPage(_) | Screen::Presets => self.rules_info(s),
             Screen::Pause if ctx.online_match => vec!["ONLINE MATCHES KEEP RUNNING WHILE THIS MENU IS OPEN".into()],
             _ => Vec::new(),
         }
@@ -925,6 +990,629 @@ fn scroll_window(scroll: &mut usize, cur: usize, visible: usize, n: usize) -> us
     }
     *scroll = (*scroll).min(n - visible);
     *scroll
+}
+
+// ---------------------------------------------------------------------- match rules
+
+/// Pages of the custom rules screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulesPage {
+    Match,
+    Teams,
+    Draft,
+    Handicap,
+    Laws,
+    Tuning,
+}
+
+impl RulesPage {
+    pub const ALL: [RulesPage; 6] =
+        [RulesPage::Match, RulesPage::Teams, RulesPage::Draft, RulesPage::Handicap, RulesPage::Laws, RulesPage::Tuning];
+
+    fn title(self) -> &'static str {
+        match self {
+            RulesPage::Match => "MATCH",
+            RulesPage::Teams => "PLAYERS & TEAMS",
+            RulesPage::Draft => "DRAFT",
+            RulesPage::Handicap => "HANDICAP",
+            RulesPage::Laws => "ARENA LAWS",
+            RulesPage::Tuning => "TUNING",
+        }
+    }
+}
+
+/// Which ruleset the rules screens edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulesFor {
+    Local,
+    Host,
+}
+
+/// One editable ruleset field (a stepper, toggle or list row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    Rounds,
+    RoundTime,
+    Timeout,
+    Ending,
+    Teams,
+    TeamAssign,
+    SlotTeam(u8),
+    FfBullets,
+    FfExplosions,
+    Respawn,
+    StartCards,
+    StartAbility,
+    Draft,
+    Offers,
+    PickTime,
+    RarityBias,
+    CardCap,
+    UnderdogGap,
+    UnderdogExtra,
+    UnderdogHp,
+    LeaderHp,
+    LawMode,
+    FixedLaw,
+    LawInterval,
+    LawDuration,
+    AllowLaw(u8),
+    MaxHp,
+    Damage,
+    Move,
+    BulletSpeed,
+    Gravity,
+    Reload,
+    Cooldown,
+}
+
+/// A named ruleset saved by the host (`rulesets.ron` next to `settings.ron`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NamedRules {
+    pub name: String,
+    pub rules: Ruleset,
+}
+
+/// Most saved presets shown (the row list is bounded).
+pub const MAX_PRESETS: usize = 12;
+const ROUND_TIMES: [u16; 10] = [0, 30, 45, 60, 90, 120, 180, 240, 300, 600];
+
+/// Modes the menus offer (only the implemented ones).
+pub fn menu_modes() -> impl Iterator<Item = Mode> {
+    Mode::ALL.iter().copied().filter(|m| m.implemented())
+}
+
+/// Rules that keep achievements and stats meaningful (no global tuning or free cards).
+pub fn fair_rules(r: &Ruleset) -> bool {
+    let d = Ruleset::default();
+    [r.max_hp_pct, r.damage_pct, r.move_speed_pct, r.bullet_speed_pct, r.gravity_pct, r.reload_pct, r.cooldown_pct] == [d.max_hp_pct; 7]
+        && r.starting_cards == 0
+        && r.starting_ability == StartAbility::None
+}
+
+fn page_rules(page: RulesPage, r: &Ruleset, players: usize) -> Vec<Rule> {
+    match page {
+        RulesPage::Match => vec![Rule::Rounds, Rule::RoundTime, Rule::Timeout, Rule::Ending],
+        RulesPage::Teams => {
+            let mut v = vec![Rule::Teams, Rule::TeamAssign];
+            if r.teams() && r.team_assign == TeamAssign::Host {
+                v.extend((0..players.min(RULESET_SLOTS) as u8).map(Rule::SlotTeam));
+            }
+            v.extend([Rule::FfBullets, Rule::FfExplosions, Rule::Respawn, Rule::StartCards, Rule::StartAbility]);
+            v
+        }
+        RulesPage::Draft => vec![Rule::Draft, Rule::Offers, Rule::PickTime, Rule::RarityBias, Rule::CardCap],
+        RulesPage::Handicap => vec![Rule::UnderdogGap, Rule::UnderdogExtra, Rule::UnderdogHp, Rule::LeaderHp],
+        RulesPage::Laws => {
+            let mut v = vec![Rule::LawMode, Rule::FixedLaw, Rule::LawInterval, Rule::LawDuration];
+            v.extend((0..Law::ALL.len() as u8).map(Rule::AllowLaw));
+            v
+        }
+        RulesPage::Tuning => vec![Rule::MaxHp, Rule::Damage, Rule::Move, Rule::BulletSpeed, Rule::Gravity, Rule::Reload, Rule::Cooldown],
+    }
+}
+
+fn rule_label(rule: Rule) -> String {
+    match rule {
+        Rule::Rounds => "FIRST TO".into(),
+        Rule::RoundTime => "ROUND TIMER".into(),
+        Rule::Timeout => "WHEN TIME RUNS OUT".into(),
+        Rule::Ending => "PAUSE AFTER A ROUND".into(),
+        Rule::Teams => "TEAMS".into(),
+        Rule::TeamAssign => "TEAM ASSIGNMENT".into(),
+        Rule::SlotTeam(k) => format!("PLAYER {} TEAM", k + 1),
+        Rule::FfBullets => "FRIENDLY FIRE: BULLETS".into(),
+        Rule::FfExplosions => "FRIENDLY FIRE: EXPLOSIONS".into(),
+        Rule::Respawn => "RESPAWN (WHILE A TEAMMATE LIVES)".into(),
+        Rule::StartCards => "STARTING CARDS".into(),
+        Rule::StartAbility => "STARTING ABILITY".into(),
+        Rule::Draft => "DRAFT STYLE".into(),
+        Rule::Offers => "CARDS OFFERED".into(),
+        Rule::PickTime => "PICK TIME".into(),
+        Rule::RarityBias => "RARE CARD WEIGHT".into(),
+        Rule::CardCap => "CARD LIMIT".into(),
+        Rule::UnderdogGap => "UNDERDOG: ROUNDS BEHIND".into(),
+        Rule::UnderdogExtra => "UNDERDOG: EXTRA OFFERS".into(),
+        Rule::UnderdogHp => "UNDERDOG: MAX HP".into(),
+        Rule::LeaderHp => "LEADER: MAX HP".into(),
+        Rule::LawMode => "LAWS".into(),
+        Rule::FixedLaw => "FIXED LAW".into(),
+        Rule::LawInterval => "VOTE EVERY".into(),
+        Rule::LawDuration => "LAW LASTS".into(),
+        Rule::AllowLaw(k) => Law::ALL[k as usize].name().to_uppercase(),
+        Rule::MaxHp => "MAX HP".into(),
+        Rule::Damage => "DAMAGE".into(),
+        Rule::Move => "MOVE SPEED".into(),
+        Rule::BulletSpeed => "BULLET SPEED".into(),
+        Rule::Gravity => "GRAVITY".into(),
+        Rule::Reload => "RELOAD TIME".into(),
+        Rule::Cooldown => "COOLDOWNS".into(),
+    }
+}
+
+fn on_off(b: bool) -> String {
+    if b { "ON".into() } else { "OFF".into() }
+}
+
+fn rule_text(rule: Rule, r: &Ruleset) -> String {
+    let pc = |v: u16| format!("{v}%");
+    let rounds = |n: u8| format!("{n} ROUND{}", if n == 1 { "" } else { "S" });
+    match rule {
+        Rule::Rounds => rounds(r.rounds_to_win),
+        Rule::RoundTime => match r.round_time_secs {
+            0 => "OFF".into(),
+            s if s % 60 == 0 => format!("{} MIN", s / 60),
+            s => format!("{s} S"),
+        },
+        Rule::Timeout => match r.timeout_rule {
+            TimeoutRule::MostHp => "MOST HP WINS".into(),
+            TimeoutRule::Draw => "DRAW".into(),
+            TimeoutRule::ForceRing => "SUDDEN DEATH RING".into(),
+        },
+        Rule::Ending => format!("{:.1} S", r.ending_ticks as f32 / 120.0),
+        Rule::Teams => {
+            if r.teams() {
+                r.team_count.to_string()
+            } else {
+                "OFF".into()
+            }
+        }
+        Rule::TeamAssign => match r.team_assign {
+            TeamAssign::Alternate => "ALTERNATE".into(),
+            TeamAssign::Blocks => "IN BLOCKS".into(),
+            TeamAssign::Host => "CHOSEN PER PLAYER".into(),
+        },
+        Rule::SlotTeam(k) => format!("TEAM {}", r.slot_teams[k as usize] % r.team_count.max(1) + 1),
+        Rule::FfBullets => on_off(r.friendly_fire_bullets),
+        Rule::FfExplosions => on_off(r.friendly_fire_explosions),
+        Rule::Respawn => {
+            if r.respawn_secs == 0 {
+                "OFF".into()
+            } else {
+                format!("{} S", r.respawn_secs)
+            }
+        }
+        Rule::StartCards => r.starting_cards.to_string(),
+        Rule::StartAbility => {
+            if r.starting_ability == StartAbility::Random {
+                "RANDOM".into()
+            } else {
+                "NONE".into()
+            }
+        }
+        Rule::Draft => r.draft_style.name().to_uppercase(),
+        Rule::Offers => r.offers.to_string(),
+        Rule::PickTime => format!("{} S", r.pick_time_secs),
+        Rule::RarityBias => pc(r.rarity_bias_pct),
+        Rule::CardCap => {
+            if r.card_cap == 0 {
+                "NONE".into()
+            } else {
+                r.card_cap.to_string()
+            }
+        }
+        Rule::UnderdogGap => {
+            if r.underdog_gap == 0 {
+                "OFF".into()
+            } else {
+                rounds(r.underdog_gap)
+            }
+        }
+        Rule::UnderdogExtra => format!("+{}", r.underdog_extra_offers),
+        Rule::UnderdogHp => pc(r.underdog_hp_pct),
+        Rule::LeaderHp => pc(r.leader_hp_pct),
+        Rule::LawMode => match r.law_mode {
+            LawMode::Vote => "VOTE".into(),
+            LawMode::Random => "RANDOM".into(),
+            LawMode::Fixed(_) => "FIXED".into(),
+            LawMode::Off => "OFF".into(),
+        },
+        Rule::FixedLaw => match r.law_mode {
+            LawMode::Fixed(l) => l.name().to_uppercase(),
+            _ => "-".into(),
+        },
+        Rule::LawInterval => rounds(r.law_interval_rounds),
+        Rule::LawDuration => rounds(r.law_duration_rounds),
+        Rule::AllowLaw(k) => {
+            if r.allowed_laws & (1 << k) != 0 {
+                "ALLOWED".into()
+            } else {
+                "BANNED".into()
+            }
+        }
+        Rule::MaxHp => pc(r.max_hp_pct),
+        Rule::Damage => pc(r.damage_pct),
+        Rule::Move => pc(r.move_speed_pct),
+        Rule::BulletSpeed => pc(r.bullet_speed_pct),
+        Rule::Gravity => pc(r.gravity_pct),
+        Rule::Reload => pc(r.reload_pct),
+        Rule::Cooldown => pc(r.cooldown_pct),
+    }
+}
+
+/// Rows that only matter under other settings are shown greyed out.
+fn rule_enabled(rule: Rule, r: &Ruleset) -> bool {
+    match rule {
+        Rule::Teams | Rule::TeamAssign | Rule::SlotTeam(_) | Rule::FfBullets | Rule::FfExplosions | Rule::Respawn => r.teams(),
+        Rule::Timeout => r.round_time_secs > 0,
+        Rule::UnderdogExtra | Rule::UnderdogHp => r.underdog_gap > 0,
+        Rule::FixedLaw => matches!(r.law_mode, LawMode::Fixed(_)),
+        Rule::LawInterval | Rule::LawDuration | Rule::AllowLaw(_) => matches!(r.law_mode, LawMode::Vote | LawMode::Random),
+        _ => true,
+    }
+}
+
+fn step_u8(v: &mut u8, d: i32, by: i32, (lo, hi): (u8, u8)) {
+    *v = (*v as i32 + d * by).clamp(lo as i32, hi as i32) as u8;
+}
+
+fn step_u16(v: &mut u16, d: i32, by: i32, (lo, hi): (u16, u16)) {
+    *v = (*v as i32 + d * by).clamp(lo as i32, hi as i32) as u16;
+}
+
+fn cycle<T: Copy + PartialEq>(all: &[T], v: &mut T, d: i32) {
+    let i = all.iter().position(|x| x == v).unwrap_or(0) as i32;
+    *v = all[(i + d).rem_euclid(all.len() as i32) as usize];
+}
+
+/// Step one rule (Left/Right); returns whether anything changed. The result is validated.
+fn rule_step(rule: Rule, r: &mut Ruleset, d: i32) -> bool {
+    use ss_sim::ruleset::limits::*;
+    let before = *r;
+    match rule {
+        Rule::Rounds => step_u8(&mut r.rounds_to_win, d, 1, ROUNDS),
+        Rule::RoundTime => {
+            let i = ROUND_TIMES.iter().position(|&t| t >= r.round_time_secs).unwrap_or(0) as i32;
+            r.round_time_secs = ROUND_TIMES[(i + d).clamp(0, ROUND_TIMES.len() as i32 - 1) as usize];
+        }
+        Rule::Timeout => cycle(TimeoutRule::ALL, &mut r.timeout_rule, d),
+        Rule::Ending => step_u16(&mut r.ending_ticks, d, 60, ENDING_TICKS),
+        Rule::Teams => step_u8(&mut r.team_count, d, 1, TEAMS),
+        Rule::TeamAssign => cycle(TeamAssign::ALL, &mut r.team_assign, d),
+        Rule::SlotTeam(k) => {
+            let n = r.team_count.max(1) as i32;
+            let t = &mut r.slot_teams[k as usize];
+            *t = ((*t as i32 % n) + d).rem_euclid(n) as u8;
+        }
+        Rule::FfBullets => r.friendly_fire_bullets = !r.friendly_fire_bullets,
+        Rule::FfExplosions => r.friendly_fire_explosions = !r.friendly_fire_explosions,
+        Rule::Respawn => step_u8(&mut r.respawn_secs, d, 1, RESPAWN),
+        Rule::StartCards => step_u8(&mut r.starting_cards, d, 1, STARTING_CARDS),
+        Rule::StartAbility => cycle(StartAbility::ALL, &mut r.starting_ability, d),
+        Rule::Draft => cycle(DraftStyle::ALL, &mut r.draft_style, d),
+        Rule::Offers => step_u8(&mut r.offers, d, 1, OFFERS),
+        Rule::PickTime => step_u8(&mut r.pick_time_secs, d, 5, PICK_TIME),
+        Rule::RarityBias => step_u16(&mut r.rarity_bias_pct, d, 25, RARITY_BIAS),
+        Rule::CardCap => step_u8(&mut r.card_cap, d, 1, CARD_CAP),
+        Rule::UnderdogGap => step_u8(&mut r.underdog_gap, d, 1, UNDERDOG_GAP),
+        Rule::UnderdogExtra => step_u8(&mut r.underdog_extra_offers, d, 1, UNDERDOG_EXTRA),
+        Rule::UnderdogHp => step_u16(&mut r.underdog_hp_pct, d, 10, HANDICAP_HP_PCT),
+        Rule::LeaderHp => step_u16(&mut r.leader_hp_pct, d, 10, HANDICAP_HP_PCT),
+        Rule::LawMode => {
+            let modes = [LawMode::Vote, LawMode::Random, LawMode::Fixed(Law::ALL[0]), LawMode::Off];
+            let i = modes.iter().position(|m| std::mem::discriminant(m) == std::mem::discriminant(&r.law_mode)).unwrap_or(0) as i32;
+            r.law_mode = modes[(i + d).rem_euclid(modes.len() as i32) as usize];
+        }
+        Rule::FixedLaw => {
+            if let LawMode::Fixed(l) = &mut r.law_mode {
+                cycle(&Law::ALL, l, d);
+            }
+        }
+        Rule::LawInterval => step_u8(&mut r.law_interval_rounds, d, 1, LAW_ROUNDS),
+        Rule::LawDuration => step_u8(&mut r.law_duration_rounds, d, 1, LAW_ROUNDS),
+        Rule::AllowLaw(k) => r.allowed_laws ^= 1 << k,
+        Rule::MaxHp => step_u16(&mut r.max_hp_pct, d, 10, TUNING_PCT),
+        Rule::Damage => step_u16(&mut r.damage_pct, d, 10, TUNING_PCT),
+        Rule::Move => step_u16(&mut r.move_speed_pct, d, 10, TUNING_PCT),
+        Rule::BulletSpeed => step_u16(&mut r.bullet_speed_pct, d, 10, TUNING_PCT),
+        Rule::Gravity => step_u16(&mut r.gravity_pct, d, 10, TUNING_PCT),
+        Rule::Reload => step_u16(&mut r.reload_pct, d, 10, TUNING_PCT),
+        Rule::Cooldown => step_u16(&mut r.cooldown_pct, d, 10, TUNING_PCT),
+    }
+    r.validate();
+    *r != before
+}
+
+/// Copy one rule's value from `src` (reset to preset).
+fn rule_copy(rule: Rule, r: &mut Ruleset, src: &Ruleset) {
+    match rule {
+        Rule::Rounds => r.rounds_to_win = src.rounds_to_win,
+        Rule::RoundTime => r.round_time_secs = src.round_time_secs,
+        Rule::Timeout => r.timeout_rule = src.timeout_rule,
+        Rule::Ending => r.ending_ticks = src.ending_ticks,
+        Rule::Teams => r.team_count = src.team_count,
+        Rule::TeamAssign => r.team_assign = src.team_assign,
+        Rule::SlotTeam(k) => r.slot_teams[k as usize] = src.slot_teams[k as usize],
+        Rule::FfBullets => r.friendly_fire_bullets = src.friendly_fire_bullets,
+        Rule::FfExplosions => r.friendly_fire_explosions = src.friendly_fire_explosions,
+        Rule::Respawn => r.respawn_secs = src.respawn_secs,
+        Rule::StartCards => r.starting_cards = src.starting_cards,
+        Rule::StartAbility => r.starting_ability = src.starting_ability,
+        Rule::Draft => r.draft_style = src.draft_style,
+        Rule::Offers => r.offers = src.offers,
+        Rule::PickTime => r.pick_time_secs = src.pick_time_secs,
+        Rule::RarityBias => r.rarity_bias_pct = src.rarity_bias_pct,
+        Rule::CardCap => r.card_cap = src.card_cap,
+        Rule::UnderdogGap => r.underdog_gap = src.underdog_gap,
+        Rule::UnderdogExtra => r.underdog_extra_offers = src.underdog_extra_offers,
+        Rule::UnderdogHp => r.underdog_hp_pct = src.underdog_hp_pct,
+        Rule::LeaderHp => r.leader_hp_pct = src.leader_hp_pct,
+        Rule::LawMode | Rule::FixedLaw => r.law_mode = src.law_mode,
+        Rule::LawInterval => r.law_interval_rounds = src.law_interval_rounds,
+        Rule::LawDuration => r.law_duration_rounds = src.law_duration_rounds,
+        Rule::AllowLaw(k) => r.allowed_laws = (r.allowed_laws & !(1 << k)) | (src.allowed_laws & (1 << k)),
+        Rule::MaxHp => r.max_hp_pct = src.max_hp_pct,
+        Rule::Damage => r.damage_pct = src.damage_pct,
+        Rule::Move => r.move_speed_pct = src.move_speed_pct,
+        Rule::BulletSpeed => r.bullet_speed_pct = src.bullet_speed_pct,
+        Rule::Gravity => r.gravity_pct = src.gravity_pct,
+        Rule::Reload => r.reload_pct = src.reload_pct,
+        Rule::Cooldown => r.cooldown_pct = src.cooldown_pct,
+    }
+    r.validate();
+}
+
+/// The mode's preset, keeping the match length the host already chose.
+fn mode_preset(m: Mode, keep: &Ruleset) -> Ruleset {
+    Ruleset { rounds_to_win: keep.rounds_to_win, ..Ruleset::preset(m) }.validated()
+}
+
+/// A short, read-only description of a ruleset (lobby screens, rules menu).
+pub fn rules_summary(r: &Ruleset) -> Vec<String> {
+    let mut v = Vec::new();
+    let mut l = format!("MODE: {}", r.mode.name().to_uppercase());
+    if r.teams() {
+        let _ = write!(l, " ({} TEAMS, {})", r.team_count, rule_text(Rule::TeamAssign, r));
+    }
+    let _ = write!(l, "   FIRST TO {}", rule_text(Rule::Rounds, r));
+    v.push(l);
+    let mut l = match r.round_time_secs {
+        0 => "ROUND TIMER OFF".to_string(),
+        _ => format!("ROUND TIMER {}, THEN {}", rule_text(Rule::RoundTime, r), rule_text(Rule::Timeout, r)),
+    };
+    if r.teams() {
+        let _ = write!(l, "   FRIENDLY FIRE: BULLETS {}, BLASTS {}", on_off(r.friendly_fire_bullets), on_off(r.friendly_fire_explosions));
+        if r.respawn_secs > 0 {
+            let _ = write!(l, "   RESPAWN {} S", r.respawn_secs);
+        }
+    }
+    v.push(l);
+    let laws = match r.law_mode {
+        LawMode::Vote => format!("VOTE EVERY {} RDS", r.law_interval_rounds),
+        LawMode::Random => format!("RANDOM EVERY {} RDS", r.law_interval_rounds),
+        LawMode::Fixed(law) => law.name().to_uppercase(),
+        LawMode::Off => "OFF".into(),
+    };
+    v.push(format!("DRAFT: {}, {} OFFERS   LAWS: {laws}", r.draft_style.name().to_uppercase(), r.offers));
+    let d = Ruleset::preset(r.mode);
+    let changed: Vec<String> = RulesPage::Tuning
+        .rules_for(r)
+        .into_iter()
+        .chain([Rule::StartCards, Rule::StartAbility, Rule::CardCap, Rule::UnderdogGap])
+        .filter(|&k| rule_text(k, r) != rule_text(k, &d))
+        .map(|k| format!("{} {}", rule_label(k), rule_text(k, r)))
+        .collect();
+    if !changed.is_empty() {
+        v.push(format!("CUSTOM: {}", changed.join(", ")));
+    }
+    v
+}
+
+impl RulesPage {
+    fn rules_for(self, r: &Ruleset) -> Vec<Rule> {
+        page_rules(self, r, 0)
+    }
+}
+
+impl Front {
+    /// Start both rulesets (local and host) from the command line's rules.
+    pub fn with_rules(mut self, r: Ruleset) -> Self {
+        self.local.ruleset = r;
+        self.host_rules = r;
+        self
+    }
+
+    /// The ruleset the rules screens are editing.
+    pub fn rules(&self) -> &Ruleset {
+        match self.rules_for {
+            RulesFor::Local => &self.local.ruleset,
+            RulesFor::Host => &self.host_rules,
+        }
+    }
+
+    fn rules_mut(&mut self) -> &mut Ruleset {
+        match self.rules_for {
+            RulesFor::Local => &mut self.local.ruleset,
+            RulesFor::Host => &mut self.host_rules,
+        }
+    }
+
+    /// Players in the match the rules are for (per-player team rows).
+    fn rules_players(&self) -> usize {
+        match self.rules_for {
+            RulesFor::Local => self.local.slots.iter().filter(|s| **s != SlotChoice::Off).count(),
+            RulesFor::Host => self.host_players as usize,
+        }
+    }
+
+    fn rules_items(&self, s: Screen) -> Vec<Item> {
+        let r = self.rules();
+        match s {
+            Screen::Rules => {
+                let mut v = vec![value(Id::Mode, "MODE", r.mode.name().to_uppercase())];
+                v.extend(RulesPage::ALL.iter().map(|&p| item(Id::RulesPage(p), p.title())));
+                v.push(item(Id::Presets, "SAVED PRESETS"));
+                v.push(item(Id::ResetRules, "RESET ALL TO PRESET"));
+                v.push(item(Id::Back, "BACK"));
+                v
+            }
+            Screen::RulesPage(page) => {
+                let preset = Ruleset::preset(r.mode);
+                let mut v: Vec<Item> = page_rules(page, r, self.rules_players())
+                    .into_iter()
+                    .map(|k| {
+                        let (now, def) = (rule_text(k, r), rule_text(k, &preset));
+                        let shown = if now == def { now } else { format!("{now} (PRESET {def})") };
+                        Item { enabled: rule_enabled(k, r), ..value(Id::Rule(k), &rule_label(k), shown) }
+                    })
+                    .collect();
+                v.push(item(Id::ResetPage, "RESET PAGE TO PRESET"));
+                v.push(item(Id::Back, "BACK"));
+                v
+            }
+            Screen::Presets => {
+                let mut v = vec![
+                    Item { text: true, ..value(Id::PresetName, "NAME", self.preset_name.clone()) },
+                    item(Id::SavePreset, "SAVE CURRENT RULES AS NAME"),
+                ];
+                for (k, p) in self.presets.iter().take(MAX_PRESETS).enumerate() {
+                    v.push(item(
+                        Id::LoadPreset(k as u8),
+                        &format!("LOAD {} ({})", p.name.to_uppercase(), p.rules.mode.name().to_uppercase()),
+                    ));
+                }
+                v.push(item(Id::Back, "BACK"));
+                v
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Activate a rules-screen row (Confirm on a non-value row).
+    fn rules_activate(&mut self, id: Id) -> Option<Cmd> {
+        match id {
+            Id::Rules => {
+                self.rules_for = RulesFor::Local;
+                self.open(Screen::Rules);
+            }
+            Id::HostRules => {
+                self.rules_for = RulesFor::Host;
+                self.open(Screen::Rules);
+            }
+            Id::RulesPage(p) => self.open(Screen::RulesPage(p)),
+            Id::Presets => self.open(Screen::Presets),
+            Id::ResetRules => {
+                let m = self.rules().mode;
+                let keep = *self.rules();
+                *self.rules_mut() = mode_preset(m, &keep);
+            }
+            Id::ResetPage => {
+                if let Some(Screen::RulesPage(page)) = self.screen() {
+                    let preset = Ruleset::preset(self.rules().mode);
+                    let n = self.rules_players();
+                    for k in page_rules(page, self.rules(), n) {
+                        rule_copy(k, self.rules_mut(), &preset);
+                    }
+                }
+            }
+            Id::SavePreset => {
+                let name = self.preset_name.trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let rules = self.rules().validated();
+                match self.presets.iter().position(|p| p.name == name) {
+                    Some(k) => self.presets[k].rules = rules,
+                    None if self.presets.len() < MAX_PRESETS => self.presets.push(NamedRules { name, rules }),
+                    None => return None,
+                }
+                return Some(Cmd::SavePresets);
+            }
+            Id::LoadPreset(k) => {
+                if let Some(p) = self.presets.get(k as usize) {
+                    let r = p.rules.validated();
+                    self.preset_name = p.name.clone();
+                    *self.rules_mut() = r;
+                    self.pop();
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Step a rules value row; returns whether anything changed.
+    fn rules_adjust(&mut self, id: Id, d: i32) -> bool {
+        match id {
+            Id::Mode | Id::HostMode => {
+                if id == Id::HostMode {
+                    self.rules_for = RulesFor::Host;
+                } else if self.screen() == Some(Screen::Local) {
+                    self.rules_for = RulesFor::Local;
+                }
+                let modes: Vec<Mode> = menu_modes().collect();
+                let mut m = self.rules().mode;
+                cycle(&modes, &mut m, d);
+                let keep = *self.rules();
+                *self.rules_mut() = mode_preset(m, &keep);
+                modes.len() > 1
+            }
+            Id::Rule(k) => rule_step(k, self.rules_mut(), d),
+            _ => false,
+        }
+    }
+
+    /// Backspace / pad X on a row: reset that rule to the preset, or delete a saved preset.
+    fn rules_erase(&mut self, id: Id) -> Option<Cmd> {
+        match id {
+            Id::Rule(k) => {
+                let preset = Ruleset::preset(self.rules().mode);
+                rule_copy(k, self.rules_mut(), &preset);
+                self.sfx.push(SoundId::UiBack);
+                None
+            }
+            Id::LoadPreset(k) if (k as usize) < self.presets.len() => {
+                self.presets.remove(k as usize);
+                self.sfx.push(SoundId::UiBack);
+                Some(Cmd::SavePresets)
+            }
+            _ => None,
+        }
+    }
+
+    fn rules_info(&self, s: Screen) -> Vec<String> {
+        let r = self.rules();
+        let whose = match self.rules_for {
+            RulesFor::Local => "LOCAL MATCH",
+            RulesFor::Host => "MATCHES YOU HOST (CLIENTS SEE THEM READ-ONLY)",
+        };
+        match s {
+            Screen::Rules => {
+                let mut v =
+                    vec![format!("RULES FOR {whose}"), format!("{}: {}", r.mode.name().to_uppercase(), r.mode.blurb().to_uppercase())];
+                v.extend(rules_summary(r));
+                v
+            }
+            Screen::RulesPage(_) => {
+                vec![format!("{} RULES FOR {whose}", r.mode.name().to_uppercase()), "BACKSPACE / PAD X: RESET ROW TO PRESET".into()]
+            }
+            Screen::Presets => vec![
+                format!("{} SAVED PRESET(S) (UP TO {MAX_PRESETS})", self.presets.len()),
+                "CONFIRM LOADS, BACKSPACE / PAD X DELETES".into(),
+            ],
+            _ => Vec::new(),
+        }
+    }
 }
 
 fn slot_name(s: SlotChoice, ctx: &Ctx) -> String {
@@ -996,8 +1684,9 @@ mod tests {
         }
         press(&mut f, &mut set, &c, k, Action::Right);
         assert_eq!(f.local.map, 1);
-        press(&mut f, &mut set, &c, k, Action::Down);
-        press(&mut f, &mut set, &c, k, Action::Down);
+        for _ in 0..4 {
+            press(&mut f, &mut set, &c, k, Action::Down); // mode, first to, custom rules, start
+        }
         assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::StartLocal]);
         // Back returns to main.
         press(&mut f, &mut set, &c, k, Action::Back);
@@ -1027,9 +1716,9 @@ mod tests {
         }
         assert_eq!(f.local_players(), 3);
         assert!(f.local.slots[..3].iter().all(|s| matches!(s, SlotChoice::Keyboard | SlotChoice::Pad(_))));
-        // Player 16 is reachable (Up wraps: BACK, START, FIRST TO, MAP, PLAYER 16) and can be a bot,
+        // Player 16 is reachable (Up wraps: BACK, START, CUSTOM RULES, FIRST TO, MODE, MAP, PLAYER 16) and can be a bot,
         // but no third pad exists for it.
-        for _ in 0..5 {
+        for _ in 0..7 {
             press(&mut f, &mut set, &c, k, Action::Up);
         }
         press(&mut f, &mut set, &c, k, Action::Right);
@@ -1093,7 +1782,7 @@ mod tests {
         let mut f = Front::new(&set);
         f.reset_to(Screen::Online);
         let k = Source::Keyboard;
-        for _ in 0..3 {
+        for _ in 0..5 {
             press(&mut f, &mut set, &c, k, Action::Down);
         }
         assert!(f.text_focus, "address field");
@@ -1107,6 +1796,179 @@ mod tests {
         // Next Down skips the three disabled Steam rows and lands on the netcode demo.
         press(&mut f, &mut set, &c, k, Action::Down);
         assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::NetSim]);
+    }
+
+    /// Move the cursor to the row with this label (Down presses, like a player would).
+    fn go_to(f: &mut Front, set: &mut Settings, c: &Ctx, label: &str) {
+        for _ in 0..MAX_ROWS {
+            let (screen, cur) = *f.stack.last().unwrap();
+            if f.items(screen, set, c)[cur].label == label {
+                return;
+            }
+            press(f, set, c, Source::Keyboard, Action::Down);
+        }
+        panic!("no enabled row {label:?} on {:?}", f.screen());
+    }
+
+    fn row_value(f: &Front, set: &Settings, c: &Ctx, label: &str) -> String {
+        let (screen, _) = *f.stack.last().unwrap();
+        let items = f.items(screen, set, c);
+        let it = items.iter().find(|i| i.label == label).unwrap_or_else(|| panic!("no row {label}"));
+        it.value.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn local_mode_selector_and_rules_pages() {
+        let maps = ["Foundry".to_string()];
+        let c = ctx(&[], &maps);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        f.reset_to(Screen::Local);
+        let k = Source::Keyboard;
+        go_to(&mut f, &mut set, &c, "FIRST TO");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.local.ruleset.rounds_to_win, 7);
+        // Mode: Classic -> Teams applies the Teams preset but keeps the match length.
+        go_to(&mut f, &mut set, &c, "MODE");
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Right), vec![Cmd::Apply]);
+        assert_eq!(f.local.ruleset.mode, Mode::Teams);
+        assert_eq!(f.local.ruleset.team_count, 2);
+        assert_eq!(f.local.ruleset.rounds_to_win, 7);
+        // Custom rules -> Players & Teams page.
+        go_to(&mut f, &mut set, &c, "CUSTOM RULES");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.screen(), Some(Screen::Rules));
+        assert_eq!(f.rules_for, RulesFor::Local);
+        go_to(&mut f, &mut set, &c, "PLAYERS & TEAMS");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.screen(), Some(Screen::RulesPage(RulesPage::Teams)));
+        // Steppers clamp at the range ends.
+        go_to(&mut f, &mut set, &c, "TEAMS");
+        for _ in 0..12 {
+            press(&mut f, &mut set, &c, k, Action::Right);
+        }
+        assert_eq!(f.local.ruleset.team_count, ss_sim::ruleset::MAX_TEAMS as u8);
+        assert_eq!(row_value(&f, &set, &c, "TEAMS"), "8 (PRESET 2)", "the preset default is shown");
+        for _ in 0..12 {
+            press(&mut f, &mut set, &c, k, Action::Left);
+        }
+        assert_eq!(f.local.ruleset.team_count, 2);
+        // Toggle, then reset that row with Backspace.
+        go_to(&mut f, &mut set, &c, "FRIENDLY FIRE: BULLETS");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert!(f.local.ruleset.friendly_fire_bullets);
+        press(&mut f, &mut set, &c, k, Action::Backspace);
+        assert!(!f.local.ruleset.friendly_fire_bullets, "row reset to preset");
+        // Host-chosen teams add one row per player.
+        go_to(&mut f, &mut set, &c, "TEAM ASSIGNMENT");
+        press(&mut f, &mut set, &c, k, Action::Left);
+        assert_eq!(f.local.ruleset.team_assign, TeamAssign::Host);
+        go_to(&mut f, &mut set, &c, "PLAYER 2 TEAM");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.local.ruleset.team_of_slot(1, 2), 0);
+        // Reset the whole page.
+        go_to(&mut f, &mut set, &c, "RESET PAGE TO PRESET");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.local.ruleset, mode_preset(Mode::Teams, &f.local.ruleset));
+        // Back out to the rules list and on to the Match page: timer + sudden death.
+        press(&mut f, &mut set, &c, k, Action::Back);
+        assert_eq!(f.screen(), Some(Screen::Rules));
+        go_to(&mut f, &mut set, &c, "MATCH");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        let disabled = |f: &Front, set: &Settings, label: &str| {
+            let items = f.items(f.screen().unwrap(), set, &c);
+            !items.iter().find(|i| i.label == label).unwrap().enabled
+        };
+        assert!(disabled(&f, &set, "WHEN TIME RUNS OUT"), "no timer: timeout rule greyed out");
+        go_to(&mut f, &mut set, &c, "ROUND TIMER");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.local.ruleset.round_time_secs, 45);
+        assert!(!disabled(&f, &set, "WHEN TIME RUNS OUT"));
+        go_to(&mut f, &mut set, &c, "WHEN TIME RUNS OUT");
+        press(&mut f, &mut set, &c, k, Action::Left);
+        assert_eq!(f.local.ruleset.timeout_rule, TimeoutRule::ForceRing);
+        // Reset everything to the mode preset from the rules list.
+        press(&mut f, &mut set, &c, k, Action::Back);
+        go_to(&mut f, &mut set, &c, "RESET ALL TO PRESET");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.local.ruleset.round_time_secs, 0);
+        assert_eq!(f.local.ruleset.mode, Mode::Teams);
+        // Every rules value an edit produces is valid.
+        assert_eq!(f.local.ruleset.validated(), f.local.ruleset);
+    }
+
+    #[test]
+    fn every_rule_row_steps_within_validated_ranges() {
+        for start in [Ruleset::default(), Ruleset::preset(Mode::Teams)] {
+            for page in RulesPage::ALL {
+                for rule in page_rules(page, &Ruleset { team_assign: TeamAssign::Host, ..start }, 4) {
+                    let mut r = start;
+                    for d in [1, 1, 1, -1, -1, -1, -1, -1, 50, -50] {
+                        rule_step(rule, &mut r, d);
+                        assert_eq!(r.validated(), r, "{rule:?} step {d}");
+                        let _ = rule_text(rule, &r);
+                    }
+                    rule_copy(rule, &mut r, &start);
+                    assert_eq!(rule_text(rule, &r), rule_text(rule, &start), "{rule:?} reset");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_rules_are_separate_and_presets_save_load_delete() {
+        let c = ctx(&[], &[]);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        f.reset_to(Screen::Online);
+        let k = Source::Keyboard;
+        go_to(&mut f, &mut set, &c, "HOST MODE");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.host_rules.mode, Mode::Teams);
+        assert_eq!(f.local.ruleset.mode, Mode::Classic, "local rules untouched");
+        go_to(&mut f, &mut set, &c, "HOST RULES");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.rules_for, RulesFor::Host);
+        go_to(&mut f, &mut set, &c, "TUNING");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        go_to(&mut f, &mut set, &c, "DAMAGE");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.host_rules.damage_pct, 110);
+        assert!(!fair_rules(&f.host_rules), "tuned rules don't count for achievements");
+        press(&mut f, &mut set, &c, k, Action::Back);
+        go_to(&mut f, &mut set, &c, "SAVED PRESETS");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.screen(), Some(Screen::Presets));
+        f.update(&[], "", None, &mut set, &c, 0.016); // next frame
+        assert!(f.text_focus, "the name field is first");
+        f.update(&[], "Big Hits", None, &mut set, &c, 0.016);
+        go_to(&mut f, &mut set, &c, "SAVE CURRENT RULES AS NAME");
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::SavePresets]);
+        assert_eq!(f.presets.len(), 1);
+        assert_eq!(f.presets[0].name, "big hits");
+        // Change the rules, then load the preset back.
+        f.host_rules = Ruleset::default();
+        go_to(&mut f, &mut set, &c, "LOAD BIG HITS (TEAMS)");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.host_rules.damage_pct, 110);
+        assert_eq!(f.screen(), Some(Screen::Rules), "loading returns to the rules list");
+        // Delete it.
+        go_to(&mut f, &mut set, &c, "SAVED PRESETS");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        go_to(&mut f, &mut set, &c, "LOAD BIG HITS (TEAMS)");
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Backspace), vec![Cmd::SavePresets]);
+        assert!(f.presets.is_empty());
+    }
+
+    #[test]
+    fn rules_summary_describes_the_host_rules() {
+        let r = Ruleset { round_time_secs: 90, damage_pct: 150, ..Ruleset::preset(Mode::Teams) };
+        let s = rules_summary(&r).join(" | ");
+        assert!(s.contains("MODE: TEAMS (2 TEAMS, ALTERNATE)"), "{s}");
+        assert!(s.contains("ROUND TIMER 90 S, THEN MOST HP WINS"), "{s}");
+        assert!(s.contains("DAMAGE 150%"), "{s}");
+        assert!(rules_summary(&Ruleset::default()).iter().all(|l| !l.starts_with("CUSTOM")));
     }
 
     #[test]

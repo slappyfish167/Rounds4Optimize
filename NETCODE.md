@@ -19,10 +19,13 @@ no port forwarding (see STEAM.md).
 ## How a match works
 
 1. **Lobby** (`lobby.rs`). The client sends `Join{sim_version, mod_hash}`. The host refuses on a mismatch with a readable reason
-   ("install the same mods"). The host answers with the setup (seed, players, input delay, map, **initial state checksum**). The client builds
-   the world from that setup and compares the checksum: it covers the seed, map, card pool, mods and every sim constant, so a wrong
-   build or data set is refused before the match starts instead of desyncing in it. Start is retransmitted until every client
-   acknowledges it.
+   ("install the same mods"). The host answers with the setup (seed, players, input delay, map, **match rules**, **initial state
+   checksum**). The rules are the host's `Ruleset` (mode, teams, timer, draft, laws, tuning: see `docs/GAMEMODES.md`) in a
+   fixed-size versioned encoding (96 bytes); the host's rules are authoritative and clients can't edit them (the lobby shows them
+   read-only). A client that can't decode them refuses with a reason ("update the game"). The client builds the world from that
+   setup and compares the checksum: it covers the seed, map, rules, card pool, mods and every sim constant, so a wrong build, rule
+   set or data set is refused before the match starts instead of desyncing in it. Start is retransmitted until every client
+   acknowledges it. Over Steam the same setup travels as lobby data (the rules as the hex key `rules`).
 2. **Inputs.** Each peer simulates frame `f` and sends its input for frame `f + delay`. Frame `f` = the step from tick `f` to `f + 1`, so
    `world.tick == session.frame()`. A `PlayerInput` is 8 bytes. Each packet carries every input the peer has not acknowledged (at most
    64), so packet loss and reordering need no retransmit logic. A packet carries only its sender's inputs, so its size does not depend
@@ -39,7 +42,8 @@ no port forwarding (see STEAM.md).
    instead of one of them rolling back constantly.
 6. **Desync detection.** Every 30 frames each peer computes `World::checksum()` of the state at that frame. A checkpoint becomes *final*
    once all inputs before it are confirmed (so it can never change again); final checksums ride along in input packets and are compared.
-   A mismatch ends the session with `State::Desynced{frame, local, remote, peer}`. The checksum covers players, projectiles,
+   A mismatch ends the session with `State::Desynced{frame, local, remote, peer}`. The checksum covers players (including team and
+   respawn timer), team scores, the ruleset, projectiles,
    deployables, fields, props, RNG state, round / pick / vote / law state, Equalizer state and the compiled loadouts.
 7. **Disconnect.** No packet from a peer for 5 s => `State::Disconnected`. The match ends (mid-match drop-in/out or AI takeover is not
    implemented).
@@ -74,7 +78,9 @@ about 120 MB.
   calls and `rng()`. In netplay a failing script call (trap, fuel) voids only that call instead of permanently disabling the mod, because
   whether a call fails can depend on predicted inputs that differ between peers.
 * **Mod-set hash.** The lobby compares it, and the initial-state checksum covers the mod data that affects the sim.
-* `--dev` hot reload, `--cards0/1`, `--law` and `--stress` are ignored in netplay (they would diverge the peers).
+* `--dev` hot reload, `--cards0/1`, `--law` and `--stress` are ignored in netplay (they would diverge the peers). The match rules
+  (`--mode`, `--round-time`, ... or the HOST RULES menu) are not: they are the host's and are sent to every client.
+* `SIM_VERSION` (`engine/net/src/lobby.rs`) is 3: the ruleset, teams and round timer changed the sim and the state layout.
 
 ## Tests
 

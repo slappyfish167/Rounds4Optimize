@@ -57,7 +57,7 @@ impl Bot {
             }
             RoundPhase::Voting(vs) => {
                 if me < vs.votes.len() && vs.votes[me] == u8::MAX && vs.result.is_none() {
-                    return self.menu(world, 1, vs.options.len() as u8, vs.cursors[me], vs.ticks);
+                    return self.menu(world, 1, vs.n_options, vs.cursors[me], vs.ticks);
                 }
                 return PlayerInput::default();
             }
@@ -71,7 +71,7 @@ impl Bot {
         let target = world
             .players
             .iter()
-            .filter(|o| o.alive && o.index != p.index)
+            .filter(|o| o.alive && o.index != p.index && o.team != p.team)
             .min_by(|a, b| a.pos.distance_squared(p.pos).total_cmp(&b.pos.distance_squared(p.pos)));
         let mut input = PlayerInput { aim: dmath::dir_to_aim(p.aim), ..Default::default() };
         let Some(t) = target else { return input };

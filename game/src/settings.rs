@@ -76,6 +76,44 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// Saved match-rules presets: `rulesets.ron` next to `settings.ron`.
+pub mod presets {
+    use super::config_dir;
+    use crate::frontend::{MAX_PRESETS, NamedRules};
+
+    pub fn path() -> Option<std::path::PathBuf> {
+        config_dir().map(|d| d.join("rulesets.ron"))
+    }
+
+    /// Load (validated); a missing or broken file gives none.
+    pub fn load() -> Vec<NamedRules> {
+        let Some(p) = path() else { return Vec::new() };
+        let Ok(s) = std::fs::read_to_string(&p) else { return Vec::new() };
+        match ron::from_str::<Vec<NamedRules>>(&s) {
+            Ok(mut v) => {
+                v.truncate(MAX_PRESETS);
+                for r in &mut v {
+                    r.rules.validate();
+                }
+                v
+            }
+            Err(e) => {
+                eprintln!("rules presets: {} is invalid ({e}); ignoring it", p.display());
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn save(v: &[NamedRules]) -> Result<(), String> {
+        let p = path().ok_or("no config directory")?;
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        let s = ron::ser::to_string_pretty(v, ron::ser::PrettyConfig::default()).map_err(|e| e.to_string())?;
+        std::fs::write(&p, s).map_err(|e| e.to_string())
+    }
+}
+
 impl Settings {
     pub fn path() -> Option<PathBuf> {
         config_dir().map(|d| d.join("settings.ron"))
@@ -149,6 +187,15 @@ mod tests {
         let s = Settings { theme: "ice".into(), ..Default::default() };
         s.save().unwrap();
         assert_eq!(Settings::load(), s);
+        // Rules presets live next to the settings (same test: it owns the env var).
+        use ss_sim::ruleset::{Mode, Ruleset};
+        let rules = Ruleset { round_time_secs: 90, damage_pct: 150, ..Ruleset::preset(Mode::Teams) };
+        let v = vec![crate::frontend::NamedRules { name: "spicy teams".into(), rules }];
+        presets::save(&v).unwrap();
+        assert!(dir.join("rulesets.ron").exists());
+        assert_eq!(presets::load(), v);
+        std::fs::write(dir.join("rulesets.ron"), "garbage(").unwrap();
+        assert!(presets::load().is_empty(), "a broken file is ignored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

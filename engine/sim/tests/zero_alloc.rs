@@ -136,3 +136,58 @@ fn save_load_allocs(players: u8) -> u64 {
         ALLOCS.load(Ordering::SeqCst)
     })
 }
+
+/// Teams state (team ids, scores, respawn timers, sudden death) is preallocated too.
+#[test]
+fn teams_match_ticks_and_snapshots_do_not_allocate() {
+    use ss_sim::ruleset::{Mode, Ruleset, TimeoutRule};
+    use ss_sim::world::Snapshot;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let n = pool.install(|| {
+        let ruleset = Ruleset {
+            respawn_secs: 2,
+            round_time_secs: 15,
+            timeout_rule: TimeoutRule::ForceRing,
+            friendly_fire_bullets: true,
+            ..Ruleset::preset(Mode::Teams)
+        };
+        let mut w = World::new(SimConfig {
+            seed: 5,
+            players: 4,
+            ruleset,
+            // Invulnerable: the round can only run into its timer and sudden death.
+            stress: Some(StressConfig { target: 5_000, rate: 2_000, invulnerable: true }),
+            ..Default::default()
+        });
+        let mut bots: Vec<Bot> = (0..4).map(|i| Bot::new(40 + i)).collect();
+        let mut inputs = vec![ss_sim::PlayerInput::default(); 4];
+        let mut ring: Vec<Snapshot> = (0..8).map(|_| Snapshot::new()).collect();
+        let mut fight = |w: &mut World, ring: &mut Vec<Snapshot>, t: usize| {
+            for (i, b) in bots.iter_mut().enumerate() {
+                inputs[i] = b.think(w, i);
+            }
+            w.step(&inputs);
+            w.visuals.clear();
+            w.save(&mut ring[t % 8]);
+        };
+        // Warm up into sudden death (the round timer is 15 s).
+        for t in 0..1900usize {
+            fight(&mut w, &mut ring, t);
+        }
+        ALLOCS.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        let mut sudden = 0;
+        for t in 1900..2200usize {
+            fight(&mut w, &mut ring, t);
+            sudden += w.sudden_death_secs().is_some() as u32;
+            if t % 10 == 0 {
+                w.load(&ring[(t - 3) % 8]);
+            }
+        }
+        COUNTING.store(false, Ordering::SeqCst);
+        (ALLOCS.load(Ordering::SeqCst), sudden, w.ring_radius().is_some())
+    });
+    assert_eq!(n.1, 300, "measured ticks were in sudden death");
+    assert!(n.2, "with the ring forced on");
+    assert_eq!(n.0, 0, "teams tick/save/load allocated {} times", n.0);
+}

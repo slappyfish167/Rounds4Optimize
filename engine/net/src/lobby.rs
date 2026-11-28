@@ -18,12 +18,16 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use ss_sim::ruleset::{RULESET_BYTES, Ruleset};
+
 use crate::transport::UdpTransport;
 use crate::wire::{Kind, Reader, Writer};
 
 /// Bump when sim behaviour changes in a way that breaks lockstep with older builds.
-/// 3: 16-player cap (per-player state arrays, mod ABI 2).
-pub const SIM_VERSION: u32 = 3;
+/// 3: 16-player cap (per-player state arrays, mod ABI 2) / `Ruleset` (in the Welcome packet and the
+///    state checksum), teams, round timer (developed in parallel; never shipped as one build).
+/// 4: both of the above merged.
+pub const SIM_VERSION: u32 = 4;
 
 /// How an online match's packets travel. Each route has its own player cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +80,8 @@ pub struct Setup {
     pub players: u8,
     pub input_delay: u32,
     pub map: String,
+    /// The host's match rules (authoritative; clients build their world from them).
+    pub ruleset: Ruleset,
     /// Checksum of the host's initial world (verified by every client).
     pub initial_checksum: u64,
 }
@@ -259,7 +265,8 @@ impl Host {
             .u64(s.seed)
             .u32(s.input_delay)
             .str(&s.map)
-            .u64(s.initial_checksum);
+            .u64(s.initial_checksum)
+            .bytes(&s.ruleset.encode());
         self.sock.send_to(from, &self.out);
     }
 
@@ -328,15 +335,24 @@ impl Client {
             let mut r = Reader::new(&buf);
             match r.header() {
                 Some(Kind::Welcome) => {
-                    if let (Some(idx), Some(players), Some(seed), Some(delay), Some(map), Some(sum)) =
-                        (r.u8(), r.u8(), r.u64(), r.u32(), r.str(), r.u64())
+                    if let (Some(idx), Some(players), Some(seed), Some(delay), Some(map), Some(sum), Some(rules)) =
+                        (r.u8(), r.u8(), r.u64(), r.u32(), r.str(), r.u64(), r.bytes(RULESET_BYTES))
                         && idx < players
                         && idx > 0
                         && self.welcomed.is_none()
                     {
-                        match check_players(players, Route::Udp) {
-                            Ok(()) => self.welcomed = Some((idx, Setup { seed, players, input_delay: delay, map, initial_checksum: sum })),
-                            Err(why) => self.rejected = Some(format!("host's match is not playable here: {why}")),
+                        match (check_players(players, Route::Udp), Ruleset::decode(rules)) {
+                            (Err(why), _) => self.rejected = Some(format!("host's match is not playable here: {why}")),
+                            (Ok(()), Ok(ruleset)) => {
+                                let setup = Setup { seed, players, input_delay: delay, map, ruleset, initial_checksum: sum };
+                                self.welcomed = Some((idx, setup));
+                            }
+                            (Ok(()), Err(e)) => {
+                                let why = format!("cannot read the host's match rules ({e}): update the game");
+                                encode_reject(&mut self.out, &why);
+                                self.sock.send_to(self.host, &self.out);
+                                self.rejected = Some(why);
+                            }
                         }
                     }
                 }
@@ -392,7 +408,7 @@ impl Client {
         let Some((_, s)) = &self.welcomed else { return Err("not welcomed yet".into()) };
         if s.initial_checksum != local_checksum {
             let why = format!(
-                "initial state mismatch (host {:016x}, ours {local_checksum:016x}): different map, cards, mods or build",
+                "initial state mismatch (host {:016x}, ours {local_checksum:016x}): different map, rules, cards, mods or build",
                 s.initial_checksum
             );
             encode_reject(&mut self.out, &why);

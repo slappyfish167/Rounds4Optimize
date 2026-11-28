@@ -15,6 +15,8 @@
 //!   stackshot --join HOST:PORT                      join one (mod set, sim version and initial state are verified)
 //!   stackshot --net-sim LAT[,JITTER[,LOSS]]         bot opponent in this process over a simulated lossy network
 //!   stackshot --net-delay TICKS                     input delay in 120 Hz ticks (default 3)
+//!   stackshot --mode teams [--teams N] [--rounds N] [--round-time SECS] [--timeout most-hp|draw|ring] [--ff] [--respawn SECS]
+//!                                                   match rules (also the menu's MODE / RULES screens; synced online)
 //!   stackshot --steam-host [N]                      Steam lobby for N = 2..16 players; friends are invited via the overlay
 //!   stackshot --steam-join LOBBY_ID                 join a Steam lobby (Steam also passes +connect_lobby ID)
 //!   stackshot --workshop-upload DIR [--change-note TEXT]   publish / update a mod folder on the Steam Workshop
@@ -109,6 +111,8 @@ pub(crate) struct Args {
     colorblind: bool,
     tags: bool,
     hud_scale: u8,
+    /// Match rules from `--mode` and friends (the host's rules in netplay).
+    ruleset: ss_sim::Ruleset,
 }
 
 fn parse_args() -> Args {
@@ -158,6 +162,7 @@ fn parse_args() -> Args {
         colorblind: false,
         tags: false,
         hud_scale: 0,
+        ruleset: ss_sim::Ruleset::default(),
     };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
@@ -265,13 +270,35 @@ fn parse_args() -> Args {
                     a.size = (w.parse().unwrap_or(1920), h.parse().unwrap_or(1080));
                 }
             }
+            "--mode" => {
+                use ss_sim::ruleset::{Mode, Ruleset};
+                let name = it.next().unwrap_or_default().to_lowercase();
+                match Mode::ALL.iter().find(|m| m.implemented() && m.name().to_lowercase().starts_with(&name)) {
+                    Some(&m) => a.ruleset = Ruleset { rounds_to_win: a.ruleset.rounds_to_win, ..Ruleset::preset(m) },
+                    None => eprintln!("unknown mode {name:?}; try classic or teams"),
+                }
+            }
+            "--teams" => a.ruleset.team_count = it.next().and_then(|v| v.parse().ok()).unwrap_or(2),
+            "--rounds" => a.ruleset.rounds_to_win = it.next().and_then(|v| v.parse().ok()).unwrap_or(5),
+            "--round-time" => a.ruleset.round_time_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--timeout" => {
+                use ss_sim::ruleset::TimeoutRule;
+                a.ruleset.timeout_rule = match it.next().as_deref() {
+                    Some("draw") => TimeoutRule::Draw,
+                    Some("ring") => TimeoutRule::ForceRing,
+                    _ => TimeoutRule::MostHp,
+                };
+            }
+            "--ff" => a.ruleset.friendly_fire_bullets = true,
+            "--respawn" => a.ruleset.respawn_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5),
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(29).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(31).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             other => eprintln!("unknown argument: {other}"),
         }
     }
+    a.ruleset.validate();
     if let Some(netplay::NetMode::Host { players, .. } | netplay::NetMode::Sim { players, .. }) = &mut a.net {
         *players = a.players;
     }
@@ -343,18 +370,20 @@ pub(crate) fn load_mods_with(args: &Args, workshop: &[std::path::PathBuf]) -> mo
 }
 
 fn make_world(args: &Args, mods: &mut mods::ModRuntime) -> World {
-    make_world_spec(args, mods, args.players, args.seed, args.map.as_deref(), false, true)
+    make_world_spec(args, mods, args.players, args.seed, args.map.as_deref(), &args.ruleset, false, true)
 }
 
 /// Build the match world. Netplay passes the host's players/seed/map. `debug` applies the
 /// command-line debug options (`--cards*`, `--law`, `--stress`): only for the match the
 /// command line started, never online or from the menu.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn make_world_spec(
     args: &Args,
     mods: &mut mods::ModRuntime,
     players: u8,
     seed: u64,
     map_name: Option<&str>,
+    ruleset: &ss_sim::Ruleset,
     net: bool,
     debug: bool,
 ) -> World {
@@ -375,6 +404,7 @@ pub(crate) fn make_world_spec(
         stress: if !debug { None } else { args.stress.map(|target| StressConfig { target, rate: 4_000, invulnerable: true }) },
         cards: mods.set.cards.clone(),
         map,
+        ruleset: *ruleset,
         ..Default::default()
     });
     mods.attach(&mut w);
@@ -410,14 +440,14 @@ pub(crate) type NetBoot = (Box<dyn ss_net::Transport>, u8, ss_net::lobby::Setup)
 pub(crate) fn build_match(args: &Args, mods: &mut mods::ModRuntime, boot: Option<NetBoot>) -> (World, Option<netplay::NetPlay>, usize) {
     match (&args.net, boot) {
         (Some(netplay::NetMode::Sim { players, link }), _) => {
-            let world = make_world_spec(args, mods, *players, args.seed, args.map.as_deref(), true, false);
-            let remote =
-                (1..*players).map(|_| make_world_spec(args, mods, *players, args.seed, args.map.as_deref(), true, false)).collect();
+            let (map, rules) = (args.map.as_deref(), &args.ruleset);
+            let world = make_world_spec(args, mods, *players, args.seed, map, rules, true, false);
+            let remote = (1..*players).map(|_| make_world_spec(args, mods, *players, args.seed, map, rules, true, false)).collect();
             let net = netplay::NetPlay::simulated(*players, *link, args.net_delay, remote, &world);
             (world, Some(net), 0)
         }
         (Some(_), Some((transport, me, setup))) => {
-            let world = make_world_spec(args, mods, setup.players, setup.seed, Some(&setup.map), true, false);
+            let world = make_world_spec(args, mods, setup.players, setup.seed, Some(&setup.map), &setup.ruleset, true, false);
             let net = netplay::NetPlay::from_transport(transport, me, &setup, &world);
             (world, Some(net), me as usize)
         }
@@ -497,8 +527,16 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let mut vclock = 0u64;
     // `--screen NAME`: draw a front-end screen over the frame (the match behind is the demo, or paused for `pause`).
     let set = settings::Settings { colorblind: args.colorblind, player_tags: args.tags, hud_scale: args.hud_scale, ..Default::default() };
-    let mut front = frontend::Front::new(&set);
+    let mut front = frontend::Front::new(&set).with_rules(args.ruleset);
     let screen = args.screen.as_deref().map(|n| match n {
+        "rules" => frontend::Screen::Rules,
+        "rules-match" => frontend::Screen::RulesPage(frontend::RulesPage::Match),
+        "rules-teams" => frontend::Screen::RulesPage(frontend::RulesPage::Teams),
+        "rules-draft" => frontend::Screen::RulesPage(frontend::RulesPage::Draft),
+        "rules-handicap" => frontend::Screen::RulesPage(frontend::RulesPage::Handicap),
+        "rules-laws" => frontend::Screen::RulesPage(frontend::RulesPage::Laws),
+        "rules-tuning" => frontend::Screen::RulesPage(frontend::RulesPage::Tuning),
+        "presets" => frontend::Screen::Presets,
         "local" => frontend::Screen::Local,
         "online" => frontend::Screen::Online,
         "lobby" => frontend::Screen::Lobby,
@@ -516,7 +554,8 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     }
     let fake_pads: [(usize, String); 0] = [];
     let maps = mods.map_names();
-    let lobby_lines = vec!["HOSTING FOR 2 PLAYERS ON PORT 7777".to_string(), "1 / 2 JOINED".into()];
+    let mut lobby_lines = vec!["HOSTING FOR 2 PLAYERS ON PORT 7777".to_string(), "1 / 2 JOINED".into()];
+    lobby_lines.extend(frontend::rules_summary(&args.ruleset));
     let demo = screen.is_some_and(|s| s != frontend::Screen::Pause);
     let hud_opts = hud::HudOpts { scale: set.hud_mult(), tags: args.tags, hidden: demo, mod_problems: mods.problems.len() };
     let net_lines: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());

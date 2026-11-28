@@ -1,6 +1,9 @@
 # Game modes design
 
-Status: design only (no code yet). Decisions below come from the design interview; items marked **Open** still need an answer.
+Status: **steps 1 (Ruleset foundation + custom settings) and 3 (Teams + timed rounds / sudden death) are implemented**
+(branch `gamemode-ruleset`; see [Implementation status](#implementation-status) for what shipped and where it deviates).
+Steps 2 (player cap) and the card pool / `banned_cards` are being done separately. Decisions below come from the design
+interview; items marked **Open** still need an answer.
 
 ## Goals
 
@@ -192,9 +195,9 @@ When sim behaviour changes: update `engine/sim/tests/golden.rs` and bump `SIM_VE
 
 ## Rollout order
 
-1. **Ruleset foundation**: `Ruleset` struct, replace `ROUNDS_TO_WIN`/hardcoded draft and law constants, lobby sync, checksum, `SIM_VERSION` bump. Classic behaviour unchanged. Custom settings screen with the Classic fields (rounds, timer, draft, laws, handicap, tuning).
+1. **Ruleset foundation** (done): `Ruleset` struct, replace `ROUNDS_TO_WIN`/hardcoded draft and law constants, lobby sync, checksum, `SIM_VERSION` bump. Classic behaviour unchanged. Custom settings screen with the Classic fields (rounds, timer, draft, laws, handicap, tuning).
 2. **Player cap**: `MAX_PLAYERS = 16` refactor, maps with 16 spawns, Steam 16 / UDP 8 lobby limits, perf measurements.
-3. **Teams + timed rounds / sudden death** (Last Stand builds on teams).
+3. **Teams + timed rounds / sudden death** (done; Last Stand builds on teams).
 4. **King of the Hill** (zone, respawn timers).
 5. **Hot Potato**.
 6. **Survival** (wave director, bot scaling).
@@ -210,3 +213,62 @@ Each step ships with its tests, docs (`README.md`, `NETCODE.md`, `MODDING.md`) a
 * A host-relayed (star) topology to raise the plain-UDP online cap above 8 (future milestone; not in this design).
 * Exact map spawn layouts for 16 players on the built-in maps.
 * Whether `Ruleset` presets are shareable between players (export/import string) in a later version.
+
+## Implementation status
+
+Steps 1 and 3 shipped together (`SIM_VERSION` 2 to 3).
+
+**Where it lives**
+
+| Piece | File |
+|---|---|
+| `Ruleset`, presets, `validate()`, `limits`, encode/decode (96 bytes, `RULESET_VERSION` 1), fuzz test | `engine/sim/src/ruleset.rs` |
+| `World.ruleset`, `team_scores`, `round_winner()`, `Winner`, timer, sudden death, respawns, draft styles, law modes, team-aware damage and targeting | `engine/sim/src/world.rs` |
+| `Target.team`, per-owner enemy (homing) and hittable (friendly fire) lists, fields per team | `engine/sim/src/projectile.rs` |
+| `Player.team`, `Player.respawn_timer` | `engine/sim/src/player.rs` |
+| Lobby `Setup.ruleset` (UDP Welcome; Steam key `rules`) | `engine/net/src/lobby.rs`, `engine/platform/src/lobby_flow.rs` |
+| Mode selector, rules pages, presets (`rulesets.ron`), lobby summary | `game/src/frontend.rs`, `game/src/settings.rs`, `game/src/app.rs` |
+| HUD (team markers/scores, clock, sudden death, banner) | `game/src/hud.rs` |
+| Tests | `engine/sim/tests/modes.rs`, `golden.rs` (`golden_teams_checksum`), `zero_alloc.rs`, `ruleset.rs` and `frontend.rs` unit tests |
+
+**Decisions and deviations** (where this doc left room or the code differs)
+
+* `Mode` has all six variants and the encoding carries every component, but only Classic and Teams are simulated:
+  `validate()` turns an unimplemented mode into Classic and the menus only offer implemented modes. The Hill / Potato /
+  Survival / Last Stand sub-structs are encoded, validated and checksummed stubs.
+* Free-for-all players have `team = index`, so "teammate" checks need no special case. Ids past the roster (stress
+  emitters) are a team of their own.
+* `team_scores` holds the team score, and every member's `Player.score` mirrors it (a team win scores for each member). That
+  keeps the per-player rules (underdog offers, vote tie-break, Equalizer, HUD in FFA) working unchanged with teams.
+* Friendly fire: `friendly_fire_bullets` covers bullets, zaps and lasers (and the slow / burn / freeze statuses those hits
+  apply); `friendly_fire_explosions` covers explosions, burn damage and teammates' deployables. The Closing Ring hurts
+  everyone. Team kills never give kill credit. Homing never targets teammates, even with friendly fire on.
+* Draft styles in Teams: `LosersPick` = everyone not on the winning team; `TeamPick` = the trailing team(s) by score (when all
+  scores are equal, the round's losers). The Teams preset uses `TeamPick`. `SharedPool` deals
+  `min(MAX_OFFERS, offers + pickers - 1)` cards, removes taken ones, filters by each picker's eligibility and deals a fresh set
+  when nothing eligible is left. Players at `card_cap` skip the draft.
+* `PickState.queue` stays a `u8` bitmask (the player-cap work widens it); the draft code itself uses `u32` masks.
+* `banned_cards` is not in `Ruleset`: it plugs into the card session's `CardFilter` at `World::roll_offers`
+  (`// TODO(card_filter)`).
+* Handicap: a player is an underdog when trailing the leader by `underdog_gap` rounds (0 turns the extra offers *and*
+  `underdog_hp_pct` off). `leader_hp_pct` applies to the single leading team. `rarity_bias_pct` scales `Rare` (the only rarity
+  above uncommon). All percentages are skipped at 100 so the defaults are bit-identical to the old constants.
+* `reload_pct` and `cooldown_pct` scale reload time and cooldown length (lower = faster). `starting_ability` is
+  `None | Random` (a random base-ability card), dealt before `starting_cards`, from the seeded RNG, at every match start.
+* Laws: `Random` draws an allowed law on the vote schedule without a vote. `Fixed(law)` is active from round 1 (Volatile Map
+  props spawn in round 1) and never voted on. Votes show fewer than 3 options when fewer laws are allowed.
+* Respawns only happen with teams (there is nobody to "keep the team alive" in free-for-all); Hill will extend this. A
+  respawned player gets 1 s of bullet immunity (`RESPAWN_PROTECTION`).
+* `MostHp` compares the total HP of each side's living players (absolute HP, so a bigger team has an edge); equal totals are
+  a draw. `ForceRing` shows the ring at full radius when the timer expires and shrinks it over the usual 30 s; if the Closing
+  Ring law is also active, the smaller ring applies.
+* `RoundPhase::Ending` / `MatchOver` carry a `Winner` (`Player`, `Team`, `Draw`) instead of a player index.
+* Player bodies and bullets keep their owner colours (the readability rule); teams show as a team-coloured marker over each
+  player, team-coloured tags, scores and banners. Team colours are the owner palette for teams 1-4 (so the colourblind palette
+  applies) plus four more hues.
+* Menus: Backspace (or pad X) on a rules row resets it to the mode preset; "reset page" and "reset all" too. Saved presets: up
+  to 12, `rulesets.ron` next to `settings.ron`, validated on load. Tuned rules (global % or starting cards) turn
+  achievement tracking off.
+* Command line: `--mode`, `--teams`, `--rounds`, `--round-time`, `--timeout`, `--ff`, `--respawn` set the (host's) rules.
+* Not done here: lobby player-count limits, per-slot team column on the Local screen (team per player is on the Players &
+  Teams page with "chosen per player"), mod-defined modes.

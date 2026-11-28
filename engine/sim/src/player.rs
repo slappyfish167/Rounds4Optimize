@@ -172,6 +172,10 @@ pub struct Player {
     pub anchor_timer: f32,
     pub anchor_used: bool,
     // --- match ---
+    /// Team id. Free-for-all: the player's own index (everyone is their own team).
+    pub team: u8,
+    /// Seconds until a dead player respawns (0 = not respawning).
+    pub respawn_timer: f32,
     pub score: u32,
     /// Picked cards (indices into the match's `CardPool`), in pick order.
     pub cards: Vec<u16>,
@@ -263,6 +267,8 @@ impl Player {
             anchor: None,
             anchor_timer: 0.0,
             anchor_used: false,
+            team: index,
+            respawn_timer: 0.0,
             score: 0,
             cards: Vec::new(),
             slow: 0.0,
@@ -285,6 +291,7 @@ impl Player {
         self.vel = Vec2::ZERO;
         self.hp = self.max_hp;
         self.alive = true;
+        self.respawn_timer = 0.0;
         self.parry_timer = 0.0;
         self.parry_success = false;
         self.guarding = false;

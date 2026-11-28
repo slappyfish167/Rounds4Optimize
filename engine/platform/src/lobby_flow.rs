@@ -10,6 +10,7 @@
 //! | `mods` | mod-set hash (hex) |
 //! | `workshop` | comma-separated Workshop ids of the host's mods (so joiners can subscribe) |
 //! | `seed`, `players`, `delay`, `map`, `check` | match setup; `check` = initial state checksum (hex) |
+//! | `rules` | the host's `Ruleset`, fixed-size encoding as hex |
 //! | `roster` | comma-separated member ids in player order (written at start) |
 //! | `start` | `1` once the roster is final |
 //!
@@ -17,6 +18,22 @@
 //! then sets its member data `ready=1` (or `ready=refused` and leaves).
 
 use ss_net::lobby::{MAX_RELAY_PLAYERS, Route, SIM_VERSION, Setup, check_players};
+use ss_sim::ruleset::Ruleset;
+
+fn rules_hex(r: &Ruleset) -> String {
+    r.encode().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_rules(s: Option<String>) -> Result<Ruleset, String> {
+    let s = s.ok_or("the host sent no match rules")?;
+    let s = s.trim();
+    if !s.is_ascii() || s.len() % 2 != 0 {
+        return Err("the host's match rules are malformed".into());
+    }
+    let bytes: Option<Vec<u8>> = (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect();
+    let bytes = bytes.ok_or("the host's match rules are malformed")?;
+    Ruleset::decode(&bytes).map_err(|e| format!("cannot read the host's match rules ({e}): update the game"))
+}
 
 /// What a lobby backend must provide (Steam, or an in-memory fake in tests).
 pub trait LobbyBackend {
@@ -92,7 +109,9 @@ impl LobbyFlow {
             lobby.set_member_data("ready", "refused");
             lobby.leave();
             self.done = true;
-            return Err(format!("initial state mismatch (host {expect:016x}, ours {checksum:016x}): different map, cards, mods or build"));
+            return Err(format!(
+                "initial state mismatch (host {expect:016x}, ours {checksum:016x}): different map, rules, cards, mods or build"
+            ));
         }
         self.confirmed = true;
         lobby.set_member_data("ready", "1");
@@ -131,6 +150,7 @@ impl LobbyFlow {
                 ("delay", setup.input_delay.to_string()),
                 ("map", setup.map.clone()),
                 ("check", format!("{:016x}", setup.initial_checksum)),
+                ("rules", rules_hex(&setup.ruleset)),
             ] {
                 lobby.set_data(k, &v);
             }
@@ -192,12 +212,18 @@ impl LobbyFlow {
                 workshop,
             );
         }
+        let setup = match self.setup(lobby) {
+            Ok(s) => s,
+            Err(why) => {
+                self.done = true;
+                return refuse(lobby, why, Vec::new());
+            }
+        };
         let me = lobby.me();
         if lobby.data("start").as_deref() == Some("1")
             && let Some(r) = lobby.data("roster")
         {
             let roster = parse_ids(&r);
-            let setup = self.setup(lobby);
             return match roster.iter().position(|&m| m == me) {
                 Some(i) if self.confirmed => {
                     self.done = true;
@@ -212,20 +238,21 @@ impl LobbyFlow {
         }
         if !self.asked {
             self.asked = true;
-            return FlowStatus::NeedsCheck(self.setup(lobby));
+            return FlowStatus::NeedsCheck(setup);
         }
         let needed: usize = lobby.data("players").and_then(|p| p.parse().ok()).unwrap_or(2);
         FlowStatus::Waiting { members: lobby.members().len(), needed }
     }
 
-    fn setup(&self, lobby: &dyn LobbyBackend) -> Setup {
-        Setup {
+    fn setup(&self, lobby: &dyn LobbyBackend) -> Result<Setup, String> {
+        Ok(Setup {
             seed: lobby.data("seed").and_then(|s| s.parse().ok()).unwrap_or(0),
             players: lobby.data("players").and_then(|s| s.parse().ok()).unwrap_or(2u8).clamp(2, MAX_RELAY_PLAYERS),
             input_delay: lobby.data("delay").and_then(|s| s.parse().ok()).unwrap_or(3u32).min(12),
             map: lobby.data("map").unwrap_or_else(|| "Foundry".into()),
+            ruleset: parse_rules(lobby.data("rules"))?,
             initial_checksum: parse_hex(lobby.data("check")).unwrap_or(0),
-        }
+        })
     }
 }
 
@@ -311,7 +338,28 @@ mod tests {
     use super::*;
 
     fn setup(players: u8) -> Setup {
-        Setup { seed: 42, players, input_delay: 3, map: "Foundry".into(), initial_checksum: 0xABCD }
+        let ruleset = Ruleset { rounds_to_win: 7, ..Ruleset::preset(ss_sim::ruleset::Mode::Teams) };
+        Setup { seed: 42, players, input_delay: 3, map: "Foundry".into(), ruleset, initial_checksum: 0xABCD }
+    }
+
+    #[test]
+    fn rules_hex_round_trips_and_garbage_is_refused() {
+        let r = setup(2).ruleset;
+        assert_eq!(parse_rules(Some(rules_hex(&r))), Ok(r));
+        assert!(parse_rules(None).is_err());
+        assert!(parse_rules(Some("zz".into())).is_err());
+        assert!(parse_rules(Some("é1".into())).is_err());
+        assert!(parse_rules(Some("00".repeat(96))).unwrap_err().contains("version"));
+    }
+
+    #[test]
+    fn unreadable_rules_refuse_the_join() {
+        let mut h = MemLobby::create(1);
+        LobbyFlow::host(setup(2), 5, vec![]).poll(&mut h);
+        h.shared.borrow_mut().data.insert("rules".into(), "abc".into());
+        let mut c = h.join(2);
+        let FlowStatus::Refused { reason, .. } = LobbyFlow::client(5).poll(&mut c) else { panic!() };
+        assert!(reason.contains("match rules"), "{reason}");
     }
 
     #[test]
