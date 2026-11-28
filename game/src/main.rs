@@ -511,7 +511,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     if let Some(s) = screen {
         front.open(s);
     }
-    let fake_pads = [(0usize, "Steam Deck Controller".to_string())];
+    let fake_pads: [(usize, String); 0] = [];
     let maps = mods.map_names();
     let lobby_lines = vec!["HOSTING FOR 2 PLAYERS ON PORT 7777".to_string(), "1 / 2 JOINED".into()];
     let demo = screen.is_some_and(|s| s != frontend::Screen::Pause);

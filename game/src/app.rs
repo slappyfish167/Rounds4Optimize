@@ -794,6 +794,10 @@ impl ApplicationHandler for App {
         }
         let platform = self.platform.take().unwrap_or_else(|| Box::<ss_platform::Offline>::default());
         let direct = self.direct(&*platform) && !self.args.menu;
+        // Handheld screen: start with large text unless the player already chose.
+        if platform.steam_deck() && Settings::path().is_none_or(|p| !p.exists()) && self.settings.hud_scale == 0 {
+            self.settings.hud_scale = 1;
+        }
         let settings = self.settings.clone();
         let mut attrs = Window::default_attributes().with_title("Stackshot").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0));
         // Steam Deck, --fullscreen or the setting: borderless fullscreen at the native resolution.

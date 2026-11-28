@@ -103,7 +103,7 @@ fn parse_hex(s: &str) -> [f32; 4] {
     u32::from_str_radix(s.trim_start_matches('#'), 16).map(hex).unwrap_or([0.7, 0.7, 0.8, 1.0])
 }
 
-fn wrap(text: &str, max: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for word in text.split_whitespace() {
@@ -306,7 +306,7 @@ pub fn build(
 ) {
     let (w, h) = r.size();
     let (wf, hf) = (w as f32, h as f32);
-    let ui = ((hf / 540.0).max(1.0).round() * opts.scale).round();
+    let ui = (hf / 540.0 * opts.scale).round().max(1.0);
     let u = (hf / 540.0).max(0.6);
     r.text.clear();
     r.extras.ui.clear();

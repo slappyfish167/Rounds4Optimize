@@ -9,7 +9,9 @@ It's built for **massive performance and stability** (bullet hell that never cra
 - [`NETCODE.md`](NETCODE.md): rollback netplay (lobby, prediction, rollback, desync detection, tests, soak).
 - [`STEAM.md`](STEAM.md): Steamworks integration (lobbies + relay networking, achievements, rich presence, Workshop, Deck, packaging, partner-site checklist).
 
-**Status: M1–M6 done**, including the ability-slot / parry / arena-law design additions, modding and rollback netplay. Next up is M7 (polish).
+**Status: M1–M7 done**: the ability-slot / parry / arena-law design additions, modding, rollback netplay, Steam, and M7 polish
+(audio, menus, local multiplayer with controllers, accessibility, Tracy, final perf pass). What is and isn't verified is in the
+[M7 report](#m7-report-polish).
 
 ## Art direction (blob pass)
 
@@ -43,7 +45,12 @@ Everything is original: the shapes, faces, palette and names are ours; the refer
 Requires a Rust toolchain (stable, 1.85+) and a Vulkan, Metal or DX12 capable GPU.
 
 ```sh
-cargo run --release                         # play: keyboard + mouse vs bot
+cargo run --release                         # main menu: quick match, local 2-4 players, online, settings, mods
+cargo run --release -- --play               # skip the menu: keyboard + mouse vs bot
+cargo run --release -- --play --players 4   # 4 players (you + 3 bots); controllers are assigned in the menu
+cargo run --release --features tracy        # with Tracy profiler zones (connect Tracy 0.15)
+cargo run --release -- --mute               # no audio device
+cargo run --release -- --shot m.png --screen settings   # headless: render a menu screen
 cargo run --release -- --bots               # watch two bots
 cargo run --release -- --stress 50000       # stress scene, perf overlay on
 cargo run --release -- --stress 250000 --novsync
@@ -67,9 +74,11 @@ cargo run --release --features steam -- --workshop-upload mods/my_mod  # publish
 ```
 
 **Controls:** `A`/`D` move · `W`/`Space` jump (hold for height, wall-jump off walls) · mouse aim · `LMB` fire ·
-`RMB`/`S` **tap = parry, hold = block** · `Shift`/`E` ability · `F3` perf overlay · `T` cycle map theme · `F4` cycle VFX quality · `F5` reduced shake/flash mode ·
-`F6`/`F7`/`F8`/`F9` toggle decals / lights / distortion / particles · `Esc` quit.
-In the card-pick and law-vote screens: `A`/`D` choose, `Space`/`LMB` confirm.
+`RMB`/`S` **tap = parry, hold = block** · `Shift`/`E` ability · `Esc` pause menu · `F3` perf overlay · `T` cycle map theme · `F4` cycle VFX quality · `F5` reduced shake/flash mode ·
+`F6`/`F7`/`F8`/`F9` toggle decals / lights / distortion / particles.
+**Gamepad** (any standard pad; a Steam Deck through Steam Input's gamepad template): left stick / d-pad move · right stick aim
+(the last aim is kept) · `RT`/`RB` fire · `LT`/`B` tap = parry, hold = block · `A`/`LB` jump · `X`/`Y` ability · `Start` pause.
+In the card-pick and law-vote screens: `A`/`D` or the stick choose, `Space`/`LMB`/`A` confirm. Menus take keyboard, mouse and pads.
 
 ## Test & benchmark
 
@@ -80,6 +89,10 @@ cargo bench -p ss_sim                       # criterion: tick @ 10k/50k/250k, sp
 cargo run --release -p ss_sim --example stress -- 50000 250000   # headless sim timings
 cargo run --release -p ss_sim --example duel                     # bot-vs-bot gameplay sanity check
 cargo run --release -p ss_sim --features profile --example profile   # per-phase tick breakdown
+cargo run --release -p ss_sim --example memory -- 14400              # RSS + live heap under sustained chaos (Linux)
+cargo run --release -p ss_audio --example bank -- out_dir            # write every synthesized sound as a WAV
+cargo run --release -- --shot s.png --ticks 3600 --audio-dump duel.wav   # mix a headless match's audio offline
+cargo run --release -p ss_net --example soak -- 50000 60 0.05 30 2   # rollback soak (bullets, ms, loss, s, peers)
 ```
 
 ## Workspace
@@ -89,14 +102,119 @@ engine/core     ss_core    deterministic math (libm), PCG32, fixed timestep, che
 engine/sim      ss_sim     SoA projectile pool, map + collision grid, spatial hash, players, events, bot
 engine/render   ss_render  wgpu HDR renderer, bloom, composite, trails, flashes, procedural animation, overlay
 engine/vfx      ss_vfx     GPU particles (compute), decals, 2D lights, distortion, quality presets, budget scaler, juice, VFX RON
+engine/audio    ss_audio   procedural sound bank, voice-limited mixer, cpal output, rollback-safe event feed
 engine/mods     ss_mods    mod discovery, manifests, semver/deps, load order, mod-set hash, card/map/vfx/shader/script loading
 engine/platform ss_platform Steam (feature `steam`) or offline: lobbies, relay transport, achievements, presence, Workshop
 engine/net      ss_net     rollback session, wire format, lobby (mod-hash + initial-state checks), UDP + simulated network
 engine/script   ss_script  wasmtime host: fuel + memory limits, import allow-list, batched calls, disable-on-error
 mod_api         ss_mod_api the versioned mod ABI (no_std) + guest SDK (`export_mod!`)
 mods/examples   neon_pack  example mod using every feature
-game            stackshot  the binary: window loop, input, HUD, stress & headless modes
+game            stackshot  the binary: front end, input + gamepads, settings, HUD, local/online matches, headless modes
 ```
+
+## M7 report: polish
+
+| Main menu over a live bot demo | Local match: keyboard, pads or bots in 2-4 slots |
+|---|---|
+| ![main](docs/media/m7-main.jpg) | ![local](docs/media/m7-local.jpg) |
+| **Accessibility** settings | **Colourblind palette + player tags**, 4 players |
+| ![access](docs/media/m7-access.jpg) | ![cb](docs/media/m7-cb4.jpg) |
+| **Pause** over a match | Largest text at Steam Deck resolution (1280x800) |
+| ![pause](docs/media/m7-pause.jpg) | ![deck](docs/media/m7-deck-huge.jpg) |
+
+All screenshots are headless llvmpipe renders (`--shot --screen ...`); no controller was connected.
+
+### What's in
+
+- **Audio** (`engine/audio`, new crate `ss_audio`). All 26 sounds are **synthesized at startup** (oscillators, noise, envelopes,
+  filters; about 2.4 MB, 19 ms), so the game ships no audio files and nothing is borrowed. Voice limiting has three layers:
+  same-sound events in a frame merge into one or two voices (louder with `log2(count)`, panned across their spread); each sound
+  has a minimum retrigger interval; and a **32-voice pool with per-category caps** (weapon, impact, hit, big, player, UI) steals its
+  quietest voice, while a new sound quieter than every candidate is dropped instead. Kills duck the rest briefly, and a peak
+  limiter keeps the output from clipping. Sounds come from the **same `VisualEvent`** as the VFX (after the netplay dedupe), plus audio's own
+  `EventDedupe` and a **staleness cutoff** (an event re-emitted by a rollback more than 15 ticks late is dropped, not played late).
+  The device side is `cpal` behind the default `device` feature. The mixer runs on the audio thread, takes commands through a bounded
+  channel and never allocates. Volumes are Master / Effects / Menus.
+- **Front end** (`game/src/frontend.rs`): main menu over a live attract match (bots; restarted when it gets busy); quick match;
+  **local match** (2-4 slots, each keyboard+mouse, a gamepad or a bot, map, first-to rounds; `Start` on a pad joins); **online**:
+  LAN/UDP host (shows the LAN address) and join (address field), Steam lobby host / join by id (Steam builds), netcode demo;
+  **settings** (audio, video, accessibility, controls); **mods** (loaded mods, problems, hash, reload); **pause menu** (offline
+  matches pause; online matches keep running). `--host` / `--join` now run their lobby inside the window (non-blocking), the same
+  path the menu uses. The command line still starts matches directly.
+- **Input and local multiplayer** (`game/src/input.rs`): gilrs gamepads with deadzones, aim memory, **controller aim assist**
+  (bends aim toward an enemy within ~14 degrees, adjustable), and **rumble** on damage and death. Any mix of keyboard, pads and bots
+  plays local 2-4 player matches.
+- **Accessibility** (saved in `settings.ron` in the user config dir): separate **screen shake** and **flashes/pulses** sliders
+  (`Vfx::set_comfort`: shake, punch, hit-stop, chromatic pulses, distortion, light flashes, damage white-flash), a
+  **colourblind-safe owner palette** (Okabe-Ito based, differing in lightness as well as hue; recolours bullets, particles, players
+  and HUD), **player tags** (P1-P4 above every blob), **text size** (normal / large / huge; large by default on a Steam Deck),
+  aim assist and rumble. Menus, text and footers wrap and shrink to fit the screen.
+- **Tracy** (`--features tracy`): zones for the frame, every sim phase, each parallel integrate chunk, snapshot save/load/checksum,
+  the rollback session, render encode / acquire / submit / present, VFX consume and audio, plus plots (sim ms, GPU ms, projectiles,
+  particles, voices). Without the feature `zone!`/`plot!` expand to nothing.
+
+### Crates added
+| Crate | Why |
+|---|---|
+| `cpal` 0.18 | Audio output on every desktop OS (ALSA, WASAPI, CoreAudio). The PROMPT allowed `kira` or `cpal`: kira's mixer and sample streaming would sit on top of our own voice limiting and procedural bank and add allocation we can't control, so the mixer is ~300 lines of our own. |
+| `gilrs` 0.11 | Gamepads on Linux (evdev), Windows (XInput/WGI) and macOS, with the standard mapping database and force feedback. On a Steam Deck, Steam Input presents the built-in controls as a standard pad that gilrs reads. |
+| `tracy-client` 0.19 (optional) | The PROMPT's Tracy integration; only built with `--features tracy`. |
+
+### Measured here (final perf pass)
+Same container as before: 4-core Xeon VM, **no GPU** (llvmpipe), so GPU targets can't be measured here.
+
+| PROMPT target | Measured | Status |
+|---|---|---|
+| 50,000 projectiles (bounce + homing + hits): sim tick ≤ 4 ms | **0.60 ms** avg, p99 1.0 ms (`--example stress`) | met |
+| 50,000 at ≥ 144 FPS | CPU per frame from a Tracy capture of `--stress 50000`: sim 0.67 ms/tick, render encode 0.54 ms, audio 0.03 ms/tick, VFX consume 0.01 ms/tick. GPU time unmeasured | CPU side fits in 6.9 ms; **GPU unverified** |
+| 250,000 at ≥ 60 FPS | sim **2.26 ms** avg, p99 3.25 ms | CPU side met; **GPU unverified** |
+| Pathological build: no crash, no hang, no frame > 33 ms | 600 saturated ticks (2 guns x 10k bullets/shot, emitter asking 1M): worst tick **3.67 ms**; 127M spawn requests budgeted away | met (sim) |
+| Full post-FX ≤ 2 ms GPU, 1M particles ≤ 3 ms GPU | not measurable without a GPU | **unverified** |
+| Zero heap allocation in the steady-state sim loop | 0 (1 and 4 threads, plus snapshot save/load) | met |
+| Memory bounded, plateaus under chaos | Sim (`--example memory`, 250k stress + 20x Split Decision each, 14,400 ticks): RSS flat at 16.8 MB, live heap flat at 24 MB. Whole game, headless, same chaos: **Rust heap flat at 29 MB** for 9,600 ticks. Windowed menu: RSS plateaus at 343 MB. | sim and Rust side met; see the llvmpipe note below |
+| Audio voice limiting (new) | 50k-bullet flood: 504k visual events in 10 s became **106 voices/s**, at most 13 at once, peak ≤ 0.95, **0 allocations** in consume/update/mix | met |
+| Determinism / rollback (regression) | golden checksums unchanged; 50k soak: 119 identical checkpoints | met |
+| Rollback cost at 50k (known gap from M6) | soak p99 9.1-11.6 ms per update (both peers in one process) vs. 8.3 ms budget | **not met** (unchanged; see NETCODE.md) |
+
+**llvmpipe memory note.** Under 250,000 bullets with stacked splits at the Insane preset, the headless game's RSS climbs about
+0.28 MB/s while the Rust heap stays flat, so the growth is in C allocations below wgpu (the software Vulkan driver). The idle
+windowed menu plateaus, so it isn't a per-frame resource leak of ours, but I couldn't pin it further without a real driver. It needs
+the same RSS check on real hardware.
+
+**Measuring on real hardware:** run `--stress 50000 --novsync` (and `250000`, and `--quality insane --particles 1000000`), read the
+overlay's `gpu` line, or connect Tracy to a `--features tracy` build, which plots `gpu ms` next to the CPU zones.
+
+### Verified here
+- 7 front-end tests (navigation, slot assignment rules, pad join, settings edit/apply/save, text fields, disabled Steam rows,
+  pause), settings round-trip/clamping/save, gamepad mapping (deadzones, trigger thresholds, aim memory, NaN axes), aim assist.
+- Driving the **real windowed build** with synthetic key presses under Xvfb: main menu → quick match → `Esc` → pause → quit to
+  menu → quit (settings saved on exit).
+- **Two processes** on loopback through the new in-window lobby (`--host` / `--join`, bots): both played the same online match
+  (same score, no desync).
+- Audio: 9 mixer/bank unit tests and 2 integration tests (50k flood with a real sim; rollback replay is never played twice;
+  stale events dropped); a 30 s headless duel mixed to WAV (280 voices, peak 0.83); every sound rendered and checked (no DC
+  offset, no clicks, deterministic bank). The audio device path falls back cleanly with no device (this container).
+- Tracy: a real capture with `tracy-capture` 0.15 of a 50k stress run, zones exported with `tracy-csvexport`.
+- Everything in CI: `fmt`, `clippy -D warnings` (default and `steam`), `cargo test --workspace --release`, the Steam build and a
+  `tracy` build.
+
+### Not verified (needs hardware or accounts)
+- **Hearing the audio.** There's no sound device here. Levels, clipping, voice counts and spectra were checked numerically and
+  as WAV files, not by ear. Mix balance and how the sounds feel need a listen.
+- **A real gamepad / Steam Deck.** There's no `/dev/input` or `/dev/uinput` in the container. gilrs initializes, and the mapping is
+  unit-tested on a snapshot struct, but no physical pad was read, rumbled or hot-plugged.
+- Steam lobby host/join from the menu (same code path as `--steam-host`, which also needs a Steam client).
+- Every GPU target, and the llvmpipe-only RSS growth above.
+- Colourblind palette: chosen from the Okabe-Ito set and checked for lightness separation; not simulated through CVD filters.
+
+### Also fixed
+- **Sim panic** found by the audio flood test: a stress-scene bullet (owner id past the roster) killing a *vulnerable* player indexed
+  the career stats out of bounds. Only real players get kill credit now (regression test added). It was unreachable in the shipped
+  game (stress players are invulnerable), and the golden checksums are unchanged, so `SIM_VERSION` stays.
+- Visual-event ids use a 12-bit per-tick sequence, so in absurd floods (> 4,096 visual events in one tick) ids can repeat and the
+  cosmetic dedupe drops some of them (in a 3-minute 250k chaos run: 1.3% of audio events, 12 VFX events). Those events would have been
+  merged into the same voices anyway, so there is no audible or visible difference. Widening the id needs a sim-side change and was left
+  alone.
 
 ## M1 + M2 report
 

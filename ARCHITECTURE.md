@@ -25,8 +25,8 @@ engine/
   sim/       storage pools, players, projectiles, map collision, spatial hash, events
   render/    wgpu device, HDR targets, render graph, sprite/projectile/trail passes, post-FX
   vfx/       GPU particle system, decals, lights, shake/hit-stop, VFX budget scaler
-  audio/     (M7) kira wrapper, voice limiting
-game/        the actual game: cards, round flow, menus, main binary
+  audio/     (M7) procedural sound bank, voice-limited mixer, cpal output
+game/        the binary: front end + menus, input/gamepads, settings, HUD, local/online matches
   mods/      (M5) mod discovery, manifest/semver/deps, load order, mod-set hash
   script/    (M5) wasmtime host (fuel, memory caps, import allow-list)
   net/       (M6) rollback session, wire format, lobby, UDP + simulated network
@@ -294,7 +294,7 @@ Palette tokens: owner colours `#FF3D7F #3DF5FF #B6FF3D #FFB23D`, ink `#0A0D1A`, 
 - [x] M4 – Effects & cards, plus the ability slot / parry / arena-law design additions (see README)
 - [x] M5 – Modding (see README and MODDING.md; WASM ABI is core-WASM records instead of WIT, see §8)
 - [x] M6 – Netcode (see NETCODE.md and README; cross-platform determinism still unverified)
-- [ ] M7 – Polish (plan below)
+- [x] M7 – Polish (see the plan and as-built notes below, and the README's M7 report)
 
 ### M7 plan
 
@@ -309,3 +309,15 @@ ever sees `PlayerInput`s, so `ss_sim`'s determinism, rollback, zero-alloc and go
 | 4. Front end | Main menu over a live bot-vs-bot "attract" match; **Local match** setup (slots, devices, map, rounds); **Online**: host/join over UDP with an IP text field, **Steam lobby** host/join (Steam builds); **Settings**; **Mods** list (loaded mods, problems, mod-set hash); **pause menu** in matches (offline pauses, online doesn't). Keyboard, mouse and gamepad all drive the menus. The UDP lobby runs on a worker thread so the menu stays live and can cancel. Command-line flags keep working and skip the menu. | `game/src/frontend.rs` |
 | 5. Tracy | `tracy` cargo feature (off by default) on `ss_core`, `ss_sim`, `ss_render`, `stackshot`. A `zone!` macro is a no-op without the feature, so the zero-alloc test is unaffected. Zones cover the frame, sim phases, VFX, audio mixing and render encoding; plots for GPU ms, projectiles, particles and voices. | `ss_core::profile` |
 | 6. Perf pass | Re-measure every PROMPT target, add audio/UI cost to the table, and look at the known 50k rollback p99 gap. GPU targets can't be measured here (no GPU), so they stay marked unverified. | README |
+
+**As built (differences from the plan):**
+- Audio uses `cpal` plus our own ~300-line mixer rather than `kira`. Voice limiting, the procedural bank and zero allocation are
+  simpler to guarantee in code we own. The command path is a bounded `std::sync::mpsc::sync_channel` (array-backed; `try_send` /
+  `try_recv` neither block nor allocate), so no `unsafe` ring was needed.
+- Steam Input's action-set API isn't used. With the Steam Deck's default config set to the **gamepad** template, Steam presents
+  the Deck as a standard pad, and gilrs reads it like any other controller (STEAM.md, partner-site step 6).
+- The single reduced-motion toggle became two sliders (`Vfx::set_comfort(shake, flash)`); `--reduced`/`F5` are a preset of them.
+- The owner palette is runtime-switchable (`Style::owners()`, `Renderer::refresh_owner_colors`). It's cosmetic only, so the sim and
+  checksums are unaffected.
+- `EventDedupe` moved to `ss_core` (audio and VFX share it); `ss_vfx::dedupe` re-exports it.
+- Settings live in the game crate (`settings.ron`, serde + ron). Headless runs ignore the file so screenshots stay reproducible.

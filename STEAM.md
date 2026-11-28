@@ -26,7 +26,8 @@ line. It never refuses to start.
 | **Achievements + stats** | 15 achievements, 14 stats (tables below). Progress comes from deterministic per-player counters in the sim (`World::career`). The tracker only **commits frames whose inputs are confirmed**, so a rollback can never award a mispredicted kill. Stats upload at most once a minute, or right away when something unlocks. Off for stress tests, debug cards / laws, bots and the VFX editor. |
 | **Rich presence** | Practice / online / lobby / drafting / voting, with round and score. The `connect` key lets friends join from the friends list. `steam_player_group` groups party members. |
 | **Workshop** | Installed subscribed items are added to the mod roots automatically. `--workshop-upload <mod dir>` validates the mod, creates or updates the item (title, description, tags from content, `preview.png`, metadata `id@version`) and writes `workshop_id` into `mod.toml`. A joiner missing the host's Workshop mods subscribes, waits for the download, reloads mods and rejoins on its own. |
-| **Steam Deck** | Detected (`IsSteamRunningOnSteamDeck` or `SteamDeck=1`), starts borderless fullscreen. Native Linux build. |
+| **Steam Deck** | Detected (`IsSteamRunningOnSteamDeck` or `SteamDeck=1`), starts borderless fullscreen with large menu text. Native Linux build, played with the built-in controls through Steam Input's gamepad template (see step 6). |
+| **Menus** | The main menu's **Online** screen hosts a Steam lobby (practice vs a bot until friends arrive) or joins one by id; invites and *Join Game* work from anywhere, menu included. |
 | **Packaging** | `tools/steam/package.sh` (shipping profile, stripped, redistributable next to the binary, `$ORIGIN` rpath on Linux, shipped mods without sources), `tools/steam/app_build.sh` (SteamPipe `app_build` VDF + optional `steamcmd` upload), `tools/steam/build_in_steam_runtime.sh` (Linux build inside Steam Runtime 3 "sniper" for glibc compatibility). |
 | **Cross-platform determinism** | `engine/sim/tests/golden.rs` pins exact checksums; CI (`.github/workflows/ci.yml`) runs it on Linux, Windows and macOS, and builds the Steam binary on all three. |
 
@@ -43,8 +44,10 @@ Do these once in the Steamworks app admin (they're not code):
    `Shaders`, `Scripts`.
 5. **Depots / launch options:** one depot per OS (Linux, Windows, optionally macOS). Launch option executable `stackshot` / `stackshot.exe`,
    working directory = install folder. For the Linux depot choose **Steam Linux Runtime 3.0 (sniper)** as the runtime.
-6. **Steam Input / Deck:** until native controller support lands (M7), set the default Steam Deck configuration to a **keyboard and mouse**
-   template (WASD, trackpad as mouse, triggers as mouse buttons).
+6. **Steam Input / Deck:** set the default controller configuration (and the Steam Deck default) to the **Gamepad** template
+   (Xbox-style layout). The game reads controllers natively through gilrs (M7), and Steam Input then presents the Deck's controls
+   as a standard pad: left stick move, right stick aim, RT fire, LT parry/block, A jump, X ability, Start pause. No keyboard/mouse
+   template is needed. Declare **full controller support** in the store page's controller settings once tested on a Deck.
 7. **Build upload:** `tools/steam/package.sh` on each OS (or `build_in_steam_runtime.sh` for Linux), copy the `dist/<os>` folders
    together, then `STEAM_BUILD_USER=<builder account> tools/steam/app_build.sh <app> <linux depot> <windows depot> [<mac depot>] --upload`.
    Set the build live in the partner site.
@@ -109,7 +112,7 @@ Verified in this environment (Linux, no Steam client):
 - achievements and stats reaching Steam, rich presence showing in the friends list;
 - Workshop create / upload / subscribe / download;
 - overlay pause;
-- Steam Deck behaviour;
+- Steam Deck behaviour, including the built-in controls through Steam Input (no Deck or controller was available);
 - Windows / macOS packaging;
 - the CI workflow itself (it runs when pushed to GitHub).
 

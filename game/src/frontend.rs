@@ -625,7 +625,7 @@ impl Front {
         let (w, h) = r.size();
         let (wf, hf) = (w as f32, h as f32);
         let u = (hf / 540.0).max(0.6);
-        let ts = ((hf / 540.0).round().max(1.0) * set.hud_mult()).round();
+        let ts = (hf / 540.0 * set.hud_mult()).round().max(1.0);
         let accent = hex(Style::owners()[0]);
         // Dim the demo match / paused game.
         r.extras.ui.push(XInst {
@@ -635,7 +635,7 @@ impl Front {
             d: [0.0; 4],
         });
         // Title.
-        let (title_scale, title_y) = if screen == Screen::Main { (ts * 4.0, 70.0 * u) } else { (ts * 2.0, 46.0 * u) };
+        let (title_scale, title_y) = if screen == Screen::Main { (ts * 4.0, 70.0 * u) } else { (ts * 2.0, 56.0 * u) };
         let title = screen.title();
         let tw = TextBatch::width(title, title_scale);
         let bob = if screen == Screen::Main { (self.time * 2.0).sin() * 2.0 * u } else { 0.0 };
@@ -647,8 +647,26 @@ impl Front {
             r.text.draw(wf * 0.5 - sw * 0.5, title_y + title_scale * 9.0 + 6.0 * u, ts, accent, sub);
         }
         // Info lines above the list (controls, mods, lobby, notes).
-        let info = self.info(screen, ctx);
-        let mut y = if screen == Screen::Main { 175.0 * u } else { 82.0 * u };
+        // Wrap long lines to the screen (large text on small screens).
+        let max_chars = ((wf - 32.0 * u) / (8.0 * ts)).floor().max(10.0) as usize;
+        let info: Vec<String> = self
+            .info(screen, ctx)
+            .into_iter()
+            .flat_map(|l| {
+                if l.is_empty() {
+                    vec![l]
+                } else {
+                    let bang = l.starts_with('!');
+                    let mut w = crate::hud::wrap(&l, max_chars);
+                    if bang {
+                        // Keep the warning colour on every wrapped line.
+                        w.iter_mut().skip(1).for_each(|x| x.insert_str(0, "! "));
+                    }
+                    w
+                }
+            })
+            .collect();
+        let mut y = if screen == Screen::Main { 175.0 * u } else { 92.0 * u };
         let line_h = 10.0 * ts;
         for l in &info {
             let col = if l.starts_with('!') { [1.0, 0.45, 0.4, 1.0] } else { [0.78, 0.82, 0.95, 1.0] };
@@ -659,16 +677,50 @@ impl Front {
         if !info.is_empty() {
             y += 8.0 * u;
         }
-        // Rows.
-        let row_h = (12.0 * ts + 10.0 * u).max(20.0 * u);
-        let half_w = (230.0 * u).max(
-            items
-                .iter()
-                .map(|i| TextBatch::width(&i.label, ts) + i.value.as_ref().map_or(0.0, |v| TextBatch::width(v, ts) + 60.0))
-                .fold(0.0, f32::max)
-                * 0.5
-                + 24.0 * u,
-        );
+        // Footer (wrapped by hint groups), measured first so the rows can fit above it.
+        let hint = if self.text_focus {
+            "TYPE TO EDIT   BACKSPACE DELETE   UP/DOWN MOVE"
+        } else if screen == Screen::Local {
+            "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER / A SELECT   START ON A PAD: JOIN   ESC / B BACK"
+        } else {
+            "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER / A SELECT   ESC / B BACK"
+        };
+        let mut footer: Vec<String> = Vec::new();
+        for group in hint.split("   ") {
+            match footer.last_mut() {
+                Some(l) if l.len() + 3 + group.len() <= max_chars => {
+                    l.push_str("   ");
+                    l.push_str(group);
+                }
+                _ => footer.push(group.to_string()),
+            }
+        }
+        let footer_top = hf - 22.0 * u - 8.0 * ts - (footer.len() as f32 - 1.0) * 10.0 * ts - 6.0 * u;
+        // Rows: shrink the row text if they don't fit above the footer.
+        let shown = |i: &Item| match &i.value {
+            Some(v) if i.text => format!("{v}_"),
+            Some(v) => format!("< {v} >"),
+            None => String::new(),
+        };
+        let mut rts = ts;
+        let row_h = loop {
+            let h = (12.0 * rts + 10.0 * u).max(20.0 * u);
+            if rts <= 1.0 || y + h * items.len() as f32 <= footer_top {
+                break h;
+            }
+            rts -= 1.0;
+        };
+        let ts_full = ts;
+        let ts = rts;
+        let half_w = (230.0 * u)
+            .max(
+                items
+                    .iter()
+                    .map(|i| TextBatch::width(&i.label, ts) + TextBatch::width(&shown(i), ts) + 32.0 * u + 28.0 * u)
+                    .fold(0.0, f32::max)
+                    * 0.5,
+            )
+            .min(wf * 0.5 - 8.0 * u);
         let gap = 4.0 * u;
         self.rows.clear();
         for (k, it) in items.iter().enumerate().take(MAX_ROWS) {
@@ -714,15 +766,11 @@ impl Front {
             });
         }
         // Footer.
-        let hint = if self.text_focus {
-            "TYPE TO EDIT   BACKSPACE DELETE   UP/DOWN MOVE"
-        } else if screen == Screen::Local {
-            "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER / A SELECT   START ON A PAD: JOIN   ESC / B BACK"
-        } else {
-            "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER / A SELECT   ESC / B BACK"
-        };
-        let hw = TextBatch::width(hint, ts);
-        r.text.draw(wf * 0.5 - hw * 0.5, hf - 22.0 * u - 8.0 * ts, ts, [0.6, 0.64, 0.78, 1.0], hint);
+        let ts = ts_full;
+        for (k, l) in footer.iter().rev().enumerate() {
+            let hw = TextBatch::width(l, ts);
+            r.text.draw(wf * 0.5 - hw * 0.5, hf - 22.0 * u - 8.0 * ts - k as f32 * 10.0 * ts, ts, [0.6, 0.64, 0.78, 1.0], l);
+        }
     }
 
     fn info(&self, s: Screen, ctx: &Ctx) -> Vec<String> {

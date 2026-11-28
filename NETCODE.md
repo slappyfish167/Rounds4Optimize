@@ -10,7 +10,9 @@ stackshot --net-sim 80,30,8               # bot opponent in this process over a 
 stackshot --net-delay 3                   # input delay in 120 Hz ticks (host's value is used by everyone)
 ```
 
-Plain UDP, peer to peer. Clients must be able to reach the host's port (LAN, VPN, or a forwarded port) and each other for 3 to 4
+The menu's **Online** screen does the same (host with a port and player count, join with an address field). `--host` and
+`--join` open the window right away and run the lobby inside it: the lobby screen shows joins, refusals and the host's LAN
+address, and `Esc` cancels. Plain UDP, peer to peer. Clients must be able to reach the host's port (LAN, VPN, or a forwarded port) and each other for 3 to 4
 players. **On Steam** (`--steam-host`, invites) the same session runs over Steam Datagram Relay instead: NAT traversal and relayed routes,
 no port forwarding (see STEAM.md).
 
@@ -57,10 +59,14 @@ about 120 MB.
 
 ## Rules that keep rollback safe
 
-* **The sim is the only authority.** Everything cosmetic (VFX, flashes, shake, audio later) reads the sim and never feeds back.
+* **The sim is the only authority.** Everything cosmetic (VFX, flashes, shake, audio, menus) reads the sim and never feeds back.
 * **VFX dedupe.** Visual events get an id from (tick, per-tick sequence, a hash of kind, owner and position). A re-simulated tick that
   produces the same event gets the same id, so `EventDedupe` skips it and the effect does not play twice. If the correction changed the
   outcome, the id differs and the new effect plays. `NetPlay::tick` runs every step, including re-simulated ones, through this filter.
+* **Audio** hears the same deduped visual events as the VFX (one event, one effect, one sound). It also keeps its own
+  `EventDedupe` and drops events whose tick is more than 15 ticks behind the present, so a deep correction doesn't play a sound
+  200 ms late. A sound already played for a mispredicted tick can't be taken back; sounds are short, so this is accepted,
+  as for VFX. Round jingles are derived from the (possibly predicted) phase and are cosmetic too.
 * **Mod scripts are stateless.** Each `ss_run` happens in a fresh WASM instance, so a script is a pure function of the world view, the
   calls and `rng()`. In netplay a failing script call (trap, fuel) voids only that call instead of permanently disabling the mod, because
   whether a call fails can depend on predicted inputs that differ between peers.
