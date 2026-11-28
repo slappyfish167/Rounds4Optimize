@@ -5,8 +5,9 @@ It's built for **massive performance and stability** (bullet hell that never cra
 
 - [`PROMPT.md`](PROMPT.md): the full project brief.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): the design (tick pipeline, storage, budgets, degradation, render graph, mod API, determinism).
+- [`MODDING.md`](MODDING.md): how to make a mod (cards, maps, VFX, bullet shaders, WASM scripts).
 
-**Status: M1–M4 done**, including the ability-slot / parry / arena-law design additions. Next up is M5 (modding).
+**Status: M1–M5 done**, including the ability-slot / parry / arena-law design additions and modding. Next up is M6 (netcode).
 
 ## Art direction (blob pass)
 
@@ -52,6 +53,10 @@ cargo run --release -- --shot k.png --ticks 1490 --shot-frames 24    # screensho
 cargo run --release -- --vfx-off lights,decals,distortion,particles  # A/B the cost of each effect category
 cargo run --release -- --cards0 ability:phase_dash,parry:mirror_split --law ricochet   # start with cards / a law
 cargo run --release -- --shot pick.png --until pick --shot-frames 45   # headless: run bots until the pick screen
+cargo run --release -- --no-mods            # vanilla (mods load from ./mods by default; --mods <dir> adds roots)
+cargo run --release -- --map twin           # pick a map by name prefix (Foundry or a mod map)
+cargo run --release -- --dev                # hot-reload mod files while playing
+cargo run --release -- --vfx-editor         # VFX previewer/tuner; S saves mod effects as RON (--vfx-out)
 ```
 
 **Controls:** `A`/`D` move · `W`/`Space` jump (hold for height, wall-jump off walls) · mouse aim · `LMB` fire ·
@@ -76,7 +81,11 @@ cargo run --release -p ss_sim --features profile --example profile   # per-phase
 engine/core     ss_core    deterministic math (libm), PCG32, fixed timestep, checksums
 engine/sim      ss_sim     SoA projectile pool, map + collision grid, spatial hash, players, events, bot
 engine/render   ss_render  wgpu HDR renderer, bloom, composite, trails, flashes, procedural animation, overlay
-engine/vfx      ss_vfx     GPU particles (compute), decals, 2D lights, distortion, quality presets, budget scaler, juice
+engine/vfx      ss_vfx     GPU particles (compute), decals, 2D lights, distortion, quality presets, budget scaler, juice, VFX RON
+engine/mods     ss_mods    mod discovery, manifests, semver/deps, load order, mod-set hash, card/map/vfx/shader/script loading
+engine/script   ss_script  wasmtime host: fuel + memory limits, import allow-list, batched calls, disable-on-error
+mod_api         ss_mod_api the versioned mod ABI (no_std) + guest SDK (`export_mod!`)
+mods/examples   neon_pack  example mod using every feature
 game            stackshot  the binary: window loop, input, HUD, stress & headless modes
 ```
 
@@ -152,6 +161,51 @@ Profiled first (`cargo run --release -p ss_sim --features profile --example prof
 - **GPU-simulate the bullets.** The sim must be bit-identical across machines for rollback netcode, and GPUs don't guarantee that across vendors. Hit results would also have to be read back, adding frame latency. The GPU is for cosmetic work: particles, trails, bloom (M3).
 - **More threads.** Already at ~85% scaling efficiency, and what remains is 95% inside one parallel loop.
 - **Wider SIMD** (`-C target-cpu=x86-64-v3`): measured, no change. The loop is scalar and branchy. Real SIMD needs a structure-of-scalar-columns rewrite, worth it only if a profile on target hardware says integrate is still the bottleneck.
+
+## M5 report: modding
+
+Full guide: [`MODDING.md`](MODDING.md). The example pack [`mods/examples/neon_pack`](mods/examples/neon_pack/) loads by default.
+
+| Mod bullet shader `neon_pack:plasma` (Plasma Rounds + stacking) | Mod map **Twin Towers** with the mod `neon_pack:zap` effect |
+|---|---|
+| ![plasma](docs/media/m5-plasma.jpg) | ![twin towers](docs/media/m5-twin-towers.jpg) |
+
+### What's in
+- **Mod folders + `mod.toml`**: id, semver version, `api = "^1.0"`, `[dependencies]` with semver ranges, `load_after` hints. Deterministic
+  load order, cycle and missing-dependency detection, per-mod all-or-nothing disable (a broken mod and its dependents are off, the rest
+  load). **Mod-set hash** (FNV-64 over ids, versions and file bytes) for netplay to compare.
+- **Cards** in RON, same format as core, namespaced `modid:`. New actions `Script(name, param)` and `Vfx(name, magnitude)`, and
+  `visuals.bullet_style`.
+- **WASM scripts** (wasmtime): one batched `ss_run` per mod per tick with a read-only world view, returning commands (spawn, damage, heal,
+  status, explode, vfx, impulse) that go through the same budgets as built-in cards. **Fuel** (5M per call) instead of a timer so
+  every machine kills a runaway mod on the same tick, 16 MB memory cap, import allow-list (`rng`, `log` only), NaN canonicalisation,
+  and any trap disables that mod's scripts without stopping the match.
+- **Data-driven VFX**: emitters, named effects and overrides of built-in events in RON, validated, priority-aware, subject to the
+  quality presets and budget scaler.
+- **Validated bullet shaders**: one sandboxed WGSL function per style (no loops, bindings, globals, discard or textures; ≤ 4 KB),
+  checked by text rules and then by naga with a typed probe call. All styles compile into the single projectile pipeline: one draw for
+  any number of styles. A rejected snippet just keeps the default look.
+- **Mod maps** (`--map`), validated (size, spawns not in solids, rect limits).
+- **Hot reload** (`--dev`): cards, scripts, VFX and shaders reload into a running match within about a second.
+- **VFX editor** (`--vfx-editor`): loops any effect, tune mod effects/emitters with the keyboard, save as a drop-in RON file.
+- **Overlay**: mods, hash and problems on `F3`; a red problem count otherwise.
+
+### Verified here
+- `neon_pack` loads with zero problems: 7 cards, 1 map, 1 VFX file (2 emitters, 2 effects), 1 shader, 1 script (16 KB WASM).
+- A full bot match with the scripted cards produces **identical checksums on 1 and 4 sim threads** (script calls and commands > 0).
+- A WAT module with an infinite loop is stopped by fuel and disabled; a module importing anything else is rejected; bad shaders
+  (loop, binding, two functions, wrong signature, syntax error, discard) are all rejected and the default shader still validates.
+- Loader tests: bad manifests, API mismatch, missing/wrong dependency versions, load-order cycles, namespacing.
+- Screenshots above are headless (llvmpipe). The VFX editor was started under Xvfb and ran; it was **not** driven by real key presses
+  here, and hot reload was not exercised end to end in a window (the reload path compiles and uses the same functions as startup).
+
+### Deviation from the architecture doc
+The doc said WIT / component model. It's a **versioned core-WASM ABI** instead (fixed 48-byte little-endian records in one 64 KB buffer,
+one call per mod per tick). It's cheaper per call, byte-for-byte deterministic, and buildable from any language without `wit-bindgen`.
+See MODDING.md for the reasoning.
+
+### Not moddable yet
+Sounds, sprites/textures, game modes, UI panels, post-processing shaders. Maps load at startup only (no hot reload).
 
 ## M4 report: effects, cards, abilities, parry, arena laws
 

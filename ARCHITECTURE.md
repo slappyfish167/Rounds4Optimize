@@ -27,7 +27,9 @@ engine/
   vfx/       GPU particle system, decals, lights, shake/hit-stop, VFX budget scaler
   audio/     (M7) kira wrapper, voice limiting
 game/        the actual game: cards, round flow, menus, main binary
-mod_api/     (M5) WIT interface, manifest schema, host bindings
+  mods/      (M5) mod discovery, manifest/semver/deps, load order, mod-set hash
+  script/    (M5) wasmtime host (fuel, memory caps, import allow-list)
+mod_api/     (M5) versioned core-WASM ABI records + guest SDK
 mods/examples/
 benches/     criterion benches + headless stress scenes
 tools/       VFX editor, replay runner
@@ -226,7 +228,13 @@ Card(
 )
 ```
 
-WASM interface (WIT, semver-versioned):
+**As implemented (M5):** the interface below was the plan; the shipped ABI is a versioned **core-WASM** ABI (exports `ss_api_version`,
+`ss_io`, `ss_run`; imports `stackshot.rng`/`stackshot.log` only) with fixed 48-byte records in one 64 KB buffer: a `WorldView` plus
+batched `CallRecord`s in, `Command`s out. Same principles (batched once per tick per mod, commands not mutation, deterministic helpers,
+no clock/fs/net, fuel limits) but cheaper and without the component-model toolchain. Scripts are called via a card's
+`Script(name, param)` action; read-only queries are the world snapshot. Full reference: [`MODDING.md`](MODDING.md).
+
+Original plan (WIT, semver-versioned):
 - **Host → mod:** `on-events(ctx, events: list<event>) -> list<command>`. It's called **once per tick per mod**, batched, and only with events from archetypes that use that mod's scripted effects.
 - **Commands, not mutation:** the mod returns `spawn-projectile`, `apply-status`, `modify-stat`, `emit-vfx`, `deal-damage`. These go through the same budgeted queue as built-in cards, so a mod can't bypass the budgets.
 - **Read-only queries:** `player(id)`, `projectiles-near(pos, r, max)`, `map-raycast`.
@@ -282,6 +290,6 @@ Palette tokens: owner colours `#FF3D7F #3DF5FF #B6FF3D #FFB23D`, ink `#0A0D1A`, 
 - [x] M2 – Projectiles, collision & trails (see README for measured results)
 - [x] M3 – GPU particles & juice (see README for measured results and what is unverified without a GPU)
 - [x] M4 – Effects & cards, plus the ability slot / parry / arena-law design additions (see README)
-- [ ] M5 – Modding
+- [x] M5 – Modding (see README and MODDING.md; WASM ABI is core-WASM records instead of WIT, see §8)
 - [ ] M6 – Netcode
 - [ ] M7 – Polish

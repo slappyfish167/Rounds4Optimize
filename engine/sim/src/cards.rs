@@ -253,6 +253,47 @@ pub enum Action {
     AoeImmunity { seconds: f32 },
     /// Disable the strongest card of the leading opponent for `seconds`.
     Equalize { seconds: f32 },
+    /// Run a mod's WASM script: `name` is `"modid:script"`. Batched once per tick per mod.
+    Script {
+        #[serde(deserialize_with = "de_script")]
+        name: ScriptRef,
+        #[serde(default)]
+        param: f32,
+    },
+    /// Cosmetic: play a (mod) VFX effect by name at the event.
+    Vfx {
+        #[serde(deserialize_with = "de_name_hash")]
+        name: u32,
+        #[serde(default = "one")]
+        magnitude: f32,
+    },
+}
+
+/// A script reference: namespace (mod id) hash + full-name hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptRef {
+    pub ns: u32,
+    pub name: u32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn de_name_hash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(ss_mod_api::name_hash(&s))
+}
+
+fn de_script<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ScriptRef, D::Error> {
+    let s = String::deserialize(d)?;
+    let Some((ns, rest)) = s.split_once(':') else {
+        return Err(serde::de::Error::custom(format!("script name {s:?} must be \"modid:name\"")));
+    };
+    if ns.is_empty() || rest.is_empty() {
+        return Err(serde::de::Error::custom(format!("script name {s:?} must be \"modid:name\"")));
+    }
+    Ok(ScriptRef { ns: ss_mod_api::name_hash(ns), name: ss_mod_api::name_hash(&s) })
 }
 
 impl Action {
@@ -311,6 +352,8 @@ impl Action {
             Action::ChargeShot { damage_mul, .. } => format!("next shot +{:.0}%", (damage_mul - 1.0) * 100.0),
             Action::AoeImmunity { seconds } => format!("{seconds:.1}s blast immunity"),
             Action::Equalize { seconds } => format!("disable leader's best card {seconds:.0}s"),
+            Action::Script { .. } => "scripted effect".to_string(),
+            Action::Vfx { .. } => String::new(),
         }
     }
 }
@@ -385,6 +428,9 @@ pub struct CardVisuals {
     pub color: String,
     #[serde(default)]
     pub icon: Icon,
+    /// Mod bullet shader style, `"modid:style"` (a `shaders/style.wgsl` snippet).
+    #[serde(default)]
+    pub bullet_style: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -449,8 +495,10 @@ impl Card {
             out.push((txt, pol));
         }
         for t in &self.triggers {
-            let acts: Vec<String> = t.actions.iter().map(|a| a.describe()).collect();
-            out.push((format!("{}: {}", t.on.label(), acts.join(", ")), 0));
+            let acts: Vec<String> = t.actions.iter().map(|a| a.describe()).filter(|d| !d.is_empty()).collect();
+            if !acts.is_empty() {
+                out.push((format!("{}: {}", t.on.label(), acts.join(", ")), 0));
+            }
         }
         out
     }
@@ -459,6 +507,15 @@ impl Card {
 #[derive(Deserialize, Clone, Debug, Default)]
 struct CardFile {
     cards: Vec<Card>,
+}
+
+/// Parse a card file (`(cards: [...])`) without adding it to a pool.
+pub fn parse_cards(src: &str) -> Result<Vec<Card>, CardError> {
+    let file: CardFile = ron::from_str(src).map_err(|e| CardError(format!("card RON: {e}")))?;
+    for c in &file.cards {
+        validate(c)?;
+    }
+    Ok(file.cards)
 }
 
 #[derive(Debug, Clone)]
@@ -488,9 +545,8 @@ impl CardPool {
     }
 
     pub fn from_ron(src: &str) -> Result<Self, CardError> {
-        let file: CardFile = ron::from_str(src).map_err(|e| CardError(format!("card RON: {e}")))?;
         let mut pool = Self { cards: Vec::new() };
-        pool.extend(file.cards)?;
+        pool.extend(parse_cards(src)?)?;
         Ok(pool)
     }
 
@@ -575,6 +631,13 @@ fn validate(c: &Card) -> Result<(), CardError> {
                 Action::Laser { damage_frac } => std::slice::from_ref(damage_frac),
                 Action::ChargeShot { damage_mul, size_mul } => &[*damage_mul, *size_mul],
                 Action::Reload { .. } | Action::ClearEnemyProjectiles => &[],
+                Action::Script { param, .. } => {
+                    if !param.is_finite() {
+                        return bad("non-finite script param");
+                    }
+                    &[]
+                }
+                Action::Vfx { magnitude, .. } => std::slice::from_ref(magnitude),
             };
             if nums.iter().any(|v| !v.is_finite() || *v < 0.0) {
                 return bad("action parameters must be finite and non-negative");
@@ -647,7 +710,11 @@ impl Loadout {
         let mut mul = [1.0f32; STAT_COUNT];
         let mut triggers = Vec::new();
         let mut ability = None;
+        let mut style = base_arch.style;
         for c in cards {
+            if let Some(st) = &c.visuals.bullet_style {
+                style = ss_mod_api::name_hash(st);
+            }
             if let CardKind::BaseAbility(a) = c.kind
                 && ability.is_none()
             {
@@ -686,6 +753,7 @@ impl Loadout {
         arch.drag = f(Stat::Drag, base_arch.drag, 0.0, 20.0);
         arch.trail = f(Stat::Trail, base_arch.trail, 0.0, 0.5);
         arch.glow = f(Stat::Glow, base_arch.glow, 0.1, 5.0);
+        arch.style = style;
 
         let mut gun = base_gun.clone();
         gun.bullets_per_shot = f(Stat::BulletsPerShot, base_gun.bullets_per_shot as f32, 1.0, 10_000.0).round() as u16;

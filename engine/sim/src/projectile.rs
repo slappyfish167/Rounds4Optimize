@@ -54,6 +54,8 @@ pub struct ProjectileArchetype {
     pub trail: f32,
     /// Glow multiplier (HDR intensity).
     pub glow: f32,
+    /// Mod bullet-shader style (`name_hash("modid:style")`, 0 = built-in look).
+    pub style: u32,
 }
 
 impl ProjectileArchetype {
@@ -73,6 +75,7 @@ impl ProjectileArchetype {
             knockback: 7.0,
             trail: 0.06,
             glow: 1.0,
+            style: 0,
         }
     }
 
@@ -93,6 +96,7 @@ impl ProjectileArchetype {
             knockback: 0.2,
             trail: 0.05,
             glow: 0.8,
+            style: 0,
         }
     }
 
@@ -113,6 +117,7 @@ impl ProjectileArchetype {
             knockback: 1.5,
             trail: 0.04,
             glow: 0.9,
+            style: 0,
         }
     }
 }

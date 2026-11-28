@@ -13,3 +13,7 @@ wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
 png.workspace = true
+ss_mods.workspace = true
+ss_mod_api.workspace = true
+ss_script.workspace = true
+ron.workspace = true

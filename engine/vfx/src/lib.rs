@@ -19,6 +19,7 @@ pub mod gpu;
 pub mod juice;
 pub mod quality;
 pub mod vfx;
+pub mod vfx_file;
 
 pub use budget::VfxBudget;
 pub use dedupe::EventDedupe;

@@ -143,6 +143,10 @@ pub struct Vfx {
     reduced: bool,
     emitters: Vec<EmitterDef>,
     effects: Vec<EffectDef>,
+    /// Named (mod) effects for `VisualKind::Custom`: (name hash, name, def).
+    custom: Vec<(u32, String, EffectDef)>,
+    /// Custom events whose effect name is unknown (counted, never fatal).
+    pub unknown_custom: u64,
     owner_colors: [[f32; 3]; 8],
     requests: Vec<SpawnRequest>,
     spawn_total: u32,
@@ -193,6 +197,8 @@ impl Vfx {
             reduced: false,
             emitters: default_emitters(),
             effects: default_effects(),
+            custom: Vec::new(),
+            unknown_custom: 0,
             owner_colors,
             requests: Vec::with_capacity(4096 + 64),
             spawn_total: 0,
@@ -494,9 +500,23 @@ impl Vfx {
     /// Consume a slice of sim visual events (one tick or many).
     pub fn consume(&mut self, events: &[VisualEvent]) {
         let effects = std::mem::take(&mut self.effects);
+        let custom = std::mem::take(&mut self.custom);
         let spawn_budget = (self.params.max_spawn_per_frame as f32 * self.budget.spawn_factor()) as u32;
         for ev in events {
-            let fx = &effects[ev.kind as usize];
+            let fx = if ev.kind == VisualKind::Custom {
+                match custom.iter().find(|(h, _, _)| *h == ev.effect) {
+                    Some((_, _, d)) => d,
+                    None => {
+                        self.unknown_custom += 1;
+                        continue;
+                    }
+                }
+            } else {
+                match effects.get(ev.kind as usize) {
+                    Some(d) => d,
+                    None => continue,
+                }
+            };
             // Cheap budget / sampling gate first, so a flood of wall impacts costs a
             // few ns per dropped event instead of a hash insert.
             if !self.admit(fx.priority, spawn_budget) {
@@ -510,6 +530,36 @@ impl Vfx {
             self.handle(fx, ev);
         }
         self.effects = effects;
+        self.custom = custom;
+    }
+
+    /// Reset to the built-in tables and apply VFX RON sources `(label, text)`
+    /// (mods, the editor). Returns problems; bad entries are skipped. Call
+    /// `emitter_table()` afterwards and upload it to the GPU.
+    pub fn load_sources(&mut self, sources: &[(String, String)]) -> Vec<String> {
+        let l = crate::vfx_file::apply(default_emitters(), default_effects(), sources);
+        self.emitters = l.emitters;
+        self.effects = l.effects;
+        self.custom = l.custom;
+        l.errors
+    }
+
+    /// Named custom effects (name, def), for the VFX editor.
+    pub fn custom_effects(&self) -> impl Iterator<Item = (&str, &EffectDef)> {
+        self.custom.iter().map(|(_, n, d)| (n.as_str(), d))
+    }
+
+    pub fn custom_effect_mut(&mut self, name: &str) -> Option<&mut EffectDef> {
+        self.custom.iter_mut().find(|(_, n, _)| n == name).map(|(_, _, d)| d)
+    }
+
+    /// Built-in effect for a `VisualKind` index (for the VFX editor).
+    pub fn builtin_effect(&self, kind: usize) -> Option<&EffectDef> {
+        self.effects.get(kind)
+    }
+
+    pub fn emitters_mut(&mut self) -> &mut [EmitterDef] {
+        &mut self.emitters
     }
 
     /// Priority gating: low-priority events are stride-sampled, and everything
@@ -750,7 +800,7 @@ mod tests {
     use ss_sim::events::VisualQueue;
 
     fn ev(kind: VisualKind, id: u64, mag: f32) -> VisualEvent {
-        VisualEvent { kind, owner: 0, pos: Vec2::new(10.0, 5.0), dir: Vec2::X, magnitude: mag, id }
+        VisualEvent { kind, owner: 0, pos: Vec2::new(10.0, 5.0), dir: Vec2::X, magnitude: mag, id, effect: 0 }
     }
 
     #[test]

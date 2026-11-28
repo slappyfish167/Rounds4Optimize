@@ -1,0 +1,17 @@
+[package]
+name = "ss_script"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ss_sim.workspace = true
+ss_core.workspace = true
+ss_mod_api.workspace = true
+bytemuck.workspace = true
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+[dev-dependencies]
+wat = "1"
+ss_mods.workspace = true
+ss_vfx = { path = "../vfx" }
+rayon.workspace = true

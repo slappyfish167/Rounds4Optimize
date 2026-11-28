@@ -196,6 +196,8 @@ impl Visuals {
                         seed,
                     }
                 }
+                // Mod effects are GPU particle effects only (ss_vfx custom table).
+                VisualKind::Custom => continue,
                 VisualKind::Explode => {
                     let r = e.magnitude.max(0.5);
                     self.push(Flash {

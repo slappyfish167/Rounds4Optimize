@@ -1,0 +1,20 @@
+[package]
+name = "neon_pack_script"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+# Built separately:  cargo build --release --target wasm32-unknown-unknown
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ss_mod_api = { path = "../../../../mod_api", features = ["guest"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+
+[workspace]

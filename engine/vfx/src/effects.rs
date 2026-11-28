@@ -14,10 +14,11 @@
 //! **streak** sparks, not glowy additive fuzz.
 
 use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
 
 pub const MAX_EMITTERS: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Shape {
     /// Soft filled circle.
     Blob,
@@ -27,7 +28,7 @@ pub enum Shape {
 
 #[derive(Clone, Debug)]
 pub struct EmitterDef {
-    pub name: &'static str,
+    pub name: String,
     /// Lifetime range (seconds).
     pub life: [f32; 2],
     /// Initial speed range (m/s).
@@ -119,9 +120,9 @@ const YELLOW: [f32; 3] = [1.0, 0.78, 0.2];
 const ORANGE: [f32; 3] = [1.0, 0.4, 0.07];
 const ASH: [f32; 3] = [0.55, 0.57, 0.64];
 
-fn base(name: &'static str) -> EmitterDef {
+pub(crate) fn base(name: &str) -> EmitterDef {
     EmitterDef {
-        name,
+        name: name.to_string(),
         life: [0.3, 0.6],
         speed: [2.0, 8.0],
         spread: std::f32::consts::PI,
@@ -141,7 +142,7 @@ fn base(name: &'static str) -> EmitterDef {
     }
 }
 
-fn spark(name: &'static str) -> EmitterDef {
+pub(crate) fn spark(name: &str) -> EmitterDef {
     EmitterDef {
         shape: Shape::Streak,
         life: [0.18, 0.4],
@@ -340,7 +341,7 @@ pub fn default_emitters() -> Vec<EmitterDef> {
 }
 
 /// Base direction of a burst relative to the event direction.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DirMode {
     Along,
     Against,
@@ -360,13 +361,13 @@ pub struct EmitRef {
     pub speed_per_mag: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecalKind {
     Ink,
     Scorch,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct DecalDef {
     pub kind: DecalKind,
     pub radius: f32,
@@ -377,7 +378,7 @@ pub struct DecalDef {
     pub alpha: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LightDef {
     pub radius: f32,
     pub intensity: f32,
@@ -387,7 +388,7 @@ pub struct LightDef {
     pub white: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ShockDef {
     pub radius: f32,
     pub strength: f32,
@@ -397,7 +398,7 @@ pub struct ShockDef {
     pub min_mag: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Priority {
     /// Always spawned (kills, hits, blocks).
     High,
@@ -428,7 +429,7 @@ pub struct EffectDef {
 }
 
 impl EffectDef {
-    fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
             emits: Vec::new(),
             mag_ref: 1.0,

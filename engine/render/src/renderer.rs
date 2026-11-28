@@ -176,6 +176,9 @@ pub struct Renderer {
     pub vfx: Vfx,
     /// World entities + screen UI (cards, votes, panels).
     pub extras: crate::ui::Extras,
+    scene_layout: wgpu::PipelineLayout,
+    /// Accepted mod bullet styles (`name_hash`), slot = index + 1.
+    style_hashes: Vec<u32>,
     vfx_gpu: VfxGpu,
     /// Bloom chain depth / base-resolution divisor currently in use (from the quality preset).
     bloom_levels: usize,
@@ -255,11 +258,11 @@ impl Renderer {
         quality: Quality,
     ) -> Self {
         let manual_srgb = !output_format.is_srgb();
-        let scene_src = concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/scene.wgsl"));
+        let scene_src = crate::mod_shaders::scene_source(crate::mod_shaders::DEFAULT_STYLES);
         let post_src = concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/post.wgsl"));
         let scene = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene"),
-            source: wgpu::ShaderSource::Wgsl(scene_src.into()),
+            source: wgpu::ShaderSource::Wgsl(scene_src.as_str().into()),
         });
         let post = device
             .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("post"), source: wgpu::ShaderSource::Wgsl(post_src.into()) });
@@ -305,7 +308,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let theme = Theme::DEFAULT;
-        let palette = Self::build_palette(world, &theme, 1.0);
+        let palette = Self::build_palette(world, &theme, 1.0, &[]);
         let palette_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("palette"),
             contents: bytemuck::bytes_of(&palette),
@@ -587,6 +590,8 @@ impl Renderer {
             uploaded_tick: None,
             vfx,
             extras,
+            scene_layout,
+            style_hashes: Vec::new(),
             vfx_gpu,
             bloom_levels,
             bloom_div,
@@ -598,7 +603,81 @@ impl Renderer {
         }
     }
 
-    fn build_palette(world: &World, theme: &Theme, trail_scale: f32) -> Palette {
+    /// Compile validated mod bullet styles into the projectile shader. Returns
+    /// problems (rejected snippets); on any failure the built-in look is kept.
+    pub fn set_bullet_styles(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &World,
+        snippets: &[(String, String)],
+    ) -> Vec<String> {
+        let set = crate::mod_shaders::build_styles(snippets);
+        let mut errors = set.errors;
+        let src = crate::mod_shaders::scene_source(&set.code);
+        // Validate the composed module before it reaches wgpu (which would panic on errors).
+        let (src, hashes) = match crate::mod_shaders::naga_check(&src) {
+            Ok(()) => (src, set.hashes),
+            Err(e) => {
+                errors.push(format!("bullet styles disabled: composed shader failed validation: {e}"));
+                (crate::mod_shaders::scene_source(crate::mod_shaders::DEFAULT_STYLES), Vec::new())
+            }
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene+styles"),
+            source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
+        });
+        let attrs = [
+            wgpu::vertex_attr_array![0 => Float32x2],
+            wgpu::vertex_attr_array![1 => Float32x2],
+            wgpu::vertex_attr_array![2 => Float32x2],
+            wgpu::vertex_attr_array![3 => Float32x2],
+        ];
+        let radius_attr = wgpu::vertex_attr_array![4 => Float32];
+        let meta_attr = wgpu::vertex_attr_array![5 => Uint32];
+        let buffers = [
+            Some(instance_layout(8, &attrs[0])),
+            Some(instance_layout(8, &attrs[1])),
+            Some(instance_layout(8, &attrs[2])),
+            Some(instance_layout(8, &attrs[3])),
+            Some(instance_layout(4, &radius_attr)),
+            Some(instance_layout(4, &meta_attr)),
+        ];
+        self.p_projectile = make_pipeline(
+            device,
+            "projectile+styles",
+            &self.scene_layout,
+            &module,
+            "vs_projectile",
+            "fs_projectile",
+            &buffers,
+            HDR_FORMAT,
+            Some(additive()),
+        );
+        self.style_hashes = hashes;
+        self.refresh_palette(queue, world);
+        errors
+    }
+
+    /// Load VFX definition sources `(label, ron)` over the built-ins and upload
+    /// the emitter table. Returns problems (bad entries are skipped).
+    pub fn load_vfx(&mut self, queue: &wgpu::Queue, sources: &[(String, String)]) -> Vec<String> {
+        let errors = self.vfx.load_sources(sources);
+        self.vfx_gpu.upload_emitters(queue, &self.vfx.emitter_table());
+        errors
+    }
+
+    /// Re-upload the emitter table after editing emitters (VFX editor).
+    pub fn upload_emitters(&self, queue: &wgpu::Queue) {
+        self.vfx_gpu.upload_emitters(queue, &self.vfx.emitter_table());
+    }
+
+    /// Number of active mod bullet styles.
+    pub fn bullet_style_count(&self) -> usize {
+        self.style_hashes.len()
+    }
+
+    fn build_palette(world: &World, theme: &Theme, trail_scale: f32, styles: &[u32]) -> Palette {
         let mut owner = [[1.0; 4]; 8];
         for (i, c) in Style::OWNERS.iter().enumerate() {
             owner[i] = hex(*c);
@@ -607,7 +686,9 @@ impl Renderer {
         let mut arch = [[0.0; 4]; MAX_ARCH];
         for (i, a) in world.archetypes.iter().take(MAX_ARCH).enumerate() {
             // x = trail seconds, scaled by the VFX budget (shorter trails under load).
-            arch[i] = [a.trail * trail_scale, a.glow, a.radius, 0.0];
+            // w = mod bullet-style slot (0 = built-in look).
+            let slot = styles.iter().position(|&h| h != 0 && h == a.style).map_or(0.0, |k| (k + 1) as f32);
+            arch[i] = [a.trail * trail_scale, a.glow, a.radius, slot];
         }
         // The arena shell is lit from outside, so only interior rects cast shadows:
         // they are listed first, the shell after them.
@@ -644,7 +725,11 @@ impl Renderer {
 
     /// Re-upload archetype visual traits (call after cards change archetypes).
     pub fn refresh_palette(&self, queue: &wgpu::Queue, world: &World) {
-        queue.write_buffer(&self.palette_buf, 0, bytemuck::bytes_of(&Self::build_palette(world, &self.theme, self.trail_scale)));
+        queue.write_buffer(
+            &self.palette_buf,
+            0,
+            bytemuck::bytes_of(&Self::build_palette(world, &self.theme, self.trail_scale, &self.style_hashes)),
+        );
     }
 
     /// Re-skin the map (blocks, backdrop, light) by data.
@@ -791,7 +876,7 @@ impl Renderer {
         let ts = self.vfx.budget.trail_factor();
         if (ts - self.trail_scale).abs() > 0.04 {
             self.trail_scale = ts;
-            queue.write_buffer(&self.palette_buf, 0, bytemuck::bytes_of(&Self::build_palette(world, &self.theme, ts)));
+            queue.write_buffer(&self.palette_buf, 0, bytemuck::bytes_of(&Self::build_palette(world, &self.theme, ts, &self.style_hashes)));
         }
     }
 

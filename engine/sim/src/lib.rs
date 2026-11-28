@@ -15,6 +15,7 @@ pub mod laws;
 pub mod map;
 pub mod player;
 pub mod projectile;
+pub mod script;
 pub mod spatial;
 pub mod world;
 

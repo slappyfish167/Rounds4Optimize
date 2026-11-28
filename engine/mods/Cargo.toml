@@ -1,0 +1,13 @@
+[package]
+name = "ss_mods"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ss_sim.workspace = true
+ss_mod_api = { path = "../../mod_api" }
+glam.workspace = true
+serde.workspace = true
+ron.workspace = true
+toml = "1"
+semver = "1"

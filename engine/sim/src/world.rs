@@ -88,12 +88,16 @@ pub struct TickStats {
     pub depth_capped: u32,
     /// Projectiles merged away by L2 degradation.
     pub merged: u32,
+    /// Mod script calls run / commands applied / calls dropped this tick.
+    pub script_calls: u32,
+    pub script_commands: u32,
+    pub script_overflow: u32,
 }
 
 impl TickStats {
     /// Any degradation active this tick (drives the HUD "CHAOS OVERFLOW" tag).
     pub fn overflow(&self) -> u32 {
-        self.spawn_overflow + self.deferred + self.event_overflow + self.merged
+        self.spawn_overflow + self.deferred + self.event_overflow + self.merged + self.script_overflow
     }
 }
 
@@ -160,11 +164,12 @@ pub struct SimConfig {
     pub budgets: Budgets,
     pub stress: Option<StressConfig>,
     pub cards: CardPool,
+    pub map: Map,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self { seed: 0x5eed, players: 2, budgets: Budgets::default(), stress: None, cards: CardPool::builtin() }
+        Self { seed: 0x5eed, players: 2, budgets: Budgets::default(), stress: None, cards: CardPool::builtin(), map: Map::foundry() }
     }
 }
 
@@ -262,6 +267,11 @@ pub struct World {
     flagged: Vec<u32>,
     deferred: Vec<SimEvent>,
     carry: Vec<SimEvent>,
+    /// Mod script host (None = no scripted mods loaded).
+    pub script_host: Option<Box<dyn crate::script::ScriptHost>>,
+    script_calls: Vec<crate::script::CallRecord>,
+    script_batch: Vec<crate::script::CallRecord>,
+    script_cmds: Vec<crate::script::Command>,
     merge_hash: SpatialHash,
     base_gun: Gun,
     base_tuning: MoveTuning,
@@ -270,7 +280,7 @@ pub struct World {
 
 impl World {
     pub fn new(cfg: SimConfig) -> Self {
-        let map = Map::foundry();
+        let map = cfg.map;
         let mut rng = Pcg32::new(cfg.seed, 1);
         let np = cfg.players.clamp(1, 4) as usize;
         let players = (0..np).map(|i| Player::new(i as u8, map.spawns[i])).collect::<Vec<_>>();
@@ -292,6 +302,10 @@ impl World {
             flagged: Vec::with_capacity(cap),
             deferred: Vec::with_capacity(cfg.budgets.deferred_events),
             carry: Vec::with_capacity(cfg.budgets.deferred_events),
+            script_host: None,
+            script_calls: Vec::with_capacity(crate::script::MAX_SCRIPT_CALLS),
+            script_batch: Vec::with_capacity(crate::script::MAX_SCRIPT_CALLS),
+            script_cmds: Vec::with_capacity(ss_mod_api::MAX_COMMANDS),
             merge_hash: SpatialHash::new(map.size, 0.5, cap),
             stress: cfg.stress,
             phase: RoundPhase::Fighting,
@@ -1307,12 +1321,185 @@ impl World {
         let mut budget = self.budgets.triggers_per_tick;
         let carry_len = self.carry.len();
         let mut k = 0;
-        while k < carry_len + self.events.len() {
-            let e = if k < carry_len { self.carry[k] } else { self.events.get(k - carry_len) };
-            k += 1;
-            self.process_event(e, &mut budget);
+        let mut rounds = 0;
+        loop {
+            while k < carry_len + self.events.len() {
+                let e = if k < carry_len { self.carry[k] } else { self.events.get(k - carry_len) };
+                k += 1;
+                self.process_event(e, &mut budget);
+            }
+            // Scripts run batched after the queue drains; the events their commands
+            // cause are processed by the next pass. Bounded number of passes.
+            if self.script_calls.is_empty() || rounds >= crate::script::MAX_SCRIPT_ROUNDS {
+                break;
+            }
+            rounds += 1;
+            self.flush_scripts();
         }
+        self.script_calls.clear();
         self.carry.clear();
+    }
+
+    fn world_view(&self) -> crate::script::WorldView {
+        let mut v = crate::script::WorldView {
+            tick: self.tick as u32,
+            n_players: self.players.len().min(4) as u32,
+            map_w: self.map.size.x,
+            map_h: self.map.size.y,
+            max_commands: ss_mod_api::MAX_COMMANDS as u32,
+            ..Default::default()
+        };
+        for (i, p) in self.players.iter().take(4).enumerate() {
+            v.players[i] = ss_mod_api::PlayerView {
+                pos: p.pos.to_array(),
+                vel: p.vel.to_array(),
+                aim: p.aim.to_array(),
+                hp: p.hp,
+                max_hp: p.max_hp,
+                alive: p.alive as u32,
+                score: p.score,
+                index: i as u32,
+                _pad: 0,
+            };
+        }
+        v
+    }
+
+    /// Hand queued calls to the script host, one batch per mod (first-appearance
+    /// order), and apply the returned commands.
+    fn flush_scripts(&mut self) {
+        let Some(mut host) = self.script_host.take() else {
+            self.script_calls.clear();
+            return;
+        };
+        let mut done: [u32; 16] = [0; 16];
+        let mut nd = 0;
+        for idx in 0..self.script_calls.len() {
+            let ns = self.script_calls[idx].ns;
+            if done[..nd].contains(&ns) {
+                continue;
+            }
+            if nd < done.len() {
+                done[nd] = ns;
+                nd += 1;
+            }
+            self.script_batch.clear();
+            let mut depth = 0u32;
+            for c in &self.script_calls {
+                if c.ns == ns && self.script_batch.len() < ss_mod_api::MAX_CALLS {
+                    self.script_batch.push(*c);
+                    depth = depth.max(c.depth);
+                }
+            }
+            let mut view = self.world_view();
+            view.n_calls = self.script_batch.len() as u32;
+            let seed = self.tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ns as u64 ^ (nd as u64) << 56;
+            self.script_cmds.clear();
+            self.stats.script_calls += self.script_batch.len() as u32;
+            if host.run(ns, seed, &view, &self.script_batch, &mut self.script_cmds).is_ok() {
+                let d = (depth + 1).min(255) as u8;
+                for ci in 0..self.script_cmds.len() {
+                    let cmd = self.script_cmds[ci];
+                    self.apply_command(cmd, d);
+                }
+            }
+        }
+        self.script_calls.clear();
+        self.script_host = Some(host);
+    }
+
+    /// Apply one script command through the normal budgets. Invalid input is dropped.
+    fn apply_command(&mut self, c: crate::script::Command, depth: u8) {
+        use ss_mod_api::op;
+        let np = self.players.len();
+        let finite = c.pos.iter().chain(c.vel.iter()).chain(c.f.iter()).all(|v| v.is_finite());
+        if !finite {
+            return;
+        }
+        // The acting player must be one whose card fired in this batch.
+        let actor_ok = |p: u32, batch: &[crate::script::CallRecord]| batch.iter().any(|b| b.actor == p);
+        let pos = Vec2::from_array(c.pos);
+        let vel = Vec2::from_array(c.vel);
+        let tick = self.tick;
+        match c.op {
+            op::SPAWN => {
+                if (c.player as usize) < np && actor_ok(c.player, &self.script_batch) {
+                    let p = c.player as usize;
+                    let speed = vel.length().clamp(1.0, MAX_SPEED);
+                    let dir = dmath::normalize_or(vel, self.players[p].aim);
+                    let n = c.count.clamp(1, 256);
+                    let dmg = c.f[0].clamp(0.0, 10_000.0);
+                    let spread = c.f[1].clamp(0.0, core::f32::consts::TAU);
+                    self.spawn_fan(pos, dir, n, spread, 0.0, dmg, speed, 1.0, player_arch(p), p as u8, depth);
+                    self.stats.script_commands += 1;
+                }
+            }
+            op::DAMAGE => {
+                let attacker = if actor_ok(c.count, &self.script_batch) { c.count as u8 } else { NO_PLAYER };
+                if (c.player as usize) < np && attacker != NO_PLAYER {
+                    self.damage_player(
+                        c.player as usize,
+                        c.f[0].clamp(0.0, 10_000.0),
+                        attacker,
+                        vel.clamp_length_max(60.0),
+                        depth,
+                        Dmg::Direct,
+                    );
+                    self.stats.script_commands += 1;
+                }
+            }
+            op::HEAL => {
+                if (c.player as usize) < np && actor_ok(c.player, &self.script_batch) {
+                    let p = &mut self.players[c.player as usize];
+                    if p.alive {
+                        p.hp = (p.hp + c.f[0].clamp(0.0, 10_000.0)).min(p.max_hp);
+                        let at = p.pos;
+                        self.visuals.push(tick, VisualKind::Heal, c.player as u8, at, Vec2::Y, 1.0);
+                    }
+                    self.stats.script_commands += 1;
+                }
+            }
+            op::STATUS => {
+                if (c.player as usize) < np && actor_ok(c.count, &self.script_batch) && c.player != c.count {
+                    let secs = c.f[1].clamp(0.0, 10.0);
+                    let q = &mut self.players[c.player as usize];
+                    if q.alive {
+                        match c.effect {
+                            ss_mod_api::status::SLOW => {
+                                q.slow = q.slow.max(c.f[0].clamp(0.0, 0.9));
+                                q.slow_timer = q.slow_timer.max(secs);
+                            }
+                            ss_mod_api::status::BURN => {
+                                q.burn_dps = q.burn_dps.max(c.f[0].clamp(0.0, 500.0));
+                                q.burn_timer = q.burn_timer.max(secs);
+                                q.burn_by = c.count as u8;
+                            }
+                            ss_mod_api::status::FREEZE => q.freeze_timer = q.freeze_timer.max(secs.min(3.0)),
+                            _ => return,
+                        }
+                        self.stats.script_commands += 1;
+                    }
+                }
+            }
+            op::EXPLODE => {
+                if (c.player as usize) < np && actor_ok(c.player, &self.script_batch) {
+                    self.explode(c.player as u8, pos, c.f[0].clamp(0.0, 50.0), c.f[1].clamp(0.0, 10_000.0), c.f[2].clamp(0.0, 60.0), depth);
+                    self.stats.script_commands += 1;
+                }
+            }
+            op::VFX => {
+                self.visuals.push_custom(tick, c.effect, (c.player & 7) as u8, pos, vel, c.f[0]);
+            }
+            op::IMPULSE if (c.player as usize) < np && actor_ok(c.count, &self.script_batch) => {
+                let q = &mut self.players[c.player as usize];
+                q.vel += vel.clamp_length_max(40.0);
+                if c.player != c.count {
+                    q.last_hit_by = c.count as u8;
+                }
+                self.stats.script_commands += 1;
+            }
+            _ => {}
+        }
     }
 
     fn process_event(&mut self, e: SimEvent, budget: &mut u32) {
@@ -1496,6 +1683,30 @@ impl World {
                 p.aoe_immune = p.aoe_immune.max(seconds);
             }
             Action::Equalize { seconds } => self.equalize(a, seconds),
+            Action::Script { name, param } => {
+                if self.script_host.is_none() {
+                    return;
+                }
+                if self.script_calls.len() >= crate::script::MAX_SCRIPT_CALLS {
+                    self.stats.script_overflow += 1;
+                    return;
+                }
+                self.script_calls.push(crate::script::CallRecord {
+                    script: name.name,
+                    event: e.kind as u32,
+                    actor: a as u32,
+                    target: e.target,
+                    depth: e.depth as u32,
+                    ns: name.ns,
+                    pos: e.pos.to_array(),
+                    dir: e.dir.to_array(),
+                    value: e.value,
+                    param,
+                });
+            }
+            Action::Vfx { name, magnitude } => {
+                self.visuals.push_custom(tick, name, owner, e.pos, e.dir, magnitude);
+            }
         }
     }
 
@@ -1629,6 +1840,27 @@ impl World {
     pub fn recompile(&mut self, i: usize) {
         self.loadouts[i] = self.compile_loadout(i);
         self.apply_loadout(i);
+    }
+
+    /// Swap in a new card pool (mod hot reload): held cards are remapped by id,
+    /// cards that no longer exist are dropped, loadouts recompiled.
+    pub fn replace_cards(&mut self, pool: CardPool) {
+        for p in &mut self.players {
+            let ids: Vec<String> = p.cards.iter().filter_map(|&c| self.cards.get(c).map(|c| c.id.clone())).collect();
+            p.cards = ids.iter().filter_map(|id| pool.index_of(id)).collect();
+        }
+        for d in &mut self.disabled {
+            *d = None;
+        }
+        self.cards = pool;
+        // Offers shown in a pick screen may point at old indices: restart that pick.
+        if let RoundPhase::Picking(ps) = self.phase {
+            let queue = ps.queue | (1 << ps.picker);
+            self.start_pick(queue);
+        }
+        for i in 0..self.players.len() {
+            self.recompile(i);
+        }
     }
 
     /// Give a card directly (tests, debug, mods).

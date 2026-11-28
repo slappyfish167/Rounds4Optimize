@@ -1,0 +1,7 @@
+# Example mod pack: everything a mod can add, in one place. See MODDING.md.
+id = "neon_pack"
+name = "Neon Pack"
+version = "1.0.0"
+api = "^1.0"
+description = "Scripted ricochet sniper, tether and dice; a plasma bullet shader; custom zap/nova VFX; the Twin Towers map."
+authors = ["Stackshot examples"]

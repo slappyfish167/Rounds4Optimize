@@ -281,6 +281,7 @@ pub fn build(
     alpha: f32,
     show_perf: bool,
     adapter: &str,
+    mods: &[String],
     line: &mut String,
 ) {
     let (w, h) = r.size();
@@ -437,12 +438,19 @@ pub fn build(
         r.text.draw(10.0 * ui, 30.0 * ui, ui * 1.5, [1.0, 0.95, 0.6, 1.0], &perf.toast);
     }
     if !show_perf {
+        // Always surface mod problems, even with the overlay off.
+        if mods.len() > 1 {
+            line.clear();
+            let _ = write!(line, "{} mod problem(s): F3 for details", mods.len() - 1);
+            let mw = TextBatch::width(line, ui);
+            r.text.draw(wf - mw - 12.0 * ui, 22.0 * ui, ui, [1.0, 0.4, 0.4, 1.0], line);
+        }
         return;
     }
     let st = r.stats;
     let ws = world.stats;
     line.clear();
-    let _ = writeln!(line, "STACKSHOT  M4   [F3] overlay  [F4] quality [F5] reduced [F6-9] toggles");
+    let _ = writeln!(line, "STACKSHOT  M5   [F3] overlay  [F4] quality [F5] reduced [F6-9] toggles");
     let _ = writeln!(line, "{adapter}");
     let _ = writeln!(line, "fps {:>6.1}   frame {:>6.2} ms", perf.fps, perf.frame_ms);
     let _ = writeln!(line, "sim {:>6.3} ms/tick  x{} ticks", perf.sim_ms, perf.sim_ticks);
@@ -503,6 +511,9 @@ pub fn build(
         vs.events_in,
         vs.events_dropped
     );
+    for m in mods {
+        let _ = writeln!(line, "{m}");
+    }
     let nlines = line.lines().count() as f32;
     r.text.draw(10.0, hf - (nlines * 10.0 + 1.0) * ui - 10.0, ui, [0.85, 0.9, 1.0, 1.0], line);
 }

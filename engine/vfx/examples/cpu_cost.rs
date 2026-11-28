@@ -30,6 +30,7 @@ fn batch(base: u64, n: usize, out: &mut Vec<VisualEvent>) {
             dir: Vec2::new(1.0, (i % 3) as f32 - 1.0),
             magnitude: 10.0 + (i % 50) as f32,
             id: (base << 24) ^ i,
+            effect: 0,
         });
     }
 }

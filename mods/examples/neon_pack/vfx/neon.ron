@@ -1,0 +1,60 @@
+// neon_pack VFX: new emitters and named effects (used by Vfx(...) card actions
+// and the script). Built-in emitters can be referenced by name (hit_blob, kill_fire, ...).
+// Note: fixed-size arrays (colors, curves) are written as tuples ( ), lists as [ ].
+(
+  emitters: [
+    (
+      name: "neon_pack:plasma_spark",
+      shape: Streak,
+      life: (0.14, 0.32),
+      speed: (12.0, 28.0),
+      spread: 0.55,
+      drag: 1.4,
+      gravity: 3.0,
+      size: (0.04, 0.07),
+      stretch: 0.04,
+      width: 0.45,
+      colors: ((1.0, 1.0, 1.0), (0.6, 1.0, 1.0), (0.4, 0.6, 1.0), (0.7, 0.25, 1.0)),
+      owner_mix: (0.0, 0.2, 0.45, 0.7),
+      intensity: 3.2,
+      additive: 0.85,
+    ),
+    (
+      name: "neon_pack:nova_blob",
+      shape: Blob,
+      life: (0.35, 0.7),
+      speed: (4.0, 14.0),
+      spread: 3.14159,
+      drag: 3.0,
+      size: (0.25, 0.5),
+      size_curve: (0.3, 1.0, 0.8, 0.0),
+      colors: ((1.0, 1.0, 1.0), (1.0, 0.45, 0.95), (0.55, 0.2, 1.0), (0.2, 0.1, 0.6)),
+      owner_mix: (0.0, 0.1, 0.3, 0.5),
+      intensity: 2.4,
+      additive: 0.4,
+    ),
+  ],
+  effects: [
+    (
+      name: "neon_pack:zap",
+      emits: [(emitter: "neon_pack:plasma_spark", count: 10.0, per_mag: 6.0, dir: Along)],
+      light: Some((radius: 2.6, intensity: 1.3, life: 0.12, per_mag: 0.0, white: 0.6)),
+      priority: Normal,
+    ),
+    (
+      name: "neon_pack:nova",
+      emits: [
+        (emitter: "neon_pack:nova_blob", count: 22.0, per_mag: 16.0, dir: Up),
+        (emitter: "neon_pack:plasma_spark", count: 24.0, per_mag: 18.0, dir: Up),
+        (emitter: "kill_spark", count: 10.0, per_mag: 6.0, dir: Up),
+      ],
+      decals: [(kind: Ink, radius: 1.0, per_mag: 0.4, satellites: 5, scatter: 1.6, alpha: 1.0)],
+      light: Some((radius: 6.0, intensity: 2.6, life: 0.45, per_mag: 0.8, white: 0.3)),
+      shock: Some((radius: 6.0, strength: 0.45, life: 0.5, per_mag: 0.2, min_mag: 0.0)),
+      trauma: 0.5,
+      trauma_cap: 0.8,
+      hitstop: 0.05,
+      priority: High,
+    ),
+  ],
+)

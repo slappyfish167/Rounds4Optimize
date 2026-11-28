@@ -134,6 +134,8 @@ pub enum VisualKind {
     Shatter,
     /// Phase Anchor rewind (`pos` = anchor, `dir` = from where).
     Rewind,
+    /// Mod effect: `VisualEvent::effect` holds `name_hash("modid:effect")`.
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,6 +148,8 @@ pub struct VisualEvent {
     pub magnitude: f32,
     /// Sim tick + sequence; lets the renderer dedupe re-simulated rollback ticks (M6).
     pub id: u64,
+    /// Effect name hash for `VisualKind::Custom` (0 otherwise).
+    pub effect: u32,
 }
 
 pub struct VisualQueue {
@@ -164,9 +168,21 @@ impl VisualQueue {
     pub fn push(&mut self, tick: u64, kind: VisualKind, owner: u8, pos: Vec2, dir: Vec2, magnitude: f32) {
         self.seq = self.seq.wrapping_add(1);
         if self.events.len() < self.cap {
-            self.events.push(VisualEvent { kind, owner, pos, dir, magnitude, id: (tick << 24) ^ self.seq });
+            self.events.push(VisualEvent { kind, owner, pos, dir, magnitude, id: (tick << 24) ^ self.seq, effect: 0 });
         } else {
             self.dropped += 1;
+        }
+    }
+
+    /// Push a mod effect by name hash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_custom(&mut self, tick: u64, effect: u32, owner: u8, pos: Vec2, dir: Vec2, magnitude: f32) {
+        self.push(tick, VisualKind::Custom, owner, pos, dir, magnitude);
+        if let Some(e) = self.events.last_mut()
+            && e.kind == VisualKind::Custom
+            && e.effect == 0
+        {
+            e.effect = effect;
         }
     }
 

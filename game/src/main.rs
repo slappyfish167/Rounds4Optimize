@@ -15,7 +15,9 @@
 //! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/S tap = parry / hold = block, Shift/E ability, F3 overlay, T theme,
 //! F4 quality preset, F5 reduced shake/flash mode, F6-F9 toggle decals/lights/distortion/particles, Esc quit.
 
+mod editor;
 mod hud;
+mod mods;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -55,6 +57,16 @@ struct Args {
     cards: [Vec<String>; 2],
     /// Arena law active from the start.
     law: Option<ss_sim::laws::Law>,
+    /// Mod roots (default: ./mods if present).
+    mods: Vec<std::path::PathBuf>,
+    no_mods: bool,
+    /// Map by name (built-in Foundry or a mod map).
+    map: Option<String>,
+    /// Dev mode: hot-reload mods when their files change.
+    dev: bool,
+    /// In-game VFX editor.
+    vfx_editor: bool,
+    vfx_out: std::path::PathBuf,
     particles: Option<u32>,
     legacy_flashes: bool,
     reduced: bool,
@@ -77,6 +89,12 @@ fn parse_args() -> Args {
         until: None,
         cards: [Vec::new(), Vec::new()],
         law: None,
+        mods: Vec::new(),
+        no_mods: false,
+        map: None,
+        dev: false,
+        vfx_editor: false,
+        vfx_out: std::path::PathBuf::from("vfx_editor_out.ron"),
         particles: None,
         legacy_flashes: false,
         reduced: false,
@@ -103,6 +121,15 @@ fn parse_args() -> Args {
                 None => eprintln!("--quality expects low|medium|high|insane"),
             },
             "--until" => a.until = it.next(),
+            "--mods" => a.mods.extend(it.next().map(std::path::PathBuf::from)),
+            "--no-mods" => a.no_mods = true,
+            "--map" => a.map = it.next(),
+            "--dev" => a.dev = true,
+            "--vfx-editor" => {
+                a.vfx_editor = true;
+                a.dev = true;
+            }
+            "--vfx-out" => a.vfx_out = it.next().map(std::path::PathBuf::from).unwrap_or(a.vfx_out),
             "--cards0" | "--cards1" => {
                 let k = (arg == "--cards1") as usize;
                 a.cards[k] = it.next().map(|v| v.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default();
@@ -146,13 +173,38 @@ fn parse_args() -> Args {
     a
 }
 
-fn make_world(args: &Args) -> World {
+fn load_mods(args: &Args) -> mods::ModRuntime {
+    if args.no_mods {
+        return mods::ModRuntime::none();
+    }
+    let roots = if args.mods.is_empty() {
+        let d = std::path::PathBuf::from("mods");
+        if d.is_dir() { vec![d] } else { Vec::new() }
+    } else {
+        args.mods.clone()
+    };
+    let m = mods::ModRuntime::load(roots);
+    m.print();
+    m
+}
+
+fn make_world(args: &Args, mods: &mut mods::ModRuntime) -> World {
+    let map = match &args.map {
+        Some(name) => mods.map_named(name).unwrap_or_else(|| {
+            eprintln!("unknown map {name:?}; available: {}", mods.map_names().join(", "));
+            ss_sim::map::Map::foundry()
+        }),
+        None => ss_sim::map::Map::foundry(),
+    };
     let mut w = World::new(SimConfig {
         seed: args.seed,
         players: 2,
         stress: args.stress.map(|target| StressConfig { target, rate: 4_000, invulnerable: true }),
+        cards: mods.set.cards.clone(),
+        map,
         ..Default::default()
     });
+    mods.attach(&mut w);
     for (i, ids) in args.cards.iter().enumerate() {
         for id in ids {
             match w.cards.index_of(id) {
@@ -227,6 +279,11 @@ struct Game {
     /// Scratch for the flash system's event view (wall impacts are handled by VFX particles).
     flash_events: Vec<VisualEvent>,
     legacy_flashes: bool,
+    mods: mods::ModRuntime,
+    mod_lines: Vec<String>,
+    dev: bool,
+    editor: Option<editor::Editor>,
+    shift: bool,
 }
 
 /// Feed one tick's visual events to the cosmetic systems.
@@ -254,10 +311,27 @@ impl Game {
         self.last = now;
         let ticks = self.timestep.advance(dt);
         let human = !self.bot_controlled();
+        // Dev mode: hot-reload mods when their files change.
+        if self.dev && self.mods.changed() {
+            self.mods.reload(&mut self.world, &mut self.renderer, &self.gpu.device, &self.gpu.queue);
+            self.mod_lines = self.mods.lines();
+            if let Some(ed) = self.editor.as_mut() {
+                ed.refresh(&self.renderer);
+            }
+            self.perf.toast(format!("MODS RELOADED ({} problem(s))", self.mods.problems.len()));
+        }
+        let editing = self.editor.is_some();
         let t0 = Instant::now();
         for _ in 0..ticks {
-            let p0 = if human { self.local.to_input(&self.world, &self.renderer) } else { self.bots[0].think(&self.world, 0) };
-            let p1 = self.bots[1].think(&self.world, 1);
+            let idle = PlayerInput::default();
+            let p0 = if editing {
+                idle
+            } else if human {
+                self.local.to_input(&self.world, &self.renderer)
+            } else {
+                self.bots[0].think(&self.world, 0)
+            };
+            let p1 = if editing { idle } else { self.bots[1].think(&self.world, 1) };
             self.world.step(&[p0, p1]);
             feed_visuals(&mut self.visuals, &mut self.renderer, &mut self.flash_events, self.legacy_flashes, self.world.visuals.as_slice());
             self.world.visuals.clear();
@@ -273,6 +347,9 @@ impl Game {
             self.arch_version = self.world.archetype_version;
             self.renderer.refresh_palette(&self.gpu.queue, &self.world);
         }
+        if let Some(ed) = self.editor.as_mut() {
+            ed.update(&mut self.renderer, dt as f32, self.world.map.size * 0.5);
+        }
         let alpha = self.timestep.alpha();
         hud::build(
             &mut self.renderer,
@@ -283,8 +360,12 @@ impl Game {
             alpha,
             self.show_perf,
             &self.adapter,
+            &self.mod_lines,
             &mut self.line,
         );
+        if let Some(ed) = self.editor.as_mut() {
+            ed.draw(&mut self.renderer, &mut self.line);
+        }
         let frame = match self.surface.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -331,10 +412,15 @@ impl ApplicationHandler for App {
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface))).expect("gpu");
         let size = window.inner_size();
         let surface = WindowSurface::configure(&gpu, surface, size.width, size.height, self.args.vsync).expect("configure surface");
-        let world = make_world(&self.args);
+        let mut mods = load_mods(&self.args);
+        let world = make_world(&self.args, &mut mods);
         let mut renderer =
             Renderer::new_with_quality(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world, self.args.quality);
         renderer.set_theme(&gpu.queue, &world, self.args.theme);
+        mods.apply_renderer(&mut renderer, &gpu.device, &gpu.queue, &world);
+        for p in &mods.problems {
+            eprintln!("mod problem: {p}");
+        }
         renderer.vfx.set_reduced(self.args.reduced);
         renderer.vfx.set_soak(self.args.particles);
         for k in &self.args.vfx_off {
@@ -366,7 +452,18 @@ impl ApplicationHandler for App {
             adapter,
             flash_events: Vec::with_capacity(4096),
             legacy_flashes: self.args.legacy_flashes,
+            mod_lines: mods.lines(),
+            mods,
+            dev: self.args.dev,
+            editor: None,
+            shift: false,
         });
+        if self.args.vfx_editor
+            && let Some(g) = self.game.as_mut()
+        {
+            g.editor = Some(editor::Editor::new(&g.renderer, self.args.vfx_out.clone()));
+            g.show_perf = false;
+        }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -406,8 +503,16 @@ impl ApplicationHandler for App {
                     _ => {}
                 }
             }
+            WindowEvent::ModifiersChanged(m) => g.shift = m.state().shift_key(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
+                if let (Some(ed), PhysicalKey::Code(code)) = (g.editor.as_mut(), event.physical_key)
+                    && down
+                    && !matches!(code, KeyCode::Escape | KeyCode::F3 | KeyCode::F4 | KeyCode::F5)
+                {
+                    ed.key(&mut g.renderer, &g.gpu.queue, code, g.shift);
+                    return;
+                }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
                         KeyCode::KeyA | KeyCode::ArrowLeft => g.local.left = down,
@@ -466,9 +571,16 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let gpu = pollster::block_on(Gpu::new(instance, None))?;
     let (w, h) = args.size;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut world = make_world(args);
+    let mut mods = load_mods(args);
+    let mut world = make_world(args, &mut mods);
     let mut renderer = Renderer::new_with_quality(&gpu.device, &gpu.queue, format, w, h, &world, args.quality);
     renderer.set_theme(&gpu.queue, &world, args.theme);
+    mods.apply_renderer(&mut renderer, &gpu.device, &gpu.queue, &world);
+    println!("bullet styles: {}, custom vfx: {}", renderer.bullet_style_count(), renderer.vfx.custom_effects().count());
+    for p in &mods.problems {
+        eprintln!("mod problem: {p}");
+    }
+    let mod_lines = mods.lines();
     renderer.vfx.set_reduced(args.reduced);
     renderer.vfx.set_soak(args.particles);
     for k in &args.vfx_off {
@@ -507,7 +619,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
                      copy: bool|
      -> Result<f32, Box<dyn std::error::Error>> {
         renderer.refresh_palette(&gpu.queue, world);
-        hud::build(renderer, world, perf, &mut menu, 1.0 / 60.0, alpha, args.stress.is_some(), &adapter, &mut line);
+        hud::build(renderer, world, perf, &mut menu, 1.0 / 60.0, alpha, args.stress.is_some(), &adapter, &mod_lines, &mut line);
         let tr = Instant::now();
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.render(&gpu.device, &gpu.queue, &mut enc, &capture.view, world, visuals, alpha);

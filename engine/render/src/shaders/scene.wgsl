@@ -218,6 +218,8 @@ struct ProjOut {
     @location(2) glow: f32,
     // x = capsule half-length (radii), y = flame length (radii), z = flicker seed
     @location(3) shape: vec3<f32>,
+    // Mod bullet style slot (0 = built-in look).
+    @location(4) @interpolate(flat) style: u32,
 };
 
 const HALO: f32 = 2.6;
@@ -259,11 +261,20 @@ fn vs_projectile(@builtin(vertex_index) vi: u32, inst: ProjIn) -> ProjOut {
     o.color = P.owner[owner].rgb;
     o.glow = P.arch[arch].y;
     o.shape = vec3<f32>(e, fl, hash21(inst.prev * 3.7 + inst.vel));
+    o.style = u32(P.arch[arch].w + 0.5);
     return o;
 }
 
 @fragment
 fn fs_projectile(i: ProjOut) -> @location(0) vec4<f32> {
+    if (i.style > 0u) {
+        // Mod bullet style (validated snippet, see mod_shaders.rs).
+        if (length(i.uv) > halo_extent() + 2.0) {
+            discard;
+        }
+        let c = dispatch_style(i.style, i.uv, i.color, i.glow, G.t.x, i.shape.z);
+        return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(64.0)) * mix(0.4, 1.0, G.t.w), 0.0);
+    }
     let e = i.shape.x;
     let fl = i.shape.y;
     let ext = halo_extent();

@@ -1,0 +1,12 @@
+[package]
+name = "ss_mod_api"
+version = "1.0.0"
+edition.workspace = true
+description = "Stackshot mod ABI: shared record layouts for the engine host and WASM mods, plus a tiny guest SDK."
+
+[dependencies]
+bytemuck = { workspace = true }
+
+[features]
+# Enable in mod crates compiled to wasm32: exports, host imports, `export_mod!`.
+guest = []

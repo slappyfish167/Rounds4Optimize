@@ -65,7 +65,7 @@ impl Rig {
 }
 
 fn ev(id: u64, kind: VisualKind, mag: f32) -> VisualEvent {
-    VisualEvent { kind, owner: 1, pos: Vec2::new(15.0, 8.0), dir: Vec2::X, magnitude: mag, id }
+    VisualEvent { kind, owner: 1, pos: Vec2::new(15.0, 8.0), dir: Vec2::X, magnitude: mag, id, effect: 0 }
 }
 
 #[test]

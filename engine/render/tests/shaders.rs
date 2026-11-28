@@ -9,7 +9,14 @@ fn validate(name: &str, src: &str) {
 
 #[test]
 fn scene_shader_is_valid() {
-    validate("scene", concat!(include_str!("../src/shaders/common.wgsl"), include_str!("../src/shaders/scene.wgsl")));
+    validate(
+        "scene",
+        concat!(
+            include_str!("../src/shaders/common.wgsl"),
+            include_str!("../src/shaders/styles_default.wgsl"),
+            include_str!("../src/shaders/scene.wgsl")
+        ),
+    );
 }
 
 #[test]

@@ -44,7 +44,7 @@ pub struct MapError(pub String);
 
 #[derive(Clone, Debug)]
 pub struct Map {
-    pub name: &'static str,
+    pub name: String,
     pub size: Vec2,
     pub rects: Vec<Rect>,
     pub spawns: Vec<Vec2>,
@@ -55,7 +55,26 @@ pub struct Map {
 }
 
 impl Map {
-    pub fn new(name: &'static str, size: Vec2, rects: Vec<Rect>, spawns: Vec<Vec2>) -> Result<Self, MapError> {
+    pub fn new(name: impl Into<String>, size: Vec2, rects: Vec<Rect>, spawns: Vec<Vec2>) -> Result<Self, MapError> {
+        let name = name.into();
+        let mut spawns = spawns;
+        if !(10.0..=200.0).contains(&size.x) || !(8.0..=120.0).contains(&size.y) {
+            return Err(MapError(format!("map size {size:?} out of range (10..200 x 8..120 m)")));
+        }
+        if spawns.is_empty() {
+            return Err(MapError("map needs at least one spawn point".into()));
+        }
+        for (i, sp) in spawns.iter().enumerate() {
+            let inside_bounds = sp.x > 0.5 && sp.y > 0.5 && sp.x < size.x - 0.5 && sp.y < size.y - 0.5;
+            if !inside_bounds || rects.iter().any(|r| r.overlaps_aabb(*sp, crate::player::PLAYER_HALF)) {
+                return Err(MapError(format!("spawn {i} at {sp:?} is outside the map or inside a solid")));
+            }
+        }
+        // Up to 4 players: repeat spawn points cyclically if fewer are given.
+        let given = spawns.len();
+        while spawns.len() < 4 {
+            spawns.push(spawns[spawns.len() % given]);
+        }
         if rects.len() > u16::MAX as usize {
             return Err(MapError("too many rects".into()));
         }

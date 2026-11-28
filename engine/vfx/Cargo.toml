@@ -8,6 +8,9 @@ ss_sim.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true
+serde.workspace = true
+ron.workspace = true
+ss_mod_api.workspace = true
 
 [features]
 # Test/diagnostic only: lets tests read the pool counters back. The game never enables this.
