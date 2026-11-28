@@ -16,3 +16,8 @@ fn scene_shader_is_valid() {
 fn post_shader_is_valid() {
     validate("post", concat!(include_str!("../src/shaders/common.wgsl"), include_str!("../src/shaders/post.wgsl")));
 }
+
+#[test]
+fn extras_shader_is_valid() {
+    validate("extras", concat!(include_str!("../src/shaders/common.wgsl"), include_str!("../src/shaders/extras.wgsl")));
+}

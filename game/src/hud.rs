@@ -1,11 +1,18 @@
-//! HUD + perf overlay text, built into the renderer's reusable text batch.
+//! HUD, perf overlay, card-pick and law-vote screens. Text goes into the
+//! renderer's text batch; shapes (cards, panels, the picker's blob) into its
+//! UI batch. Layout is in pixels, scaled by `u = height / 540`.
 
 use std::fmt::Write;
 
+use glam::Vec2;
 use ss_render::Renderer;
 use ss_render::color::{Style, hex};
+use ss_render::text::TextBatch;
+use ss_render::ui::{XInst, uik};
 use ss_sim::World;
-use ss_sim::world::RoundPhase;
+use ss_sim::cards::{Card, CardKind, Rarity};
+use ss_sim::laws::Law;
+use ss_sim::world::{PICK_REVEAL, RoundPhase, VOTE_REVEAL, VOTE_TIME};
 
 /// Rolling frame statistics (CPU side).
 #[derive(Default)]
@@ -51,42 +58,383 @@ impl PerfStats {
     }
 }
 
-pub fn build(r: &mut Renderer, world: &World, perf: &PerfStats, show_perf: bool, adapter: &str, line: &mut String) {
-    let (w, h) = r.size();
-    let ui = (h as f32 / 540.0).max(1.0).round();
-    r.text.clear();
+/// Cosmetic menu animation state (hover easing).
+#[derive(Default)]
+pub struct MenuAnim {
+    hover: [f32; 4],
+}
 
-    // Scores.
-    let pink = hex(Style::OWNERS[0]);
-    let cyan = hex(Style::OWNERS[1]);
-    if world.players.len() >= 2 {
-        let s0 = world.players[0].score;
-        let s1 = world.players[1].score;
-        line.clear();
-        let _ = write!(line, "ROUND {}", world.round);
-        let rw = ss_render::text::TextBatch::width(line, ui);
-        r.text.draw(w as f32 * 0.5 - rw * 0.5, 8.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], line);
-        line.clear();
-        let _ = write!(line, "{s0}");
-        r.text.draw(w as f32 * 0.5 - 40.0 * ui, 20.0 * ui, ui * 2.0, pink, line);
-        line.clear();
-        let _ = write!(line, "{s1}");
-        r.text.draw(w as f32 * 0.5 + 24.0 * ui, 20.0 * ui, ui * 2.0, cyan, line);
+impl MenuAnim {
+    fn ease(&mut self, cursor: Option<u8>, dt: f32) {
+        let k = 1.0 - (-dt * 14.0).exp();
+        for (i, h) in self.hover.iter_mut().enumerate() {
+            let target = if cursor == Some(i as u8) { 1.0 } else { 0.0 };
+            *h += (target - *h) * k;
+        }
     }
-    if let RoundPhase::Ending { winner, .. } = world.phase {
-        let (msg, col) = match winner {
-            Some(0) => ("PINK TAKES THE ROUND", pink),
-            Some(1) => ("CYAN TAKES THE ROUND", cyan),
-            Some(_) => ("ROUND OVER", [1.0; 4]),
-            None => ("DRAW", [1.0; 4]),
+}
+
+const NAMES: [&str; 4] = ["PINK", "CYAN", "LIME", "AMBER"];
+
+fn owner(i: usize) -> [f32; 4] {
+    hex(Style::OWNERS[i & 3])
+}
+
+fn parse_hex(s: &str) -> [f32; 4] {
+    u32::from_str_radix(s.trim_start_matches('#'), 16).map(hex).unwrap_or([0.7, 0.7, 0.8, 1.0])
+}
+
+fn wrap(text: &str, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if !cur.is_empty() && cur.len() + 1 + word.len() > max {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn law_icon(l: Law) -> f32 {
+    match l {
+        Law::LowGravity => 8.0,
+        Law::RicochetArena => 1.0,
+        Law::BulletTime => 9.0,
+        Law::GlassWorld => 4.0,
+        Law::HyperCooldowns => 3.0,
+        Law::ClosingRing => 12.0,
+        Law::BountyOnLeader => 10.0,
+        Law::VolatileMap => 2.0,
+    }
+}
+
+fn law_color(l: Law) -> [f32; 4] {
+    hex(match l {
+        Law::LowGravity => 0x9FE8FF,
+        Law::RicochetArena => 0x3DF5FF,
+        Law::BulletTime => 0xA8B4FF,
+        Law::GlassWorld => 0xE6E9F5,
+        Law::HyperCooldowns => 0xFFE13D,
+        Law::ClosingRing => 0xFF3D5A,
+        Law::BountyOnLeader => 0xFFB23D,
+        Law::VolatileMap => 0xFF7A3D,
+    })
+}
+
+/// What a card slot shows.
+struct Face<'a> {
+    name: &'a str,
+    tag: &'a str,
+    lines: Vec<(String, i8)>,
+    flavour: &'a str,
+    color: [f32; 4],
+    icon: f32,
+    rarity: f32,
+    kind: f32,
+}
+
+fn card_face(c: &Card) -> Face<'_> {
+    let (tag, kind) = match c.kind {
+        CardKind::Generic => (
+            match c.rarity {
+                Rarity::Common => "",
+                Rarity::Uncommon => "UNCOMMON",
+                Rarity::Rare => "RARE",
+            },
+            0.0,
+        ),
+        CardKind::BaseAbility(_) => ("ABILITY", 1.0),
+        CardKind::AbilityModifier(_) => ("ABILITY MOD", 2.0),
+    };
+    let lines = c.lines();
+    Face {
+        name: &c.name,
+        tag,
+        lines,
+        flavour: &c.text,
+        color: parse_hex(&c.visuals.color),
+        icon: c.visuals.icon as u8 as f32,
+        rarity: c.rarity as u8 as f32,
+        kind,
+    }
+}
+
+fn law_face(l: Law) -> Face<'static> {
+    Face {
+        name: l.name(),
+        tag: "ARENA LAW",
+        lines: vec![(l.lines().join(" "), 0)],
+        flavour: "Active for 2 rounds.",
+        color: law_color(l),
+        icon: law_icon(l),
+        rarity: 2.0,
+        kind: 3.0,
+    }
+}
+
+/// Draw one card (shape + text). `t` = seconds since the menu opened.
+#[allow(clippy::too_many_arguments)]
+fn draw_card(r: &mut Renderer, face: &Face, center: Vec2, u: f32, flip: f32, hover: f32, chosen: f32, alpha: f32, seed: f32) {
+    let half = Vec2::new(100.0 * u, 128.0 * u);
+    let lift = hover * 12.0 * u + chosen * 26.0 * u;
+    let c = center - Vec2::new(0.0, lift);
+    let scale = 1.0 + hover * 0.04 + chosen * 0.06;
+    let half = half * scale;
+    r.extras.ui.push(XInst {
+        a: [c.x, c.y, half.x, half.y],
+        b: [face.color[0], face.color[1], face.color[2], alpha],
+        c: [uik::CARD, flip, hover, face.icon],
+        d: [face.rarity, seed, chosen, face.kind],
+    });
+    // Text only on the front face, fading in after the flip.
+    let ta = ((flip - 0.6) / 0.3).clamp(0.0, 1.0) * alpha;
+    if ta <= 0.01 {
+        return;
+    }
+    let big = (u.round()).max(1.0);
+    let small = u.round().max(1.0);
+    let big = big.max(small);
+    let top = c.y - half.y;
+    let inner = half.x * 2.0 - 14.0 * u;
+    if !face.tag.is_empty() {
+        let tw = TextBatch::width(face.tag, small);
+        r.text.draw(c.x - tw * 0.5, top + 7.0 * u, small, [1.0, 0.95, 0.75, ta], face.tag);
+    }
+    // Title: one line at full size, else two wrapped lines, else shrink.
+    let title_lines = if TextBatch::width(face.name, big) <= inner {
+        vec![face.name.to_string()]
+    } else {
+        let w = wrap(face.name, (inner / (8.0 * big)).floor().max(4.0) as usize);
+        if w.len() <= 2 { w } else { vec![face.name.to_string()] }
+    };
+    let mut ts = big;
+    while ts > 1.0 && title_lines.iter().any(|l| TextBatch::width(l, ts) > inner) {
+        ts -= 1.0;
+    }
+    for (k, l) in title_lines.iter().enumerate() {
+        let nw = TextBatch::width(l, ts);
+        r.text.draw(c.x - nw * 0.5, top + 19.0 * u + k as f32 * 10.0 * ts, ts, [1.0, 1.0, 1.0, ta], l);
+    }
+    let max_chars = (inner / (8.0 * small)).floor().max(8.0) as usize;
+    let mut y = c.y + 10.0 * u;
+    let line_h = 10.0 * small;
+    for (txt, pol) in &face.lines {
+        let col = match pol {
+            1 => [0.45, 1.0, 0.55, ta],
+            -1 => [1.0, 0.42, 0.42, ta],
+            _ => [0.92, 0.92, 1.0, ta],
         };
-        let s = ui * 3.0;
-        let mw = ss_render::text::TextBatch::width(msg, s);
-        r.text.draw(w as f32 * 0.5 - mw * 0.5, h as f32 * 0.32, s, col, msg);
+        for l in wrap(txt, max_chars) {
+            if y > c.y + half.y - line_h {
+                break;
+            }
+            r.text.draw(c.x - half.x + 7.0 * u, y, small, col, &l);
+            y += line_h;
+        }
+    }
+    y += line_h * 0.4;
+    for l in wrap(face.flavour, max_chars) {
+        if y > c.y + half.y - line_h {
+            break;
+        }
+        r.text.draw(c.x - half.x + 7.0 * u, y, small, [0.62, 0.64, 0.74, ta], &l);
+        y += line_h;
+    }
+}
+
+fn centered(r: &mut Renderer, y: f32, scale: f32, color: [f32; 4], text: &str) {
+    let (w, _) = r.size();
+    let tw = TextBatch::width(text, scale);
+    r.text.draw(w as f32 * 0.5 - tw * 0.5, y, scale, color, text);
+}
+
+fn backdrop(r: &mut Renderer, a: f32) {
+    let (w, h) = r.size();
+    let (w, h) = (w as f32, h as f32);
+    r.extras.ui.push(XInst {
+        a: [w * 0.5, h * 0.5, w * 0.5, h * 0.5],
+        b: [0.01, 0.012, 0.03, a],
+        c: [uik::BACKDROP, 0.0, 0.0, 0.0],
+        d: [0.0; 4],
+    });
+}
+
+fn slot_x(i: usize, n: usize, w: f32, u: f32) -> f32 {
+    let gap = 222.0 * u;
+    w * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * gap
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build(
+    r: &mut Renderer,
+    world: &World,
+    perf: &PerfStats,
+    menu: &mut MenuAnim,
+    dt: f32,
+    alpha: f32,
+    show_perf: bool,
+    adapter: &str,
+    line: &mut String,
+) {
+    let (w, h) = r.size();
+    let (wf, hf) = (w as f32, h as f32);
+    let ui = (hf / 540.0).max(1.0).round();
+    let u = (hf / 540.0).max(0.6);
+    r.text.clear();
+    r.extras.ui.clear();
+
+    // Scores, round, active law.
+    if world.players.len() >= 2 {
+        line.clear();
+        let _ = write!(line, "ROUND {}   FIRST TO {}", world.round, world.rounds_to_win);
+        let rw = TextBatch::width(line, ui);
+        r.text.draw(wf * 0.5 - rw * 0.5, 8.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], line);
+        let n = world.players.len();
+        for (i, p) in world.players.iter().enumerate() {
+            line.clear();
+            let _ = write!(line, "{}", p.score);
+            let x = wf * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * 64.0 * ui - 8.0 * ui;
+            r.text.draw(x, 20.0 * ui, ui * 2.0, owner(i), line);
+        }
+    }
+    if let Some(law) = world.law {
+        line.clear();
+        let _ = write!(line, "LAW: {}  ({} rd)", law.name().to_uppercase(), world.law_rounds_left);
+        let lw = TextBatch::width(line, ui);
+        r.extras.ui.panel(
+            Vec2::new(12.0 * ui + lw * 0.5 + 6.0 * ui, 14.0 * ui),
+            Vec2::new(lw * 0.5 + 8.0 * ui, 8.0 * ui),
+            [0.03, 0.035, 0.06, 0.8],
+            law_color(law),
+        );
+        r.text.draw(18.0 * ui, 10.0 * ui, ui, law_color(law), line);
+    }
+    let overflow = world.stats.overflow();
+    if overflow > 0 {
+        line.clear();
+        let _ = write!(line, "CHAOS OVERFLOW x{overflow}");
+        let ow = TextBatch::width(line, ui);
+        r.text.draw(wf - ow - 12.0 * ui, 10.0 * ui, ui, [1.0, 0.6, 0.2, 1.0], line);
+    }
+
+    match world.phase {
+        RoundPhase::Ending { winner, .. } => {
+            let (msg, col) = match winner {
+                Some(i) => (format!("{} TAKES THE ROUND", NAMES[i as usize & 3]), owner(i as usize)),
+                None => ("DRAW".to_string(), [1.0; 4]),
+            };
+            centered(r, hf * 0.3, ui * 3.0, col, &msg);
+            menu.ease(None, dt);
+        }
+        RoundPhase::Picking(ps) => {
+            backdrop(r, 0.72);
+            let picker = ps.picker as usize;
+            let t = (ps.ticks as f32 + alpha) / 120.0;
+            menu.ease(if ps.chosen.is_none() { Some(ps.cursor) } else { ps.chosen }, dt);
+            let n = ps.n_offers as usize;
+            let reveal = ps.chosen.map(|_| (ps.chosen_ticks as f32 / PICK_REVEAL as f32).clamp(0.0, 1.0)).unwrap_or(0.0);
+            // Big blob peeking from the bottom, looking at the highlighted card.
+            let look_x = (slot_x(ps.cursor as usize, n, wf, u) - wf * 0.5) / (wf * 0.5);
+            let col = owner(picker);
+            let br = 120.0 * u;
+            r.extras.ui.push(XInst {
+                a: [wf * 0.5, hf + br * 0.35, br, br],
+                b: col,
+                c: [uik::BLOB, look_x * 1.4, 0.9, ((t * 0.9).fract() > 0.96) as u8 as f32],
+                d: [0.0; 4],
+            });
+            for i in 0..n {
+                let Some(card) = world.cards.get(ps.offers[i]) else { continue };
+                let face = card_face(card);
+                let flip = ((t - 0.12 * i as f32) / 0.35).clamp(0.0, 1.0);
+                let is_chosen = ps.chosen == Some(i as u8);
+                let fade = if ps.chosen.is_some() && !is_chosen { 1.0 - reveal } else { 1.0 };
+                let chosen = if is_chosen { reveal.clamp(0.2, 1.0) } else { 0.0 };
+                let cy = hf * 0.47 + if ps.chosen.is_some() && !is_chosen { reveal * 40.0 * u } else { 0.0 };
+                draw_card(
+                    r,
+                    &face,
+                    Vec2::new(slot_x(i, n, wf, u), cy),
+                    u,
+                    flip,
+                    menu.hover[i],
+                    chosen,
+                    fade,
+                    i as f32 * 0.37 + ps.offers[i] as f32 * 0.11,
+                );
+            }
+            line.clear();
+            let _ = write!(line, "{} PICKS A CARD", NAMES[picker & 3]);
+            centered(r, 40.0 * ui, ui * 2.0, col, line);
+            if n == 4 {
+                centered(r, 62.0 * ui, ui, [1.0, 0.85, 0.4, 1.0], "UNDERDOG: 4 CHOICES");
+            }
+            centered(r, 72.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], "A/D choose    SPACE / CLICK take");
+        }
+        RoundPhase::Voting(vs) => {
+            backdrop(r, 0.72);
+            let t = (vs.ticks as f32 + alpha) / 120.0;
+            let n = vs.options.len();
+            let reveal = vs.result.map(|_| (vs.result_ticks as f32 / VOTE_REVEAL as f32).clamp(0.0, 1.0)).unwrap_or(0.0);
+            menu.ease(vs.result.or(Some(vs.cursors[0])), dt);
+            for (i, &o) in vs.options.iter().enumerate() {
+                let law = Law::ALL[o as usize];
+                let face = law_face(law);
+                let flip = ((t - 0.12 * i as f32) / 0.35).clamp(0.0, 1.0);
+                let won = vs.result == Some(i as u8);
+                let fade = if vs.result.is_some() && !won { 1.0 - reveal * 0.8 } else { 1.0 };
+                let chosen = if won { reveal.max(0.2) } else { 0.0 };
+                let x = slot_x(i, n, wf, u);
+                draw_card(r, &face, Vec2::new(x, hf * 0.47), u, flip, menu.hover[i], chosen, fade, i as f32 * 0.5 + 3.0);
+                // Vote markers under the card: filled = voted, hollow = still choosing.
+                for p in 0..world.players.len().min(4) {
+                    let voted = vs.votes[p] == i as u8;
+                    let hovering = vs.votes[p] == u8::MAX && vs.cursors[p] == i as u8;
+                    if voted || hovering {
+                        let mx = x + (p as f32 - (world.players.len() as f32 - 1.0) * 0.5) * 22.0 * u;
+                        r.extras.ui.push(XInst {
+                            a: [mx, hf * 0.47 + 150.0 * u, 7.0 * u, 7.0 * u],
+                            b: owner(p),
+                            c: [uik::MARKER, voted as u8 as f32, 0.0, 0.0],
+                            d: [0.0; 4],
+                        });
+                    }
+                }
+            }
+            centered(r, 40.0 * ui, ui * 2.0, [1.0, 0.75, 0.55, 1.0], "VOTE THE NEXT ARENA LAW");
+            line.clear();
+            let left = VOTE_TIME.saturating_sub(vs.ticks) / 120;
+            let _ = write!(line, "{left}s    ties go to the trailing player    A/D + SPACE");
+            centered(r, 62.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], line);
+        }
+        RoundPhase::MatchOver { winner, .. } => {
+            backdrop(r, 0.6);
+            let col = owner(winner as usize);
+            line.clear();
+            let _ = write!(line, "{} WINS THE MATCH", NAMES[winner as usize & 3]);
+            centered(r, hf * 0.36, ui * 3.0, col, line);
+            line.clear();
+            for (i, p) in world.players.iter().enumerate() {
+                if i > 0 {
+                    line.push_str("  -  ");
+                }
+                let _ = write!(line, "{}", p.score);
+            }
+            centered(r, hf * 0.36 + 34.0 * ui, ui * 2.0, [0.9, 0.92, 1.0, 1.0], line);
+            menu.ease(None, dt);
+        }
+        RoundPhase::Fighting => menu.ease(None, dt),
     }
 
     if perf.toast_t > 0.0 {
-        r.text.draw(10.0 * ui, 10.0 * ui, ui * 1.5, [1.0, 0.95, 0.6, 1.0], &perf.toast);
+        r.text.draw(10.0 * ui, 30.0 * ui, ui * 1.5, [1.0, 0.95, 0.6, 1.0], &perf.toast);
     }
     if !show_perf {
         return;
@@ -94,7 +442,7 @@ pub fn build(r: &mut Renderer, world: &World, perf: &PerfStats, show_perf: bool,
     let st = r.stats;
     let ws = world.stats;
     line.clear();
-    let _ = writeln!(line, "STACKSHOT  M3   [F3] overlay  [F4] quality [F5] reduced [F6-9] toggles");
+    let _ = writeln!(line, "STACKSHOT  M4   [F3] overlay  [F4] quality [F5] reduced [F6-9] toggles");
     let _ = writeln!(line, "{adapter}");
     let _ = writeln!(line, "fps {:>6.1}   frame {:>6.2} ms", perf.fps, perf.frame_ms);
     let _ = writeln!(line, "sim {:>6.3} ms/tick  x{} ticks", perf.sim_ms, perf.sim_ticks);
@@ -109,10 +457,21 @@ pub fn build(r: &mut Renderer, world: &World, perf: &PerfStats, show_perf: bool,
     let pool = &world.projectiles;
     let _ =
         writeln!(line, "projectiles {:>7} / {}  ({:.1}%)", pool.len(), pool.capacity(), pool.len() as f32 * 100.0 / pool.capacity() as f32);
-    let _ = writeln!(line, "spawned {:>5} despawned {:>5} overflow {}", ws.spawned, ws.despawned, ws.spawn_overflow);
-    let _ = writeln!(line, "events/tick {:>5} / {}  bounces {:>5} hits {:>3}", ws.events, world.events.capacity(), ws.bounces, ws.hits);
-    let _ = writeln!(line, "flashes {:>5}  draws {:>2}  upload {:>6} KB", st.flashes, st.draw_calls, st.upload_bytes / 1024);
-    // VFX (M3): preset, budget scaler, particle estimate (CPU model, no GPU readback), juice.
+    let _ = writeln!(line, "spawned {:>5} despawned {:>5} overflow {} merged {}", ws.spawned, ws.despawned, ws.spawn_overflow, ws.merged);
+    let _ = writeln!(
+        line,
+        "events {:>5}  triggers {:>4}  deferred {} dropped {} depth-capped {}",
+        ws.events, ws.triggers, ws.deferred, ws.event_overflow, ws.depth_capped
+    );
+    let _ = writeln!(line, "bounces {:>5} hits {:>3} parries {} blocks {}", ws.bounces, ws.hits, ws.parries, ws.blocks);
+    let _ = writeln!(
+        line,
+        "flashes {:>5}  draws {:>2}  upload {:>6} KB  entities {}",
+        st.flashes,
+        st.draw_calls,
+        st.upload_bytes / 1024,
+        r.extras.entity_count()
+    );
     let v = &r.vfx;
     let vs = v.stats;
     let _ = writeln!(
@@ -145,5 +504,5 @@ pub fn build(r: &mut Renderer, world: &World, perf: &PerfStats, show_perf: bool,
         vs.events_dropped
     );
     let nlines = line.lines().count() as f32;
-    r.text.draw(10.0, h as f32 - (nlines * 10.0 + 1.0) * ui - 10.0, ui, [0.85, 0.9, 1.0, 1.0], line);
+    r.text.draw(10.0, hf - (nlines * 10.0 + 1.0) * ui - 10.0, ui, [0.85, 0.9, 1.0, 1.0], line);
 }

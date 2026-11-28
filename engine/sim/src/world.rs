@@ -1869,8 +1869,11 @@ impl World {
                 tied[0]
             } else {
                 // Tie: the trailing player's vote wins; otherwise random among the tied.
+                // Nobody trails when every score is equal: fall back to random.
                 let min_score = self.players.iter().map(|p| p.score).min().unwrap_or(0);
-                let trailing_vote = (0..np).find(|&i| self.players[i].score == min_score && tied.contains(&(vs.votes[i] as usize)));
+                let someone_trails = self.players.iter().any(|p| p.score > min_score);
+                let trailing_vote =
+                    (0..np).find(|&i| someone_trails && self.players[i].score == min_score && tied.contains(&(vs.votes[i] as usize)));
                 match trailing_vote {
                     Some(i) => vs.votes[i] as usize,
                     None => tied[(self.rng.next_u32() as usize) % tied.len()],

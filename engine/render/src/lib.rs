@@ -10,6 +10,7 @@ pub mod gpu;
 pub mod renderer;
 pub mod text;
 pub mod timer;
+pub mod ui;
 pub mod visuals;
 
 pub use gpu::{Gpu, WindowSurface};

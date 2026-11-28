@@ -1,0 +1,300 @@
+//! World entities (decoys, turrets, fields, props, tethers, anchors, fuses, the
+//! closing ring, shield/ability pips) and screen-space UI (card pick, law vote,
+//! panels). Two instanced pipelines; instance lists are rebuilt each frame into
+//! preallocated buffers.
+
+use bytemuck::{Pod, Zeroable};
+use glam::Vec2;
+use ss_sim::entities::DeployKind;
+use ss_sim::projectile::FieldKind;
+use ss_sim::world::World;
+
+use crate::color::{Style, hex};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct XInst {
+    pub a: [f32; 4],
+    pub b: [f32; 4],
+    pub c: [f32; 4],
+    pub d: [f32; 4],
+}
+
+pub mod ent {
+    pub const DECOY: f32 = 0.0;
+    pub const TURRET: f32 = 1.0;
+    pub const ATTRACT: f32 = 2.0;
+    pub const ERASE: f32 = 3.0;
+    pub const SLOW: f32 = 4.0;
+    pub const GHOST: f32 = 5.0;
+    pub const CRATE: f32 = 6.0;
+    pub const BARREL: f32 = 7.0;
+    pub const TETHER: f32 = 8.0;
+    pub const ANCHOR: f32 = 9.0;
+    pub const FUSE: f32 = 10.0;
+    pub const RING: f32 = 11.0;
+    pub const SHIELD: f32 = 12.0;
+    pub const ABILITY: f32 = 13.0;
+    pub const FROZEN: f32 = 14.0;
+    pub const BOUNTY: f32 = 15.0;
+}
+
+pub mod uik {
+    pub const BACKDROP: f32 = 0.0;
+    pub const CARD: f32 = 1.0;
+    pub const BLOB: f32 = 2.0;
+    pub const PANEL: f32 = 3.0;
+    pub const MARKER: f32 = 4.0;
+}
+
+/// Screen-space UI instances, filled by the HUD each frame.
+pub struct UiBatch {
+    items: Vec<XInst>,
+    cap: usize,
+}
+
+impl UiBatch {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { items: Vec::with_capacity(cap), cap }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn push(&mut self, x: XInst) {
+        if self.items.len() < self.cap {
+            self.items.push(x);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[XInst] {
+        &self.items
+    }
+
+    /// Rounded panel: `center`/`half` in pixels, linear colours.
+    pub fn panel(&mut self, center: Vec2, half: Vec2, fill: [f32; 4], border: [f32; 4]) {
+        self.push(XInst { a: [center.x, center.y, half.x, half.y], b: fill, c: [uik::PANEL, 0.0, 0.0, 0.0], d: border });
+    }
+}
+
+pub struct Extras {
+    p_entity: wgpu::RenderPipeline,
+    p_ui: wgpu::RenderPipeline,
+    ent_buf: wgpu::Buffer,
+    ui_buf: wgpu::Buffer,
+    ents: Vec<XInst>,
+    pub ui: UiBatch,
+    n_ent: u32,
+    n_ui: u32,
+}
+
+const ENT_CAP: usize = 256;
+const UI_CAP: usize = 256;
+const STRIDE: u64 = std::mem::size_of::<XInst>() as u64;
+
+impl Extras {
+    pub fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, hdr: wgpu::TextureFormat, output: wgpu::TextureFormat) -> Self {
+        let src = concat!(include_str!("shaders/common.wgsl"), include_str!("shaders/extras.wgsl"));
+        let module = device
+            .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("extras"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
+        let buffers =
+            [Some(wgpu::VertexBufferLayout { array_stride: STRIDE, step_mode: wgpu::VertexStepMode::Instance, attributes: &attrs })];
+        let pipe = |label: &str, vs: &str, fs: &str, format: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers: &buffers,
+                },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let buf = |label: &str, n: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: STRIDE * n as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        Self {
+            p_entity: pipe("entities", "vs_entity", "fs_entity", hdr),
+            p_ui: pipe("ui", "vs_ui", "fs_ui", output),
+            ent_buf: buf("entities", ENT_CAP),
+            ui_buf: buf("ui", UI_CAP),
+            ents: Vec::with_capacity(ENT_CAP),
+            ui: UiBatch::with_capacity(UI_CAP),
+            n_ent: 0,
+            n_ui: 0,
+        }
+    }
+
+    fn ent(&mut self, x: XInst) {
+        if self.ents.len() < ENT_CAP {
+            self.ents.push(x);
+        }
+    }
+
+    /// Rebuild world-entity instances from the sim state.
+    pub fn build_world(&mut self, world: &World, alpha: f32) {
+        self.ents.clear();
+        let owner_col = |o: u8| {
+            let c = hex(Style::OWNERS[(o & 3) as usize]);
+            [c[0], c[1], c[2], 1.0]
+        };
+        if let Some(r) = world.ring_radius() {
+            // Full-arena quad; the fragment shader reads centre + radius from `d`.
+            let c = world.ring_center();
+            let half = world.map.size * 0.5 + Vec2::splat(1.0);
+            self.ent(XInst { a: [c.x, c.y, half.x, half.y], b: [1.0; 4], c: [ent::RING, 1.0, 0.0, 0.0], d: [c.x, c.y, r, 0.0] });
+        }
+        for f in &world.fields {
+            let kind = match f.kind {
+                FieldKind::Attract => ent::ATTRACT,
+                FieldKind::Erase => ent::ERASE,
+                FieldKind::SlowBullets => ent::SLOW,
+                FieldKind::SlowPlayers => ent::GHOST,
+            };
+            let col = if f.kind == FieldKind::SlowBullets { [0.55, 0.85, 1.0, 1.0] } else { owner_col(f.owner) };
+            let life = (f.timer / f.duration.max(1e-3)).clamp(0.0, 1.0);
+            self.ent(XInst { a: [f.pos.x, f.pos.y, f.radius, f.radius], b: col, c: [kind, life, 0.0, 0.0], d: [0.0; 4] });
+        }
+        for p in &world.props {
+            let c = p.rect.center();
+            let h = (p.rect.max - p.rect.min) * 0.5;
+            let (kind, col) = if p.barrel { (ent::BARREL, [0.85, 0.12, 0.1, 1.0]) } else { (ent::CRATE, hex(0xC08A55)) };
+            let life = (p.hp / p.max_hp).clamp(0.0, 1.0);
+            self.ent(XInst { a: [c.x, c.y, h.x, h.y], b: col, c: [kind, life, 0.0, 0.0], d: [0.0, c.x * 0.13, 0.0, 0.0] });
+        }
+        for f in &world.fuses {
+            self.ent(XInst {
+                a: [f.pos.x, f.pos.y, 0.35, 0.35],
+                b: owner_col(f.owner),
+                c: [ent::FUSE, 1.0 - (f.timer / 0.6).clamp(0.0, 1.0), 0.0, 0.0],
+                d: [0.0; 4],
+            });
+        }
+        for (k, d) in world.deployables.iter().enumerate() {
+            if !d.alive {
+                continue;
+            }
+            let r = d.radius();
+            let kind = match d.kind {
+                DeployKind::Decoy => ent::DECOY,
+                DeployKind::Turret => ent::TURRET,
+            };
+            let life = (d.hp / d.max_hp.max(1e-3)).clamp(0.0, 1.0);
+            self.ent(XInst {
+                a: [d.pos.x, d.pos.y, r, r],
+                b: owner_col(d.owner),
+                c: [kind, life, d.aim.x, d.aim.y],
+                d: [0.0, k as f32 * 0.37, 0.0, 0.0],
+            });
+        }
+        let max_score = world.players.iter().map(|p| p.score).max().unwrap_or(0);
+        let leaders = world.players.iter().filter(|p| p.score == max_score).count();
+        let bounty = world.law == Some(ss_sim::laws::Law::BountyOnLeader);
+        for p in &world.players {
+            if !p.alive {
+                continue;
+            }
+            let pos = p.prev.lerp(p.pos, alpha);
+            let col = owner_col(p.index);
+            if let Some(a) = p.grapple {
+                self.ent(XInst { a: [pos.x, pos.y, a.x, a.y], b: col, c: [ent::TETHER, 1.0, 0.0, 0.0], d: [0.035, 0.0, 0.0, 0.0] });
+            }
+            if let Some(a) = p.anchor {
+                let life = (p.anchor_timer / ss_sim::abilities::ANCHOR_WINDOW).clamp(0.0, 1.0);
+                self.ent(XInst { a: [a.x, a.y, 0.45, 0.45], b: [0.25, 1.0, 0.7, 1.0], c: [ent::ANCHOR, life, 0.0, 0.0], d: [0.0; 4] });
+            }
+            if p.shield < 0.999 || p.guarding {
+                self.ent(XInst {
+                    a: [pos.x, pos.y - 0.78, 0.6, 0.1],
+                    b: col,
+                    c: [ent::SHIELD, p.shield.clamp(0.0, 1.0), if p.guarding { 1.0 } else { 0.0 }, 0.0],
+                    d: [0.0; 4],
+                });
+            }
+            if p.ability_max > 0 {
+                let ready =
+                    if p.ability_charges > 0 { 1.0 } else { 1.0 - (p.ability_recharge / p.ability_cooldown.max(1e-3)).clamp(0.0, 1.0) };
+                self.ent(XInst {
+                    a: [pos.x - 0.75, pos.y + 1.0, 0.13, 0.13],
+                    b: col,
+                    c: [ent::ABILITY, ready, p.ability_charges as f32, p.ability_max as f32],
+                    d: [0.0; 4],
+                });
+            }
+            if p.freeze_timer > 0.0 {
+                self.ent(XInst { a: [pos.x, pos.y, 0.65, 0.65], b: [1.0; 4], c: [ent::FROZEN, 1.0, 0.0, 0.0], d: [0.0; 4] });
+            }
+            if bounty && max_score > 0 && leaders == 1 && p.score == max_score {
+                self.ent(XInst { a: [pos.x, pos.y, 0.9, 0.9], b: [1.0; 4], c: [ent::BOUNTY, 1.0, 0.0, 0.0], d: [0.0; 4] });
+            }
+        }
+    }
+
+    pub fn upload(&mut self, queue: &wgpu::Queue) {
+        self.n_ent = self.ents.len() as u32;
+        if self.n_ent > 0 {
+            queue.write_buffer(&self.ent_buf, 0, bytemuck::cast_slice(&self.ents));
+        }
+        self.n_ui = self.ui.len() as u32;
+        if self.n_ui > 0 {
+            queue.write_buffer(&self.ui_buf, 0, bytemuck::cast_slice(self.ui.as_slice()));
+        }
+    }
+
+    /// Draw world entities (scene pass, HDR). Returns draw calls.
+    pub fn draw_world(&self, rp: &mut wgpu::RenderPass<'_>) -> u32 {
+        if self.n_ent == 0 {
+            return 0;
+        }
+        rp.set_pipeline(&self.p_entity);
+        rp.set_vertex_buffer(0, self.ent_buf.slice(..self.n_ent as u64 * STRIDE));
+        rp.draw(0..6, 0..self.n_ent);
+        1
+    }
+
+    /// Draw screen-space UI (composite pass, LDR). Returns draw calls.
+    pub fn draw_ui(&self, rp: &mut wgpu::RenderPass<'_>) -> u32 {
+        if self.n_ui == 0 {
+            return 0;
+        }
+        rp.set_pipeline(&self.p_ui);
+        rp.set_vertex_buffer(0, self.ui_buf.slice(..self.n_ui as u64 * STRIDE));
+        rp.draw(0..6, 0..self.n_ui);
+        1
+    }
+
+    pub fn entity_count(&self) -> u32 {
+        self.n_ent
+    }
+}

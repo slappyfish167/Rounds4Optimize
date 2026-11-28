@@ -122,6 +122,8 @@ The HUD shows a small "CHAOS OVERFLOW ×n" tag whenever L1+ is active.
 
 *Optimization note:* the per-tick spatial hash was removed. Player hits and bot threat counts run inside the parallel integrate pass (profile showed the hash was 25–29% of the tick for 2–4 targets). The hash module remains for L2 merging, which builds it on demand.
 
+*L2 implemented in M4* (`World::merge_pass`, every 4th tick above `merge_above`).
+
 *Implemented so far (M2):* L1/L3 at the spawn site. If a shot or emitter request doesn't fit in the remaining pool room or spawn budget,
 an evenly spread subset spawns, carrying the full requested damage (`merged` records the factor). Spawn work is O(spawned), never O(requested).
 
@@ -249,6 +251,21 @@ Palette tokens: owner colours `#FF3D7F #3DF5FF #B6FF3D #FFB23D`, ink `#0A0D1A`, 
 
 **C. Void Arcade.** Near-black (`#05060A`) with a faint grid, and everything drawn as glowing vector outlines in an electric palette (violet `#9B5CFF`, cyan `#00E5FF`, magenta `#FF2BD6`, white-hot cores). Bloom, chromatic aberration and optional scanlines are pushed to the max. It's the most "crazy" looking, but the least characterful players.
 
+## 9b. Cards, abilities and laws (M4)
+
+- **Data flow**: `CardPool` (RON, sorted by id) → per-player `Loadout::compile(cards, base, law)` → gun / movement / HP /
+  per-player projectile archetype (`player_arch(i)`) / flattened `(On, Action)` triggers with a bitmask. Recompiled on picks, at round
+  start (laws, bounty standing) and by Equalizer.
+- **Events → triggers**: every sim event carries `actor`, `arch`, `dir`, `depth`. `run_triggers` walks last tick's deferred events then
+  this tick's queue by index (FIFO; actions may append). Projectile events only fire the holder's own archetype; effect damage uses
+  `EFFECT_SOURCE` and never re-triggers On-Hit. Depth ≥ `max_depth` stops a chain; exceeding `triggers_per_tick` defers whole events.
+- **Damage pipeline** (`damage_player`): intangibility → block/parry/AoE-immunity by damage kind → law multiplier → damage cap →
+  HP → Phase Anchor rewind or kill (credit: attacker, else last hitter).
+- **Targets**: integrate tests bullets against up to 8 targets (players, then decoys/turrets); effect fields (attract / erase / slow)
+  and dynamic props are applied in the same parallel pass. All entity lists are capped and preallocated.
+- **Round flow**: Fighting → Ending → Picking (losers, gated + weighted offers, underdog 4) → Voting (every 2 rounds / match point)
+  → Fighting; first to `ROUNDS_TO_WIN` → MatchOver → reset. All driven by `PlayerInput`, so it is deterministic and netcode-ready.
+
 ## 10. Top risks
 
 | Risk | Mitigation |
@@ -264,7 +281,7 @@ Palette tokens: owner colours `#FF3D7F #3DF5FF #B6FF3D #FFB23D`, ink `#0A0D1A`, 
 - [x] M1 – Core skeleton + look
 - [x] M2 – Projectiles, collision & trails (see README for measured results)
 - [x] M3 – GPU particles & juice (see README for measured results and what is unverified without a GPU)
-- [ ] M4 – Effects & cards
+- [x] M4 – Effects & cards, plus the ability slot / parry / arena-law design additions (see README)
 - [ ] M5 – Modding
 - [ ] M6 – Netcode
 - [ ] M7 – Polish

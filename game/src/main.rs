@@ -49,6 +49,12 @@ struct Args {
     theme: Theme,
     quality: Quality,
     shot_frames: usize,
+    /// Headless: stop the pre-roll when this phase is reached (pick, vote, match).
+    until: Option<String>,
+    /// Cards given to player 0 / 1 at the start (comma-separated ids).
+    cards: [Vec<String>; 2],
+    /// Arena law active from the start.
+    law: Option<ss_sim::laws::Law>,
     particles: Option<u32>,
     legacy_flashes: bool,
     reduced: bool,
@@ -68,6 +74,9 @@ fn parse_args() -> Args {
         theme: Theme::DEFAULT,
         quality: Quality::High,
         shot_frames: 24,
+        until: None,
+        cards: [Vec::new(), Vec::new()],
+        law: None,
         particles: None,
         legacy_flashes: false,
         reduced: false,
@@ -93,6 +102,18 @@ fn parse_args() -> Args {
                 Some(q) => a.quality = q,
                 None => eprintln!("--quality expects low|medium|high|insane"),
             },
+            "--until" => a.until = it.next(),
+            "--cards0" | "--cards1" => {
+                let k = (arg == "--cards1") as usize;
+                a.cards[k] = it.next().map(|v| v.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default();
+            }
+            "--law" => {
+                let name = it.next().unwrap_or_default().to_lowercase().replace(['-', '_', ' '], "");
+                a.law = ss_sim::laws::Law::ALL.iter().copied().find(|l| l.name().to_lowercase().replace(['-', ' '], "").starts_with(&name));
+                if a.law.is_none() {
+                    eprintln!("unknown law: {name}");
+                }
+            }
             "--shot-frames" => a.shot_frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.shot_frames),
             "--particles" => a.particles = it.next().and_then(|v| v.parse().ok()).or(Some(1_000_000)),
             "--legacy-flashes" => a.legacy_flashes = true,
@@ -126,12 +147,27 @@ fn parse_args() -> Args {
 }
 
 fn make_world(args: &Args) -> World {
-    World::new(SimConfig {
+    let mut w = World::new(SimConfig {
         seed: args.seed,
         players: 2,
         stress: args.stress.map(|target| StressConfig { target, rate: 4_000, invulnerable: true }),
         ..Default::default()
-    })
+    });
+    for (i, ids) in args.cards.iter().enumerate() {
+        for id in ids {
+            match w.cards.index_of(id) {
+                Some(c) => w.give_card(i, c),
+                None => eprintln!("unknown card id: {id}"),
+            }
+        }
+    }
+    if let Some(law) = args.law {
+        w.law = Some(law);
+        w.law_rounds_left = 2;
+        w.round = 0;
+        w.new_round();
+    }
+    w
 }
 
 /// Local keyboard + mouse state for player 0.
@@ -180,6 +216,8 @@ struct Game {
     timestep: FixedTimestep,
     local: LocalInput,
     perf: hud::PerfStats,
+    menu: hud::MenuAnim,
+    arch_version: u32,
     show_perf: bool,
     last: Instant,
     started: Instant,
@@ -231,7 +269,22 @@ impl Game {
         self.renderer.vfx.update(dt as f32, sample_ms);
 
         let t1 = Instant::now();
-        hud::build(&mut self.renderer, &self.world, &self.perf, self.show_perf, &self.adapter, &mut self.line);
+        if self.world.archetype_version != self.arch_version {
+            self.arch_version = self.world.archetype_version;
+            self.renderer.refresh_palette(&self.gpu.queue, &self.world);
+        }
+        let alpha = self.timestep.alpha();
+        hud::build(
+            &mut self.renderer,
+            &self.world,
+            &self.perf,
+            &mut self.menu,
+            dt as f32,
+            alpha,
+            self.show_perf,
+            &self.adapter,
+            &mut self.line,
+        );
         let frame = match self.surface.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -303,6 +356,8 @@ impl ApplicationHandler for App {
             timestep: FixedTimestep::default(),
             local: LocalInput::default(),
             perf: hud::PerfStats::default(),
+            menu: hud::MenuAnim::default(),
+            arch_version: u32::MAX,
             show_perf: self.args.stress.is_some(),
             last: Instant::now(),
             started: Instant::now(),
@@ -424,6 +479,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let mut bots = [Bot::new(args.seed ^ 1), Bot::new(args.seed ^ 2)];
     let capture = Capture::new(&gpu, w, h, format);
     let mut perf = hud::PerfStats::default();
+    let mut menu = hud::MenuAnim::default();
     perf.sim_ticks = 1;
     let mut line = String::new();
     let adapter = gpu.adapter_name();
@@ -450,7 +506,8 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
                      alpha: f32,
                      copy: bool|
      -> Result<f32, Box<dyn std::error::Error>> {
-        hud::build(renderer, world, perf, args.stress.is_some(), &adapter, &mut line);
+        renderer.refresh_palette(&gpu.queue, world);
+        hud::build(renderer, world, perf, &mut menu, 1.0 / 60.0, alpha, args.stress.is_some(), &adapter, &mut line);
         let tr = Instant::now();
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.render(&gpu.device, &gpu.queue, &mut enc, &capture.view, world, visuals, alpha);
@@ -467,8 +524,18 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         Ok(ms)
     };
 
-    // Pre-roll.
+    // Pre-roll (optionally until a phase is reached).
+    let reached = |w: &World| match args.until.as_deref() {
+        Some("pick") => matches!(w.phase, ss_sim::world::RoundPhase::Picking(_)),
+        Some("vote") => matches!(w.phase, ss_sim::world::RoundPhase::Voting(_)),
+        Some("match") => matches!(w.phase, ss_sim::world::RoundPhase::MatchOver { .. }),
+        _ => false,
+    };
+    let pre = if args.until.is_some() { 120 * 60 * 15 } else { pre };
     for i in 0..pre {
+        if reached(&world) {
+            break;
+        }
         step(&mut world, &mut renderer, &mut visuals, &mut sim_s);
         renderer.vfx.update(ss_core::time::DT, 0.0);
         ticks_done += 1;

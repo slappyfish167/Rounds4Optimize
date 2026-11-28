@@ -174,6 +174,8 @@ pub struct Renderer {
     uploaded_tick: Option<(u64, usize)>,
     /// VFX (M3): CPU state (events, juice, budget, presets) and its GPU passes.
     pub vfx: Vfx,
+    /// World entities + screen UI (cards, votes, panels).
+    pub extras: crate::ui::Extras,
     vfx_gpu: VfxGpu,
     /// Bloom chain depth / base-resolution divisor currently in use (from the quality preset).
     bloom_levels: usize,
@@ -544,6 +546,7 @@ impl Renderer {
         let bloom_div = vfx.params.bloom_div;
         let targets =
             Self::create_targets(device, &tex_bgl, &composite_bgl, &linear_sampler, vfx_gpu.distortion_view(), width, height, bloom_div);
+        let extras = crate::ui::Extras::new(device, &scene_layout, HDR_FORMAT, output_format);
         Self {
             output_format,
             post: PostSettings::default(),
@@ -583,6 +586,7 @@ impl Renderer {
             timer: None,
             uploaded_tick: None,
             vfx,
+            extras,
             vfx_gpu,
             bloom_levels,
             bloom_div,
@@ -794,6 +798,7 @@ impl Renderer {
     /// Hit-stop: re-present the last HDR + bloom result (no sim read, no scene
     /// pass), so the picture freezes while the sim keeps ticking untouched.
     fn render_frozen(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+        self.extras.upload(queue);
         let nt = self.text.len().min(self.text_cap);
         if nt > 0 {
             queue.write_buffer(&self.text_buf, 0, bytemuck::cast_slice(&self.text.instances()[..nt]));
@@ -826,6 +831,7 @@ impl Renderer {
             rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
             rp.draw(0..6, 0..np as u32);
         }
+        self.extras.draw_ui(&mut rp);
         if nt > 0 {
             rp.set_pipeline(&self.p_text);
             rp.set_bind_group(1, &self.font_group, &[]);
@@ -941,6 +947,8 @@ impl Renderer {
         }
 
         let mut draws = 0u32;
+        self.extras.build_world(world, alpha);
+        self.extras.upload(queue);
         // ---- VFX compute (spawn/update/compact), decal stamps, light + shockwave lists.
         // Particles fade/shrink/desaturate with the bullet density *and* with how many
         // particles are alive (CPU estimate; the GPU never reports back).
@@ -1005,6 +1013,7 @@ impl Renderer {
                 rp.draw(0..6, 0..nf as u32);
                 draws += 1;
             }
+            draws += self.extras.draw_world(&mut rp);
             if np > 0 {
                 rp.set_pipeline(&self.p_player);
                 rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
@@ -1085,6 +1094,7 @@ impl Renderer {
                 rp.draw(0..6, 0..np as u32);
                 draws += 1;
             }
+            draws += self.extras.draw_ui(&mut rp);
             if nt > 0 {
                 rp.set_pipeline(&self.p_text);
                 rp.set_bind_group(1, &self.font_group, &[]);

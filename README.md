@@ -6,7 +6,7 @@ It's built for **massive performance and stability** (bullet hell that never cra
 - [`PROMPT.md`](PROMPT.md): the full project brief.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): the design (tick pipeline, storage, budgets, degradation, render graph, mod API, determinism).
 
-**Status: M1 + M2 + M3 done.** Next up is M4 (effects & cards).
+**Status: M1–M4 done**, including the ability-slot / parry / arena-law design additions. Next up is M5 (modding).
 
 ## Art direction (blob pass)
 
@@ -50,11 +50,14 @@ cargo run --release -- --quality low|medium|high|insane              # VFX prese
 cargo run --release -- --bots --particles 1000000 --quality insane   # particle soak: keep ~1M particles alive
 cargo run --release -- --shot k.png --ticks 1490 --shot-frames 24    # screenshot after 24 live 60 fps frames
 cargo run --release -- --vfx-off lights,decals,distortion,particles  # A/B the cost of each effect category
+cargo run --release -- --cards0 ability:phase_dash,parry:mirror_split --law ricochet   # start with cards / a law
+cargo run --release -- --shot pick.png --until pick --shot-frames 45   # headless: run bots until the pick screen
 ```
 
 **Controls:** `A`/`D` move · `W`/`Space` jump (hold for height, wall-jump off walls) · mouse aim · `LMB` fire ·
-`RMB`/`Shift` block · `F3` perf overlay · `T` cycle map theme · `F4` cycle VFX quality · `F5` reduced shake/flash mode ·
+`RMB`/`S` **tap = parry, hold = block** · `Shift`/`E` ability · `F3` perf overlay · `T` cycle map theme · `F4` cycle VFX quality · `F5` reduced shake/flash mode ·
 `F6`/`F7`/`F8`/`F9` toggle decals / lights / distortion / particles · `Esc` quit.
+In the card-pick and law-vote screens: `A`/`D` choose, `Space`/`LMB` confirm.
 
 ## Test & benchmark
 
@@ -149,6 +152,56 @@ Profiled first (`cargo run --release -p ss_sim --features profile --example prof
 - **GPU-simulate the bullets.** The sim must be bit-identical across machines for rollback netcode, and GPUs don't guarantee that across vendors. Hit results would also have to be read back, adding frame latency. The GPU is for cosmetic work: particles, trails, bloom (M3).
 - **More threads.** Already at ~85% scaling efficiency, and what remains is 95% inside one parallel loop.
 - **Wider SIMD** (`-C target-cpu=x86-64-v3`): measured, no change. The loop is scalar and branchy. Real SIMD needs a structure-of-scalar-columns rewrite, worth it only if a profile on target hardware says integrate is still the bottleneck.
+
+## M4 report: effects, cards, abilities, parry, arena laws
+
+| Card pick (flip-in, hover glow, the picker's blob watching) | Arena-law vote (markers per player, trailing player breaks ties) |
+|---|---|
+| ![pick](docs/media/m4-pick.jpg) | ![vote](docs/media/m4-vote.jpg) |
+| **Volatile Map** crates/barrels, Mini-Turret, Holo-Decoy, ability pips | **First to 5**: match over after drafts and two law votes |
+| ![abilities](docs/media/m4-abilities.jpg) | ![match](docs/media/m4-match.jpg) |
+
+### Cards (data only: `assets/cards/core.ron`, 50 cards)
+- A card is **stat modifiers + triggers + visuals**; no code. Stacking is order-independent `(base + adds) * muls`, clamped, with
+  **soft caps** (diminishing returns) on bullet size and blast radius so no build covers the arena.
+- **Triggers** (`Fire Hit Bounce Kill Block Expire Ability Parry Guard RoundStart`) run **actions**: split, ring, explode, zap, heal,
+  slow, burn, bolt, reload, cooldown cuts, fuse, field, freeze, clear-enemy-shots, counter-laser, charge-shot, AoE immunity, equalize.
+- **Bounded trigger loop** (ARCHITECTURE §3): iterative FIFO, never recursion; an 8-generation depth limit; 4096 actions/tick with a
+  bounded deferred queue; effect damage (blasts, zaps) never re-triggers On-Hit. Stacking *Split Decision* ×12 and firing into the floor
+  engages the depth limit instead of exploding (`tests/features.rs`).
+- **L2 degradation** is in: above 50% of pool capacity, bullets sharing a 0.5 m cell, owner, archetype and heading octant merge
+  (damage-conserving, tested). The HUD shows `CHAOS OVERFLOW ×n` whenever any degradation is active.
+
+### Your design-doc additions
+- **Ability Slot**: starts empty. 7 base abilities as cards: Phase Dash (intangible, phases through platforms ≤ 0.75 m but never the
+  arena shell), Grapple Hook (terrain pull / opponent yank), Holo-Decoy (absorbs a shot, homing bullets chase it), Gravity Pulse,
+  Mini-Turret, Nullify Pulse (dome erases enemy bullets, blasts and fields), Phase Anchor (lethal hit within 4 s rewinds to 40% HP,
+  once per round). Charges + cooldowns; HUD pip above each player.
+- **Draft gating**: base abilities only while the slot is empty (then removed from that player's pool); ability modifiers only once you
+  hold one, tag-specific ones (Movement / Deployable / Control) only for matching abilities. 6 universal + 3 tag modifiers.
+- **Tap = parry, hold = block**: 0.18 s reflect window (1.5 s cooldown on success, 4.5 s on a whiff); hold past it for a sustained
+  block that drains a shield meter. Parried bullets fly back at the shooter, owned by the parrier. 8 parry cards (Shockwave Clear,
+  Cryo-Counter, Hyper-Reflect, Mirror Split, Chain Parry, Phantom Counter, Parry Siphon, Kinetic Battery).
+- **Counterplay**: Thick Skin (single hit capped at 35% Max HP), Reflective Ward, Equalizer, Nullify Pulse and Phase Anchor;
+  point-blank self-damage for extreme blasts; **underdog drafts** (trailing by 2+ rounds → 4 cards).
+- **Arena Laws**: vote every 2 rounds or at match point; 3 random laws, 10 s, ties go to the trailing player's vote (random if nobody
+  trails); lasts 2 rounds. All 8 laws: Low-Gravity Chaos, Ricochet Arena, Bullet Time, Glass World, Hyper-Cooldowns,
+  **Closing Ring** (shrinking damaging boundary), Bounty on the Leader (glowing crown), **Volatile Map** (destructible crates +
+  chain-reacting explosive barrels).
+- **Ghost pings** (3+ players): eliminated players drop a slow zone at their cursor every 6 s.
+
+### Choices I made where the doc left options open
+Slot replacement = remove other base abilities once filled (the doc's recommendation) · underdog = 4 cards (no extra reroll input) ·
+keys: block/parry `RMB`/`S`, ability `Shift`/`E` · your Thick Skin replaced the earlier card of that name · first to 5 rounds so
+"match point" exists.
+
+### Verified here
+- 109 tests pass: card parsing/validation/gating, soft caps, stacking order, parry/block/anchor/decoy/turret/nullify/dash behaviour,
+  depth limit, Equalizer, laws, underdog offers, vote tie-break, merge damage conservation, and **a full bot match (drafts, votes,
+  first to 5) with identical per-tick checksums on 1 and 4 threads**. Zero heap allocation per steady-state tick still holds.
+- No sim regression: 50k bullets 0.60 ms/tick, 250k 2.45 ms/tick (merging disabled for raw throughput).
+- Not verified: GPU cost of the new entity/UI passes on real hardware (2 extra draws per frame here); game feel/balance of the 50
+  cards beyond bot-vs-bot sanity runs.
 
 ## M3 report: GPU particles & juice
 
