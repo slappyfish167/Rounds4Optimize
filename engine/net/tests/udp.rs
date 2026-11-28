@@ -47,6 +47,62 @@ fn mismatched_mods_are_refused() {
 }
 
 #[test]
+fn udp_lobbies_allow_two_to_eight_players() {
+    let (mut s, hash) = setup();
+    for players in [1u8, 9, 16] {
+        s.players = players;
+        let err = Host::new("127.0.0.1:0", s.clone(), hash).err().expect("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains(&format!("plain-UDP matches allow 2 to 8 players, not {players}")), "{err}");
+    }
+    assert!(Host::new("127.0.0.1:0", Setup { players: 9, ..s.clone() }, hash).err().unwrap().to_string().contains("Steam"));
+}
+
+#[test]
+fn eight_player_udp_lobby_fills_and_starts() {
+    let (mut s, hash) = setup();
+    s.players = 8;
+    s.initial_checksum = world(&s).checksum();
+    let mut host = Host::new("127.0.0.1:0", s.clone(), hash).unwrap();
+    let addr = host.local_addr().to_string();
+    let mut clients: Vec<Client> = (0..7).map(|_| Client::connect(&addr, hash).unwrap()).collect();
+    let mut idx = vec![0u8; 7];
+    let mut confirmed = [false; 7];
+    wait("eight players ready", || {
+        let hs = host.poll();
+        let mut ready = 0;
+        for (k, c) in clients.iter_mut().enumerate() {
+            match c.poll() {
+                ClientStatus::Welcomed(i, st) => {
+                    assert_eq!(st, s);
+                    idx[k] = i;
+                }
+                ClientStatus::Ready => ready += 1,
+                ClientStatus::Rejected(w) => panic!("client {k} refused: {w}"),
+                _ => {}
+            }
+            if idx[k] != 0 && !confirmed[k] {
+                c.confirm(s.initial_checksum).unwrap();
+                confirmed[k] = true;
+            }
+        }
+        (hs == HostStatus::Ready && ready == 7).then_some(())
+    });
+    idx.sort_unstable();
+    assert_eq!(idx, (1..8).collect::<Vec<u8>>(), "every client got its own slot");
+    // A ninth player is turned away.
+    let mut late = Client::connect(&addr, hash).unwrap();
+    let why = wait("full", || {
+        host.poll();
+        match late.poll() {
+            ClientStatus::Rejected(w) => Some(w),
+            _ => None,
+        }
+    });
+    assert!(why.contains("full"), "{why}");
+}
+
+#[test]
 fn initial_state_mismatch_is_refused_by_the_client() {
     let (s, hash) = setup();
     let mut host = Host::new("127.0.0.1:0", s.clone(), hash).unwrap();

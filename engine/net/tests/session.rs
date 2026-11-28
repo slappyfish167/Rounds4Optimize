@@ -146,6 +146,37 @@ fn four_players_terrible_network() {
 }
 
 #[test]
+fn eight_players_lossy_network() {
+    // The plain-UDP cap: a full mesh of 8 peers, 60 ms + jitter, 5% loss.
+    let link = Link { latency_ms: 60, jitter_ms: 20, loss: 0.05, dup: 0.02 };
+    let (mut ps, net) = peers(8, link, 10, 3);
+    let stepped = run(&mut ps, &net, 20_000);
+    assert_running(&ps);
+    assert!(stepped.iter().all(|&s| s > 1800), "kept simulating: {stepped:?}");
+    let n = verify(&ps, 8);
+    let st = ps[0].sess.stats();
+    // Stalls only happen when some peer is more than max_prediction behind: with every
+    // link under 100 ms that should stay rare even with 7 remote peers.
+    let stall_pct = st.stalled_ticks as f32 * 100.0 / (stepped[0] as f32 + st.stalled_ticks as f32);
+    assert!(stall_pct < 5.0, "stalled {stall_pct:.1}% of ticks: {st:?}");
+    eprintln!("8p lossy: {n} confirmed frames, stalled {stall_pct:.2}%, stats {st:?}");
+}
+
+#[test]
+fn sixteen_players_relay_network() {
+    // The Steam relay cap: 16 peers, relayed latency (80 ms + jitter), 3% loss.
+    let link = Link { latency_ms: 80, jitter_ms: 20, loss: 0.03, dup: 0.0 };
+    let (mut ps, net) = peers(16, link, 11, 3);
+    let stepped = run(&mut ps, &net, 12_000);
+    assert_running(&ps);
+    assert!(stepped.iter().all(|&s| s > 1000), "kept simulating: {stepped:?}");
+    let n = verify(&ps, 16);
+    let st = ps[0].sess.stats();
+    let stall_pct = st.stalled_ticks as f32 * 100.0 / (stepped[0] as f32 + st.stalled_ticks as f32);
+    eprintln!("16p relay: {n} confirmed frames, stalled {stall_pct:.2}%, stats {st:?}");
+}
+
+#[test]
 fn asymmetric_links() {
     let (mut ps, net) = peers(2, Link::new(10, 2, 0.0), 4, 3);
     net.set_pair(0, 1, Link::new(150, 30, 0.02));

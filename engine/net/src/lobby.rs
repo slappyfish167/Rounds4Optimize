@@ -22,7 +22,52 @@ use crate::transport::UdpTransport;
 use crate::wire::{Kind, Reader, Writer};
 
 /// Bump when sim behaviour changes in a way that breaks lockstep with older builds.
-pub const SIM_VERSION: u32 = 2;
+/// 3: 16-player cap (per-player state arrays, mod ABI 2).
+pub const SIM_VERSION: u32 = 3;
+
+/// How an online match's packets travel. Each route has its own player cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// Plain UDP, peer to peer (full mesh, no NAT traversal).
+    Udp,
+    /// Steam Datagram Relay (NAT traversal, relayed routes).
+    SteamRelay,
+}
+
+/// Plain-UDP cap: every peer must reach every other peer directly, which gets
+/// unreliable beyond 8 behind home NATs (see GAMEMODES.md "Player cap 16").
+pub const MAX_UDP_PLAYERS: u8 = 8;
+/// Steam relay cap: the sim's full roster.
+pub const MAX_RELAY_PLAYERS: u8 = ss_sim::MAX_PLAYERS as u8;
+
+impl Route {
+    pub const fn max_players(self) -> u8 {
+        match self {
+            Route::Udp => MAX_UDP_PLAYERS,
+            Route::SteamRelay => MAX_RELAY_PLAYERS,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Route::Udp => "plain-UDP",
+            Route::SteamRelay => "Steam",
+        }
+    }
+}
+
+/// Is `players` allowed for an online match over `route`? The error is a readable refusal.
+pub fn check_players(players: u8, route: Route) -> Result<(), String> {
+    let max = route.max_players();
+    if (2..=max).contains(&players) {
+        return Ok(());
+    }
+    let hint = match route {
+        Route::Udp if players > max => format!(" (host through Steam for up to {MAX_RELAY_PLAYERS}, or play locally with bots)"),
+        _ => String::new(),
+    };
+    Err(format!("{} matches allow 2 to {max} players, not {players}{hint}", route.name()))
+}
 
 /// Match parameters chosen by the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +143,9 @@ pub struct Host {
 }
 
 impl Host {
+    /// Fails (`InvalidInput`, readable message) if `setup.players` is outside `2..=MAX_UDP_PLAYERS`.
     pub fn new(bind: &str, setup: Setup, mod_hash: u64) -> io::Result<Self> {
+        check_players(setup.players, Route::Udp).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         Ok(Self {
             sock: UdpTransport::bind(bind)?,
             setup,
@@ -283,12 +330,14 @@ impl Client {
                 Some(Kind::Welcome) => {
                     if let (Some(idx), Some(players), Some(seed), Some(delay), Some(map), Some(sum)) =
                         (r.u8(), r.u8(), r.u64(), r.u32(), r.str(), r.u64())
-                        && (2..=4).contains(&players)
                         && idx < players
                         && idx > 0
                         && self.welcomed.is_none()
                     {
-                        self.welcomed = Some((idx, Setup { seed, players, input_delay: delay, map, initial_checksum: sum }));
+                        match check_players(players, Route::Udp) {
+                            Ok(()) => self.welcomed = Some((idx, Setup { seed, players, input_delay: delay, map, initial_checksum: sum })),
+                            Err(why) => self.rejected = Some(format!("host's match is not playable here: {why}")),
+                        }
                     }
                 }
                 Some(Kind::Start) => {

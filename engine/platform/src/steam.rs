@@ -333,13 +333,17 @@ impl Platform for SteamPlatform {
     fn create_lobby(&mut self, max_players: u8) {
         let slot = self.lobby.id.clone();
         let ev = self.events.clone();
-        self.client.matchmaking().create_lobby(LobbyType::FriendsOnly, max_players.clamp(2, 4) as u32, move |r| match r {
-            Ok(id) => {
-                *slot.lock().unwrap() = Some(id.raw());
-                push(&ev, PlatformEvent::LobbyEntered(id.raw()));
-            }
-            Err(e) => push(&ev, PlatformEvent::LobbyFailed(format!("could not create a lobby: {e}"))),
-        });
+        self.client.matchmaking().create_lobby(
+            LobbyType::FriendsOnly,
+            max_players.clamp(2, ss_net::lobby::MAX_RELAY_PLAYERS) as u32,
+            move |r| match r {
+                Ok(id) => {
+                    *slot.lock().unwrap() = Some(id.raw());
+                    push(&ev, PlatformEvent::LobbyEntered(id.raw()));
+                }
+                Err(e) => push(&ev, PlatformEvent::LobbyFailed(format!("could not create a lobby: {e}"))),
+            },
+        );
     }
     fn join_lobby(&mut self, id: u64) {
         let slot = self.lobby.id.clone();

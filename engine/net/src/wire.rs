@@ -12,6 +12,11 @@ pub const MAX_INPUTS_PER_PACKET: usize = 64;
 pub const MAX_SUMS: usize = 4;
 /// Largest datagram we ever send (stays under a typical 1200-byte safe MTU).
 pub const MAX_PACKET: usize = 1200;
+/// Size of the fullest input packet: header 4 + fixed fields 23 + 1 + 64 x 8-byte
+/// inputs + 1 + 4 x 12-byte sums = 589 bytes, independent of the player count (a
+/// packet carries only its sender's inputs; a peer sends one per remote peer per tick).
+pub const FULL_PACKET_BYTES: usize = 4 + 23 + 1 + MAX_INPUTS_PER_PACKET * 8 + 1 + MAX_SUMS * 12;
+const _: () = assert!(FULL_PACKET_BYTES <= MAX_PACKET);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -224,6 +229,23 @@ mod tests {
         let mut r = Reader::new(&buf);
         assert_eq!(r.header(), Some(Kind::Input));
         assert_eq!(InputPacket::decode(&mut r), Some(p));
+    }
+
+    /// The fullest input packet (64 unacked inputs + 4 checkpoint sums). Each packet
+    /// carries one sender's inputs only, so its size does not grow with the player count.
+    #[test]
+    fn fullest_packet_fits_a_datagram() {
+        let p = InputPacket {
+            sender: 15,
+            frame: u32::MAX,
+            inputs: vec![PlayerInput::default(); MAX_INPUTS_PER_PACKET],
+            sums: vec![(u32::MAX, u64::MAX); MAX_SUMS],
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        p.encode(&mut buf);
+        assert_eq!(buf.len(), FULL_PACKET_BYTES);
+        assert!(buf.len() <= MAX_PACKET);
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //! Each client verifies sim version, mod hash and the initial-state checksum,
 //! then sets its member data `ready=1` (or `ready=refused` and leaves).
 
-use ss_net::lobby::{SIM_VERSION, Setup};
+use ss_net::lobby::{MAX_RELAY_PLAYERS, Route, SIM_VERSION, Setup, check_players};
 
 /// What a lobby backend must provide (Steam, or an in-memory fake in tests).
 pub trait LobbyBackend {
@@ -113,6 +113,10 @@ impl LobbyFlow {
     }
 
     fn poll_host(&mut self, lobby: &mut dyn LobbyBackend, setup: Setup) -> FlowStatus {
+        if let Err(reason) = check_players(setup.players, Route::SteamRelay) {
+            lobby.leave();
+            return FlowStatus::Refused { reason, workshop: Vec::new() };
+        }
         let needed = setup.players as usize;
         if !self.published {
             self.published = true;
@@ -174,6 +178,11 @@ impl LobbyFlow {
             self.done = true;
             return refuse(lobby, format!("game version mismatch (host sim v{sim}, ours v{SIM_VERSION}): update the game"), Vec::new());
         }
+        let players: u8 = lobby.data("players").and_then(|s| s.parse().ok()).unwrap_or(0);
+        if let Err(why) = check_players(players, Route::SteamRelay) {
+            self.done = true;
+            return refuse(lobby, format!("host's match is not playable here: {why}"), Vec::new());
+        }
         let theirs = parse_hex(lobby.data("mods")).unwrap_or(0);
         if theirs != self.mod_hash {
             self.done = true;
@@ -212,7 +221,7 @@ impl LobbyFlow {
     fn setup(&self, lobby: &dyn LobbyBackend) -> Setup {
         Setup {
             seed: lobby.data("seed").and_then(|s| s.parse().ok()).unwrap_or(0),
-            players: lobby.data("players").and_then(|s| s.parse().ok()).unwrap_or(2u8).clamp(2, 4),
+            players: lobby.data("players").and_then(|s| s.parse().ok()).unwrap_or(2u8).clamp(2, MAX_RELAY_PLAYERS),
             input_delay: lobby.data("delay").and_then(|s| s.parse().ok()).unwrap_or(3u32).min(12),
             map: lobby.data("map").unwrap_or_else(|| "Foundry".into()),
             initial_checksum: parse_hex(lobby.data("check")).unwrap_or(0),
@@ -341,6 +350,36 @@ mod tests {
             let FlowStatus::Started { me, .. } = f.poll(l) else { panic!() };
             assert_eq!(roster[me as usize], l.me);
         }
+    }
+
+    #[test]
+    fn sixteen_players_start_and_seventeen_are_refused() {
+        let mut h = MemLobby::create(1000);
+        let mut host = LobbyFlow::host(setup(16), 1, vec![]);
+        host.poll(&mut h);
+        let mut clients: Vec<(MemLobby, LobbyFlow)> = (1..16u64).map(|id| (h.join(id), LobbyFlow::client(1))).collect();
+        for (l, f) in clients.iter_mut() {
+            let FlowStatus::NeedsCheck(s) = f.poll(l) else { panic!() };
+            assert_eq!(s.players, 16);
+            f.confirm(l, 0xABCD).unwrap();
+        }
+        let FlowStatus::Started { roster, .. } = host.poll(&mut h) else { panic!() };
+        assert_eq!(roster.len(), 16);
+        for (l, f) in clients.iter_mut() {
+            let FlowStatus::Started { me, .. } = f.poll(l) else { panic!() };
+            assert_eq!(roster[me as usize], l.me);
+        }
+
+        let mut h = MemLobby::create(1);
+        let FlowStatus::Refused { reason, .. } = LobbyFlow::host(setup(17), 1, vec![]).poll(&mut h) else { panic!() };
+        assert!(reason.contains("Steam matches allow 2 to 16 players, not 17"), "{reason}");
+        // A client refuses a lobby advertising an impossible roster.
+        let mut h = MemLobby::create(1);
+        LobbyFlow::host(setup(4), 1, vec![]).poll(&mut h);
+        h.shared.borrow_mut().data.insert("players".into(), "40".into());
+        let mut c = h.join(2);
+        let FlowStatus::Refused { reason, .. } = LobbyFlow::client(1).poll(&mut c) else { panic!() };
+        assert!(reason.contains("not 40"), "{reason}");
     }
 
     #[test]

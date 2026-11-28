@@ -18,7 +18,7 @@
 //! `world.tick == session.frame()` always.
 
 use ss_sim::world::Snapshot;
-use ss_sim::{PlayerInput, World};
+use ss_sim::{MAX_PLAYERS, PlayerInput, World};
 
 use crate::transport::Transport;
 use crate::wire::{InputPacket, MAX_INPUTS_PER_PACKET, MAX_PACKET, MAX_SUMS, Reader};
@@ -169,7 +169,7 @@ pub struct Session<T: Transport> {
     stats: Stats,
     started_ms: Option<u64>,
     now_ms: u64,
-    log: Option<Vec<[PlayerInput; 4]>>,
+    log: Option<Vec<[PlayerInput; MAX_PLAYERS]>>,
     logged: u32,
     out: Vec<u8>,
     inb: Vec<u8>,
@@ -178,7 +178,7 @@ pub struct Session<T: Transport> {
 impl<T: Transport> Session<T> {
     /// `world` must be the freshly created start state (tick 0), identical on all peers.
     pub fn new(cfg: Config, transport: T, world: &World) -> Self {
-        assert!(cfg.players >= 1 && cfg.players <= 4 && cfg.local < cfg.players);
+        assert!(cfg.players >= 1 && cfg.players as usize <= MAX_PLAYERS && cfg.local < cfg.players);
         assert!(world.tick == 0, "session starts at tick 0");
         assert!(cfg.max_prediction as usize + 2 <= RING && cfg.input_delay + cfg.max_prediction + 4 <= MAX_INPUTS_PER_PACKET as u32);
         let n = cfg.players as usize;
@@ -241,7 +241,8 @@ impl<T: Transport> Session<T> {
     pub fn record_inputs(&mut self, on: bool) {
         self.log = on.then(Vec::new);
     }
-    pub fn input_log(&self) -> &[[PlayerInput; 4]] {
+    /// Rows are `MAX_PLAYERS` wide; entries past `players` are default inputs.
+    pub fn input_log(&self) -> &[[PlayerInput; MAX_PLAYERS]] {
         self.log.as_deref().unwrap_or(&[])
     }
 
@@ -495,8 +496,8 @@ impl<T: Transport> Session<T> {
         info
     }
 
-    fn inputs_for(&mut self, frame: u32) -> [PlayerInput; 4] {
-        let mut out = [PlayerInput::default(); 4];
+    fn inputs_for(&mut self, frame: u32) -> [PlayerInput; MAX_PLAYERS] {
+        let mut out = [PlayerInput::default(); MAX_PLAYERS];
         for (p, o) in out.iter_mut().enumerate().take(self.cfg.players as usize) {
             let pred = if self.next_needed[p] > 0 && p != self.cfg.local as usize {
                 self.queues[p].peek(self.next_needed[p] - 1).map(|s| s.input).unwrap_or_default()
@@ -566,7 +567,7 @@ impl<T: Transport> Session<T> {
             let upto = confirmed.min(self.frame);
             while self.logged < upto {
                 let f = self.logged;
-                let mut row = [PlayerInput::default(); 4];
+                let mut row = [PlayerInput::default(); MAX_PLAYERS];
                 for (p, r) in row.iter_mut().enumerate().take(self.cfg.players as usize) {
                     *r = self.queues[p].peek(f).map(|s| s.input).unwrap_or_default();
                 }
