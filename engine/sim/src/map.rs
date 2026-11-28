@@ -7,6 +7,9 @@
 
 use glam::Vec2;
 
+use crate::MAX_PLAYERS;
+use crate::player::PLAYER_HALF;
+
 /// Minimum thickness of any solid rect. Projectile sub-stepping guarantees
 /// bullets move at most half this per sub-step, which makes tunnelling impossible.
 pub const MIN_THICKNESS: f32 = 0.5;
@@ -47,7 +50,10 @@ pub struct Map {
     pub name: String,
     pub size: Vec2,
     pub rects: Vec<Rect>,
+    /// One spawn per player slot (`MAX_PLAYERS` entries, see [`Map::new`]).
     pub spawns: Vec<Vec2>,
+    /// How many spawns the map itself declared (the rest are derived).
+    pub declared_spawns: usize,
     grid_w: u32,
     grid_h: u32,
     cell_start: Vec<u32>,
@@ -64,17 +70,16 @@ impl Map {
         if spawns.is_empty() {
             return Err(MapError("map needs at least one spawn point".into()));
         }
+        if spawns.len() > MAX_PLAYERS {
+            return Err(MapError(format!("map declares {} spawns, at most {MAX_PLAYERS}", spawns.len())));
+        }
         for (i, sp) in spawns.iter().enumerate() {
             let inside_bounds = sp.x > 0.5 && sp.y > 0.5 && sp.x < size.x - 0.5 && sp.y < size.y - 0.5;
-            if !inside_bounds || rects.iter().any(|r| r.overlaps_aabb(*sp, crate::player::PLAYER_HALF)) {
+            if !inside_bounds || rects.iter().any(|r| r.overlaps_aabb(*sp, PLAYER_HALF)) {
                 return Err(MapError(format!("spawn {i} at {sp:?} is outside the map or inside a solid")));
             }
         }
-        // Up to 4 players: repeat spawn points cyclically if fewer are given.
         let given = spawns.len();
-        while spawns.len() < 4 {
-            spawns.push(spawns[spawns.len() % given]);
-        }
         if rects.len() > u16::MAX as usize {
             return Err(MapError("too many rects".into()));
         }
@@ -120,7 +125,25 @@ impl Map {
                 }
             }
         }
-        Ok(Self { name, size, rects, spawns, grid_w, grid_h, cell_start: counts, cell_items: items })
+        // Fill every player slot: reuse the declared points with a deterministic offset.
+        let free = |p: Vec2| {
+            p.x > 0.5 && p.y > 0.5 && p.x < size.x - 0.5 && p.y < size.y - 0.5 && !rects.iter().any(|r| r.overlaps_aabb(p, PLAYER_HALF))
+        };
+        for i in given..MAX_PLAYERS {
+            spawns.push(spread_spawn(spawns[i % given], i / given, free));
+        }
+        Ok(Self { name, size, rects, spawns, declared_spawns: given, grid_w, grid_h, cell_start: counts, cell_items: items })
+    }
+
+    /// A readable warning when this map has fewer spawn points than `players`
+    /// (shared spawns are offset, so players may start close together).
+    pub fn spawn_warning(&self, players: usize) -> Option<String> {
+        (players > self.declared_spawns).then(|| {
+            format!(
+                "map \"{}\" has {} spawn points for {players} players: spawns are shared (offset sideways)",
+                self.name, self.declared_spawns
+            )
+        })
     }
 
     #[inline]
@@ -197,9 +220,43 @@ impl Map {
             Rect::new(26.5, 13.5, 28.5, 15.5),
             Rect::new(17.0, 16.6, 23.0, 17.2),
         ];
-        let spawns = vec![Vec2::new(8.5, 6.2), Vec2::new(31.5, 6.2), Vec2::new(4.0, 13.8), Vec2::new(36.0, 13.8)];
+        let spawns = vec![
+            // The original 4 (unchanged: 2-4 player matches start exactly as before).
+            Vec2::new(8.5, 6.2),
+            Vec2::new(31.5, 6.2),
+            Vec2::new(4.0, 13.8),
+            Vec2::new(36.0, 13.8),
+            // 5..16: floor corners, mid shelf, floating blocks, inner floor, low platforms, top shelf.
+            Vec2::new(3.0, 1.6),
+            Vec2::new(37.0, 1.6),
+            Vec2::new(18.0, 10.4),
+            Vec2::new(22.0, 10.4),
+            Vec2::new(12.5, 16.1),
+            Vec2::new(27.5, 16.1),
+            Vec2::new(14.5, 1.6),
+            Vec2::new(25.5, 1.6),
+            Vec2::new(5.8, 6.2),
+            Vec2::new(34.2, 6.2),
+            Vec2::new(18.5, 17.8),
+            Vec2::new(21.5, 17.8),
+        ];
         Self::new("Foundry", Vec2::new(w, h), rects, spawns).expect("built-in map is valid")
     }
+}
+
+/// Spawn for the `k`-th reuse (k >= 1) of `base`: alternately right / left of it in
+/// 1.2 m steps, the first free position wins (falls back to `base` itself).
+fn spread_spawn(base: Vec2, k: usize, free: impl Fn(Vec2) -> bool) -> Vec2 {
+    const STEP: f32 = 1.2;
+    let side = if k % 2 == 1 { 1.0 } else { -1.0 };
+    let dist = k.div_ceil(2) as f32 * STEP;
+    for d in [side * dist, -side * dist, side * STEP * 0.5, -side * STEP * 0.5] {
+        let p = base + Vec2::new(d, 0.0);
+        if free(p) {
+            return p;
+        }
+    }
+    base
 }
 
 /// Push a circle out of a rect. Returns the push normal if they overlapped.
@@ -247,6 +304,45 @@ mod tests {
     fn rejects_thin_rects() {
         let r = Map::new("t", Vec2::new(10.0, 10.0), vec![Rect::new(0.0, 0.0, 10.0, 0.2)], vec![]);
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn foundry_has_a_spawn_per_player() {
+        let m = Map::foundry();
+        assert_eq!(m.declared_spawns, MAX_PLAYERS);
+        assert_eq!(m.spawns.len(), MAX_PLAYERS);
+        assert_eq!(m.spawn_warning(MAX_PLAYERS), None);
+        for (i, a) in m.spawns.iter().enumerate() {
+            for b in &m.spawns[i + 1..] {
+                assert!(a.distance(*b) > 2.0, "spawns {a:?} and {b:?} too close");
+            }
+        }
+    }
+
+    #[test]
+    fn short_maps_spread_reused_spawns() {
+        let rects = vec![Rect::new(0.0, 0.0, 30.0, 1.0)];
+        let m = Map::new("Box", Vec2::new(30.0, 18.0), rects.clone(), vec![Vec2::new(5.0, 2.0), Vec2::new(25.0, 2.0)]).unwrap();
+        assert_eq!(m.spawns.len(), MAX_PLAYERS);
+        assert_eq!(m.spawns[..2], [Vec2::new(5.0, 2.0), Vec2::new(25.0, 2.0)]);
+        // Reuses are offset sideways, never stacked, and never inside a solid.
+        assert_eq!(m.spawns[2], Vec2::new(6.2, 2.0));
+        assert_eq!(m.spawns[4], Vec2::new(3.8, 2.0));
+        for (i, a) in m.spawns.iter().enumerate() {
+            assert!(!m.aabb_hits(*a, PLAYER_HALF), "spawn {i} in a solid");
+            assert!(m.spawns[..i].iter().all(|b| b != a), "spawn {i} duplicated");
+        }
+        assert!(m.spawn_warning(2).is_none());
+        assert!(m.spawn_warning(3).unwrap().contains("2 spawn points for 3 players"));
+        // Deterministic.
+        let again = Map::new("Box", Vec2::new(30.0, 18.0), rects, vec![Vec2::new(5.0, 2.0), Vec2::new(25.0, 2.0)]).unwrap();
+        assert_eq!(m.spawns, again.spawns);
+    }
+
+    #[test]
+    fn rejects_more_than_max_players_spawns() {
+        let sp = vec![Vec2::new(5.0, 2.0); MAX_PLAYERS + 1];
+        assert!(Map::new("Many", Vec2::new(30.0, 18.0), vec![], sp).is_err());
     }
 
     #[test]

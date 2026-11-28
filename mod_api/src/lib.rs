@@ -1,4 +1,4 @@
-//! # Stackshot mod ABI (version 1)
+//! # Stackshot mod ABI (version 2)
 //!
 //! Shared between the engine (host) and WASM mods (guests). Everything is a
 //! plain `repr(C)` little-endian record, so mods can be written in any language
@@ -27,6 +27,13 @@
 //! `max_commands` [`Command`]s at [`OUT_OFFSET`] and returns how many. Calls are
 //! batched: one `ss_run` per mod per tick at most. Commands go through the same
 //! budgets as built-in cards (spawn caps, depth limit, damage pipeline).
+//!
+//! ## Versions
+//! * **2** (current): [`WorldView`] carries [`MAX_PLAYERS`] (16) players, so it is
+//!   [`WORLD_BYTES`] (800) long and the calls start at offset 800.
+//! * **1**: the 4-player view (224 bytes, calls at offset 224). The host still runs
+//!   v1 modules: it writes the first [`V1_PLAYERS`] players and clamps `n_players`
+//!   to 4 (see [`world_bytes`]). Rebuild against this crate to see every player.
 
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -34,14 +41,20 @@
 use bytemuck::{Pod, Zeroable};
 
 /// Binary ABI version (the record layouts and exports above).
-pub const ABI_VERSION: i32 = 1;
-/// Semver of the mod API; mods declare `api = "^1.0"` in `mod.toml`.
-pub const API_SEMVER: &str = "1.0.0";
+pub const ABI_VERSION: i32 = 2;
+/// Oldest ABI version the host still runs.
+pub const MIN_ABI_VERSION: i32 = 1;
+/// Semver of the mod API; mods declare `api = "^1.0"` in `mod.toml`. 1.1 widened the
+/// world view to 16 players (binary ABI 2); 1.0 modules keep working unchanged.
+pub const API_SEMVER: &str = "1.1.0";
 /// I/O buffer size.
 pub const IO_BYTES: usize = 64 * 1024;
 /// Where the guest writes commands.
 pub const OUT_OFFSET: usize = 32 * 1024;
-pub const MAX_PLAYERS: usize = 4;
+/// Players in a [`WorldView`] (ABI 2). Matches the engine's player cap.
+pub const MAX_PLAYERS: usize = 16;
+/// Players an ABI 1 module sees.
+pub const V1_PLAYERS: usize = 4;
 
 /// FNV-1a hash of a name (never 0). Cards reference scripts and effects by
 /// `"modid:name"`; the engine and the guest compare these hashes.
@@ -164,6 +177,18 @@ pub mod event {
 }
 
 pub const WORLD_BYTES: usize = core::mem::size_of::<WorldView>();
+/// Bytes of the world-view header before the player array.
+pub const WORLD_HEADER_BYTES: usize = 32;
+
+/// World-view bytes a module built for `abi` reads (calls follow right after).
+pub const fn world_bytes(abi: i32) -> usize {
+    if abi <= 1 { WORLD_HEADER_BYTES + V1_PLAYERS * core::mem::size_of::<PlayerView>() } else { WORLD_BYTES }
+}
+
+/// Players a module built for `abi` sees.
+pub const fn view_players(abi: i32) -> usize {
+    if abi <= 1 { V1_PLAYERS } else { MAX_PLAYERS }
+}
 pub const CALL_BYTES: usize = core::mem::size_of::<CallRecord>();
 pub const COMMAND_BYTES: usize = core::mem::size_of::<Command>();
 /// Most calls one `ss_run` can receive.
@@ -172,7 +197,9 @@ pub const MAX_CALLS: usize = (OUT_OFFSET - WORLD_BYTES) / CALL_BYTES;
 pub const MAX_COMMANDS: usize = (IO_BYTES - OUT_OFFSET) / COMMAND_BYTES;
 
 const _: () = assert!(core::mem::size_of::<PlayerView>() == 48);
-const _: () = assert!(WORLD_BYTES == 224);
+const _: () = assert!(WORLD_BYTES == 800);
+const _: () = assert!(world_bytes(1) == 224);
+const _: () = assert!(core::mem::offset_of!(WorldView, players) == WORLD_HEADER_BYTES);
 const _: () = assert!(CALL_BYTES == 48);
 const _: () = assert!(COMMAND_BYTES == 48);
 
@@ -302,6 +329,15 @@ mod tests {
         assert_eq!(name_hash("a"), 0xe40c292c);
         assert_ne!(name_hash(""), 0);
         assert_ne!(name_hash("neon_pack:sniper"), name_hash("neon_pack:snipe"));
+    }
+
+    #[test]
+    fn v1_layout_is_a_prefix_of_v2() {
+        // A v1 guest reads the first 224 bytes: header + players 0..4 at the same offsets.
+        assert_eq!(world_bytes(1), 224);
+        assert_eq!(world_bytes(ABI_VERSION), WORLD_BYTES);
+        assert_eq!(view_players(1), 4);
+        assert_eq!(view_players(2), 16);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use ss_core::dmath;
 use ss_core::rng::Pcg32;
 use ss_core::time::DT;
 
+pub use crate::MAX_PLAYERS;
 use crate::abilities::*;
 use crate::cards::{AOE_KNEE, AOE_MAX, Action, Card, CardPool, Loadout, On, soft_cap};
 use crate::entities::*;
@@ -113,8 +114,8 @@ pub const ROUNDS_TO_WIN: u32 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PickState {
     pub picker: u8,
-    /// Bitmask of players still to pick after this one.
-    pub queue: u8,
+    /// Bitmask of players still to pick after this one (bit `i` = player `i`).
+    pub queue: u16,
     pub offers: [u16; MAX_OFFERS],
     pub n_offers: u8,
     pub cursor: u8,
@@ -130,13 +131,13 @@ pub struct VoteState {
     /// Indices into `Law::ALL`.
     pub options: [u8; VOTE_OPTIONS],
     /// Per player: chosen option (u8::MAX = not yet).
-    pub votes: [u8; 4],
-    pub cursors: [u8; 4],
+    pub votes: [u8; MAX_PLAYERS],
+    pub cursors: [u8; MAX_PLAYERS],
     pub ticks: u32,
     pub result: Option<u8>,
     pub result_ticks: u32,
-    prev_move: [i8; 4],
-    prev_buttons: [u8; 4],
+    prev_move: [i8; MAX_PLAYERS],
+    prev_buttons: [u8; MAX_PLAYERS],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,11 +203,17 @@ macro_rules! phase {
 pub const ARCH_BASIC: u16 = 0;
 pub const ARCH_CHAOS: u16 = 1;
 pub const ARCH_TURRET: u16 = 2;
+/// Archetypes before the per-player ones (basic, chaos, turret).
+pub const FIRST_PLAYER_ARCH: u16 = 3;
 /// Archetype index of player `i`'s compiled bullets.
 #[inline]
 pub const fn player_arch(i: usize) -> u16 {
-    3 + i as u16
+    FIRST_PLAYER_ARCH + i as u16
 }
+/// Total archetypes a world holds with a full roster.
+pub const MAX_ARCHETYPES: usize = FIRST_PLAYER_ARCH as usize + MAX_PLAYERS;
+/// Player bitmasks (`PickState::queue`) must hold every player.
+const _: () = assert!(MAX_PLAYERS <= u16::BITS as usize);
 /// `SimEvent::source` for damage dealt by effects (explosions, zaps, lasers):
 /// such hits never re-trigger On-Hit cards.
 pub const EFFECT_SOURCE: u32 = u32::MAX - 1;
@@ -313,10 +320,12 @@ impl World {
     pub fn new(cfg: SimConfig) -> Self {
         let map = cfg.map;
         let mut rng = Pcg32::new(cfg.seed, 1);
-        let np = cfg.players.clamp(1, 4) as usize;
+        let np = (cfg.players as usize).clamp(1, MAX_PLAYERS);
         let players = (0..np).map(|i| Player::new(i as u8, map.spawns[i])).collect::<Vec<_>>();
-        let mut archetypes = vec![ProjectileArchetype::basic(), ProjectileArchetype::chaos(), ProjectileArchetype::turret()];
+        let mut archetypes = Vec::with_capacity(MAX_ARCHETYPES);
+        archetypes.extend([ProjectileArchetype::basic(), ProjectileArchetype::chaos(), ProjectileArchetype::turret()]);
         archetypes.extend((0..np).map(|_| ProjectileArchetype::basic()));
+        debug_assert_eq!(archetypes.len(), player_arch(np) as usize);
         let cap = cfg.budgets.max_projectiles;
         let mut w = Self {
             phases: PhaseTimes {
@@ -481,8 +490,11 @@ impl World {
             for p in &self.players {
                 self.targets.push(Target { pos: p.pos, owner: p.index, alive: p.alive && p.intangible <= 0.0, radius: PLAYER_HIT_RADIUS });
             }
+            // Deployable slots (storage order, dead ones included): at least the 8 total
+            // targets of the 4-player era, so small matches keep their exact behaviour.
+            let cap = (self.players.len() + MAX_DEPLOYABLES).clamp(8, MAX_TARGETS);
             for d in &self.deployables {
-                if self.targets.len() < MAX_TARGETS {
+                if self.targets.len() < cap {
                     self.targets.push(Target { pos: d.pos, owner: d.owner, alive: d.alive, radius: d.radius() });
                 }
             }
@@ -1277,8 +1289,7 @@ impl World {
                 }
             }
             let mut reflected = false;
-            if f & flag::HIT_MASK != 0 {
-                let ti = ((f & flag::HIT_MASK) >> flag::HIT_SHIFT).trailing_zeros() as usize;
+            if let Some(ti) = flag::hit_target(f) {
                 let a = &self.archetypes[arch as usize];
                 let dir = dmath::normalize_or(vel, Vec2::X);
                 let knock = dir * a.knockback;
@@ -1395,13 +1406,13 @@ impl World {
     fn world_view(&self) -> crate::script::WorldView {
         let mut v = crate::script::WorldView {
             tick: self.tick as u32,
-            n_players: self.players.len().min(4) as u32,
+            n_players: self.players.len().min(ss_mod_api::MAX_PLAYERS) as u32,
             map_w: self.map.size.x,
             map_h: self.map.size.y,
             max_commands: ss_mod_api::MAX_COMMANDS as u32,
             ..Default::default()
         };
-        for (i, p) in self.players.iter().take(4).enumerate() {
+        for (i, p) in self.players.iter().take(ss_mod_api::MAX_PLAYERS).enumerate() {
             v.players[i] = ss_mod_api::PlayerView {
                 pos: p.pos.to_array(),
                 vel: p.vel.to_array(),
@@ -1540,7 +1551,7 @@ impl World {
                 }
             }
             op::VFX => {
-                self.visuals.push_custom(tick, c.effect, (c.player & 7) as u8, pos, vel, c.f[0]);
+                self.visuals.push_custom(tick, c.effect, crate::projectile::owner_slot(c.player.min(255) as u8) as u8, pos, vel, c.f[0]);
             }
             op::IMPULSE if (c.player as usize) < np && actor_ok(c.count, &self.script_batch) => {
                 let q = &mut self.players[c.player as usize];
@@ -1984,7 +1995,7 @@ impl World {
 
     fn begin_drafts(&mut self, winner: Option<u8>) {
         self.clear_arena();
-        let mut queue = 0u8;
+        let mut queue = 0u16;
         for p in &self.players {
             if Some(p.index) != winner {
                 queue |= 1 << p.index;
@@ -1997,7 +2008,7 @@ impl World {
         }
     }
 
-    fn start_pick(&mut self, queue: u8) {
+    fn start_pick(&mut self, queue: u16) {
         let picker = queue.trailing_zeros() as usize;
         let queue = queue & !(1 << picker);
         let max_score = self.players.iter().map(|p| p.score).max().unwrap_or(0);
@@ -2118,13 +2129,13 @@ impl World {
         }
         self.phase = RoundPhase::Voting(VoteState {
             options,
-            votes: [u8::MAX; 4],
-            cursors: [0; 4],
+            votes: [u8::MAX; MAX_PLAYERS],
+            cursors: [0; MAX_PLAYERS],
             ticks: 0,
             result: None,
             result_ticks: 0,
-            prev_move: [0; 4],
-            prev_buttons: [0xFF; 4],
+            prev_move: [0; MAX_PLAYERS],
+            prev_buttons: [0xFF; MAX_PLAYERS],
         });
     }
 
@@ -2139,7 +2150,7 @@ impl World {
             self.phase = RoundPhase::Voting(vs);
             return;
         }
-        let np = self.players.len().min(4);
+        let np = self.players.len().min(MAX_PLAYERS);
         for i in 0..np {
             let input = inputs.get(i).copied().unwrap_or_default();
             if vs.votes[i] == u8::MAX {
@@ -2232,6 +2243,9 @@ impl World {
             .copied()
             .collect();
         let floor = Rect::new(1.0, 0.0, size.x - 1.0, 1.0);
+        // Spawns in use, but at least the first 4 (the pre-16-player rule, so small
+        // matches place props exactly as before).
+        let n_spawns = self.players.len().max(4).min(self.map.spawns.len());
         let mut tries = 0;
         let mut placed = 0;
         while placed < 8 && tries < 200 {
@@ -2243,7 +2257,7 @@ impl World {
             let x = self.rng.range(base.min.x + 0.2, (base.max.x - w - 0.2).max(base.min.x + 0.21));
             let rect = Rect::new(x, base.max.y, x + w, base.max.y + h);
             let c = rect.center();
-            let near_spawn = self.map.spawns.iter().any(|s| s.distance_squared(c) < 3.0 * 3.0);
+            let near_spawn = self.map.spawns[..n_spawns].iter().any(|s| s.distance_squared(c) < 3.0 * 3.0);
             let blocked = self.map.rects.iter().any(|r| r.overlaps_aabb(c, (rect.max - rect.min) * 0.5))
                 || self.props.iter().any(|p| p.rect.overlaps_aabb(c, (rect.max - rect.min) * 0.5 + Vec2::splat(0.3)));
             if near_spawn || blocked {
@@ -2304,14 +2318,22 @@ impl World {
         // Menu state and statuses the fight checksum above doesn't otherwise see.
         match self.phase {
             RoundPhase::Picking(ps) => {
-                h.u32(ps.picker as u32 | (ps.queue as u32) << 8 | (ps.chosen.map_or(255, |c| c as u32)) << 16);
+                // Layout kept from the 4-player era (queue byte 1); higher queue bits follow.
+                h.u32(ps.picker as u32 | (ps.queue as u32 & 0xFF) << 8 | (ps.chosen.map_or(255, |c| c as u32)) << 16);
+                if ps.queue > 0xFF {
+                    h.u32(ps.queue as u32 >> 8);
+                }
                 for &o in &ps.offers[..ps.n_offers as usize] {
                     h.u32(o as u32);
                 }
             }
             RoundPhase::Voting(vs) => {
                 h.u32s(&vs.options.map(|o| o as u32));
-                h.u32s(&vs.votes.map(|v| v as u32));
+                // At least the 4 slots hashed before the cap was raised (unchanged sums for <= 4 players).
+                let nv = self.players.len().clamp(4, MAX_PLAYERS);
+                for &v in &vs.votes[..nv] {
+                    h.u32(v as u32);
+                }
             }
             RoundPhase::Ending { winner, .. } => h.u32(winner.map_or(255, |w| w as u32)),
             RoundPhase::MatchOver { winner, .. } => h.u32(winner as u32),

@@ -24,9 +24,23 @@ pub mod flag {
     pub const PROP: u16 = 16;
     /// Erased by an enemy Nullify dome.
     pub const ERASED: u16 = 32;
-    /// Bits 8..16: the bullet hit target `i` (bit `HIT_SHIFT + i`). Targets <= 8.
+    /// Bits 8..16: `1 + i` when the bullet hit target `i` (0 = no hit). A bullet hits at
+    /// most one target per tick, so an index (not a bitmask) fits `MAX_TARGETS` <= 255.
     pub const HIT_SHIFT: u32 = 8;
     pub const HIT_MASK: u16 = 0xFF00;
+
+    /// Flag bits for "hit target `ti`".
+    #[inline]
+    pub const fn hit(ti: usize) -> u16 {
+        ((ti as u16 + 1) << HIT_SHIFT) & HIT_MASK
+    }
+
+    /// The target index a flag word names, if it records a hit.
+    #[inline]
+    pub const fn hit_target(f: u16) -> Option<usize> {
+        let v = (f & HIT_MASK) >> HIT_SHIFT;
+        if v == 0 { None } else { Some(v as usize - 1) }
+    }
 }
 
 /// Shared behaviour/visual description for a family of projectiles.
@@ -184,10 +198,19 @@ pub const THREAT_RADIUS: f32 = 2.0;
 /// Homing steering runs every `HOMING_PERIOD` ticks per bullet (staggered by index), at a
 /// proportionally higher rate. At 120 Hz this is imperceptible and halves the cost.
 pub const HOMING_PERIOD: u32 = 2;
-/// Players (<= 4) plus deployables (<= 4).
-pub const MAX_TARGETS: usize = 8;
-/// Owner ids are masked to 3 bits (palette size).
-pub const MAX_OWNERS: usize = 8;
+/// Players plus deployables.
+pub const MAX_TARGETS: usize = crate::MAX_PLAYERS + crate::entities::MAX_DEPLOYABLES;
+const _: () = assert!(MAX_TARGETS < 255, "target index + 1 must fit the hit flag byte");
+/// Owner slots for per-owner enemy lists: one per player plus a shared slot for every
+/// non-player owner (hazards, the stress emitter beyond the roster), which treats
+/// every target as an enemy.
+pub const MAX_OWNERS: usize = crate::MAX_PLAYERS + 1;
+/// Owner slot of a bullet owner id.
+#[inline]
+pub const fn owner_slot(owner: u8) -> usize {
+    let o = owner as usize;
+    if o < crate::MAX_PLAYERS { o } else { crate::MAX_PLAYERS }
+}
 /// Hard speed cap (keeps Ricochet Arena stacks finite and sub-stepping bounded).
 pub const MAX_SPEED: f32 = 200.0;
 const CHUNK: usize = 2048;
@@ -355,7 +378,7 @@ impl ProjectilePool {
         let mut enemy_n = [0u8; MAX_OWNERS];
         for o in 0..MAX_OWNERS {
             for (ti, t) in targets.iter().enumerate() {
-                if t.alive && t.owner as usize != o {
+                if t.alive && owner_slot(t.owner) != o {
                     enemy_idx[o][enemy_n[o] as usize] = ti as u8;
                     enemy_n[o] += 1;
                 }
@@ -479,7 +502,7 @@ fn step_slice(
             v *= 1.0 - a.drag * dt;
         }
         let owner = meta_owner(m);
-        let o = owner as usize & (MAX_OWNERS - 1);
+        let o = owner_slot(owner);
         let enemies = &ctx.enemy_idx[o][..ctx.enemy_n[o] as usize];
         if a.homing > 0.0 && ((base + i) as u32).wrapping_add(ctx.tick).is_multiple_of(HOMING_PERIOD) {
             // Nearest living enemy by squared distance (no sqrt).
@@ -580,7 +603,7 @@ fn step_slice(
                 let d2 = d.x * d.x + d.y * d.y;
                 let rr = t.radius + r;
                 if d2 < rr * rr {
-                    f |= flag::DEAD | (1u16 << (flag::HIT_SHIFT + tiu as u32));
+                    f |= flag::DEAD | flag::hit(ti);
                     break;
                 } else if d2 < THREAT_RADIUS * THREAT_RADIUS && d.x * v.x + d.y * v.y < 0.0 {
                     threats[ti] += 1;
@@ -691,6 +714,6 @@ mod tests {
         let mut targets = [Target::default(); 6];
         targets[5] = Target { pos: Vec2::new(18.4, 12.0), owner: 0, alive: true, radius: 0.4 };
         pool.integrate(&world(&archs, &map, &targets, &[]));
-        assert_ne!(pool.flags[0] & (1 << (flag::HIT_SHIFT + 5)), 0);
+        assert_eq!(flag::hit_target(pool.flags[0]), Some(5));
     }
 }

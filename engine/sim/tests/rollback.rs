@@ -114,6 +114,12 @@ fn rollback_matches_with_four_players() {
 }
 
 #[test]
+fn rollback_matches_with_sixteen_players() {
+    // Full roster: 16 bots through fights and the (sequential) loser draft.
+    check(16, 14, 9_000, true);
+}
+
+#[test]
 fn rollback_with_a_crowded_screen() {
     // Stress: thousands of live projectiles + merging degradation.
     let seed = 5;

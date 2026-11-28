@@ -39,15 +39,26 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-fn measure(threads: usize, target: usize) -> u64 {
+/// The counter is process-wide: tests that count must not overlap.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn measure(threads: usize, target: usize, players: u8) -> u64 {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
     pool.install(|| {
-        let mut w =
-            World::new(SimConfig { seed: 7, stress: Some(StressConfig { target, rate: 4_000, invulnerable: true }), ..Default::default() });
-        let mut bots = [Bot::new(1), Bot::new(2)];
+        let stress = Some(StressConfig { target, rate: 4_000, invulnerable: true });
+        let mut w = World::new(SimConfig { seed: 7, players, stress, ..Default::default() });
+        let mut bots: Vec<Bot> = (0..players as u64).map(|i| Bot::new(i + 1)).collect();
+        let mut inputs = [ss_sim::PlayerInput::default(); ss_sim::MAX_PLAYERS];
+        let n = players as usize;
         let mut step = |w: &mut World| {
-            let inputs = [bots[0].think(w, 0), bots[1].think(w, 1)];
-            w.step(&inputs);
+            for (i, b) in bots.iter_mut().enumerate() {
+                inputs[i] = b.think(w, i);
+            }
+            w.step(&inputs[..n]);
             w.visuals.clear();
         };
         for _ in 0..300 {
@@ -65,25 +76,36 @@ fn measure(threads: usize, target: usize) -> u64 {
 
 #[test]
 fn steady_state_tick_does_not_allocate() {
-    // Both tests share the global counter, so run them sequentially here.
-    let single = measure(1, 30_000);
+    let _serial = serial();
+    let single = measure(1, 30_000, 2);
     assert_eq!(single, 0, "single-threaded sim allocated {single} times in 600 ticks");
-    let multi = measure(4, 30_000);
+    let multi = measure(4, 30_000, 2);
     assert_eq!(multi, 0, "parallel sim allocated {multi} times in 600 ticks");
+    let sixteen = measure(4, 30_000, 16);
+    assert_eq!(sixteen, 0, "16-player sim allocated {sixteen} times in 600 ticks");
 }
 
 #[test]
 fn snapshot_save_and_load_do_not_allocate_after_warmup() {
+    let _serial = serial();
+    for players in [2, 16] {
+        let n = save_load_allocs(players);
+        assert_eq!(n, 0, "save/load allocated {n} times with {players} players");
+    }
+}
+
+fn save_load_allocs(players: u8) -> u64 {
     use ss_sim::world::Snapshot;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let n = pool.install(|| {
+    pool.install(|| {
         let mut w = World::new(SimConfig {
             seed: 9,
+            players,
             stress: Some(StressConfig { target: 30_000, rate: 4_000, invulnerable: true }),
             ..Default::default()
         });
         let mut ring: Vec<Snapshot> = (0..8).map(|_| Snapshot::new()).collect();
-        let none = [Default::default(); 2];
+        let none = vec![ss_sim::PlayerInput::default(); players as usize];
         // Warm up: grow the world and every snapshot to the working size.
         for t in 0..400usize {
             w.step(&none);
@@ -112,6 +134,5 @@ fn snapshot_save_and_load_do_not_allocate_after_warmup() {
         }
         COUNTING.store(false, Ordering::SeqCst);
         ALLOCS.load(Ordering::SeqCst)
-    });
-    assert_eq!(n, 0, "save/load allocated {n} times");
+    })
 }

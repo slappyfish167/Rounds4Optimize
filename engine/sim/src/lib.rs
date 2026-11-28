@@ -19,5 +19,9 @@ pub mod script;
 pub mod spatial;
 pub mod world;
 
+/// Most players in one match (local, bot or online). Every per-player array in the
+/// sim is sized by this; online lobbies may cap lower (see `ss_net::lobby`).
+pub const MAX_PLAYERS: usize = 16;
+
 pub use player::{PlayerInput, button};
 pub use world::{SimConfig, StressConfig, World};

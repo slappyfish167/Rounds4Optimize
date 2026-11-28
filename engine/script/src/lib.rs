@@ -16,7 +16,8 @@
 
 use ss_core::rng::Pcg32;
 use ss_mod_api::{
-    ABI_VERSION, CALL_BYTES, COMMAND_BYTES, CallRecord, Command, IO_BYTES, MAX_CALLS, MAX_COMMANDS, OUT_OFFSET, WORLD_BYTES, WorldView,
+    ABI_VERSION, CALL_BYTES, COMMAND_BYTES, CallRecord, Command, IO_BYTES, MAX_COMMANDS, MIN_ABI_VERSION, OUT_OFFSET, WorldView,
+    view_players, world_bytes,
 };
 use ss_sim::script::ScriptHost;
 use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc};
@@ -40,6 +41,8 @@ struct ModRt {
     engine: Engine,
     pre: InstancePre<HostState>,
     io: usize,
+    /// The module's `ss_api_version` (decides the world-view layout it reads).
+    abi: i32,
     logs: Vec<String>,
     disabled: bool,
 }
@@ -125,14 +128,23 @@ impl WasmHost {
         let io_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "ss_io").map_err(|e| format!("ss_io: {e}"))?;
         let _: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "ss_run").map_err(|e| format!("ss_run: {e}"))?;
         let v = version.call(&mut store, ()).map_err(|e| format!("ss_api_version trapped: {e}"))?;
-        if v != ABI_VERSION {
-            return Err(format!("ABI version {v}, engine supports {ABI_VERSION}"));
+        if !(MIN_ABI_VERSION..=ABI_VERSION).contains(&v) {
+            return Err(format!("ABI version {v}, engine supports {MIN_ABI_VERSION}..={ABI_VERSION}"));
         }
         let io = io_fn.call(&mut store, ()).map_err(|e| format!("ss_io trapped: {e}"))? as u32 as usize;
         if !io.is_multiple_of(4) || io + IO_BYTES > memory.data_size(&store) {
             return Err(format!("ss_io() = {io:#x} is not a valid {IO_BYTES}-byte buffer"));
         }
-        Ok(ModRt { id: id.to_string(), ns: ss_mod_api::name_hash(id), engine: engine.clone(), pre, io, logs: Vec::new(), disabled: false })
+        Ok(ModRt {
+            id: id.to_string(),
+            ns: ss_mod_api::name_hash(id),
+            engine: engine.clone(),
+            pre,
+            io,
+            abi: v,
+            logs: Vec::new(),
+            disabled: false,
+        })
     }
 }
 
@@ -145,15 +157,18 @@ impl ScriptHost for WasmHost {
         if m.disabled {
             return Err(format!("{} is disabled", m.id));
         }
-        let n_calls = calls.len().min(MAX_CALLS);
+        // The view this module's ABI reads (v1: header + the first 4 players).
+        let wb = world_bytes(m.abi);
+        let n_calls = calls.len().min((OUT_OFFSET - wb) / CALL_BYTES);
         // Serialise into the scratch buffer, then copy once into guest memory.
         let mut w = *world;
         w.n_calls = n_calls as u32;
         w.max_commands = MAX_COMMANDS as u32;
-        self.scratch[..WORLD_BYTES].copy_from_slice(bytemuck::bytes_of(&w));
+        w.n_players = w.n_players.min(view_players(m.abi) as u32);
+        self.scratch[..wb].copy_from_slice(&bytemuck::bytes_of(&w)[..wb]);
         let call_bytes: &[u8] = bytemuck::cast_slice(&calls[..n_calls]);
-        self.scratch[WORLD_BYTES..WORLD_BYTES + call_bytes.len()].copy_from_slice(call_bytes);
-        let input_len = WORLD_BYTES + n_calls * CALL_BYTES;
+        self.scratch[wb..wb + call_bytes.len()].copy_from_slice(call_bytes);
+        let input_len = wb + n_calls * CALL_BYTES;
         let sticky = self.sticky_disable;
         let fail = |m: &mut ModRt, errors: &mut Vec<String>, msg: String| {
             m.disabled |= sticky;
@@ -284,12 +299,52 @@ mod tests {
         let wasi = r#"(module (import "wasi_snapshot_preview1" "clock_time_get" (func (param i32 i64 i32) (result i32))) (memory (export "memory") 1))"#;
         let h = WasmHost::new(&[("bad".to_string(), wat::parse_str(wasi).unwrap())]);
         assert!(h.errors()[0].contains("forbidden import"), "{:?}", h.errors());
-        let v2 = r#"(module (memory (export "memory") 2) (func (export "ss_api_version") (result i32) i32.const 2)
+        let v3 = r#"(module (memory (export "memory") 2) (func (export "ss_api_version") (result i32) i32.const 3)
                      (func (export "ss_io") (result i32) i32.const 0) (func (export "ss_run") (result i32) i32.const 0))"#;
-        let h = WasmHost::new(&[("v2".to_string(), wat::parse_str(v2).unwrap())]);
+        let h = WasmHost::new(&[("v3".to_string(), wat::parse_str(v3).unwrap())]);
         assert!(h.errors()[0].contains("ABI version"), "{:?}", h.errors());
         let garbage = WasmHost::new(&[("junk".to_string(), vec![0, 1, 2, 3])]);
         assert!(!garbage.errors().is_empty());
+    }
+
+    /// ABI 2 guest: one VFX command whose `count` = n_players, `effect` = player 15's
+    /// index field and f0 = the first call's param (calls start at offset 800).
+    const V2: &str = r#"
+    (module
+      (memory (export "memory") 2)
+      (func (export "ss_api_version") (result i32) i32.const 2)
+      (func (export "ss_io") (result i32) i32.const 0)
+      (func (export "ss_run") (result i32)
+        (i32.store (i32.const 32768) (i32.const 6))
+        (i32.store offset=8 (i32.const 32768) (i32.load offset=4 (i32.const 0)))
+        ;; players[15].index: 32 + 15 * 48 + 40
+        (i32.store offset=12 (i32.const 32768) (i32.load (i32.const 792)))
+        (f32.store offset=32 (i32.const 32768) (f32.load offset=44 (i32.const 800)))
+        (i32.const 1)))
+    "#;
+
+    fn sixteen_players() -> WorldView {
+        let mut w = WorldView { n_players: 16, ..Default::default() };
+        for (i, p) in w.players.iter_mut().enumerate() {
+            p.index = i as u32;
+        }
+        w
+    }
+
+    #[test]
+    fn abi2_sees_sixteen_players_and_abi1_sees_four() {
+        let mut h = WasmHost::new(&[("v2".to_string(), wat::parse_str(V2).unwrap()), ("echo".to_string(), wat::parse_str(ECHO).unwrap())]);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+        let w = sixteen_players();
+        let ns = ss_mod_api::name_hash("v2");
+        let mut out = Vec::with_capacity(4);
+        h.run(ns, 1, &w, &[CallRecord { ns, param: 7.5, ..Default::default() }], &mut out).unwrap();
+        assert_eq!((out[0].count, out[0].effect, out[0].f[0]), (16, 15, 7.5));
+        // The v1 echo guest still finds its calls at offset 224 (players 4.. are cut off).
+        let ns = ss_mod_api::name_hash("echo");
+        let mut out = Vec::with_capacity(4);
+        h.run(ns, 1, &w, &[call(2.5)], &mut out).unwrap();
+        assert_eq!((out.len(), out[0].f[0], out[0].player), (1, 2.5, 1));
     }
 
     /// Counts its own calls in linear memory and a mutable global; both must reset.

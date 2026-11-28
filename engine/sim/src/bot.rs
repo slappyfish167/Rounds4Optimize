@@ -56,7 +56,7 @@ impl Bot {
                 return PlayerInput::default();
             }
             RoundPhase::Voting(vs) => {
-                if me < 4 && vs.votes[me] == u8::MAX && vs.result.is_none() {
+                if me < vs.votes.len() && vs.votes[me] == u8::MAX && vs.result.is_none() {
                     return self.menu(world, 1, vs.options.len() as u8, vs.cursors[me], vs.ticks);
                 }
                 return PlayerInput::default();
