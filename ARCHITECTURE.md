@@ -29,6 +29,7 @@ engine/
 game/        the actual game: cards, round flow, menus, main binary
   mods/      (M5) mod discovery, manifest/semver/deps, load order, mod-set hash
   script/    (M5) wasmtime host (fuel, memory caps, import allow-list)
+  net/       (M6) rollback session, wire format, lobby, UDP + simulated network
 mod_api/     (M5) versioned core-WASM ABI records + guest SDK
 mods/examples/
 benches/     criterion benches + headless stress scenes
@@ -202,7 +203,7 @@ The post-FX stack (distortion, bloom, composite) totals about 0.75 ms, under the
 4. No `HashMap`/`HashSet` iteration in the sim. Use sorted `Vec`s or index maps.
 5. Parallel steps write only to their own index ranges. Reductions happen in a fixed order.
 6. WASM mods: wasmtime with NaN canonicalization on, and **fuel** (deterministic) as the execution limit. There's no clock API.
-7. A **replay test** runs a recorded input stream twice (and in CI on Linux, Windows and macOS) and asserts equal per-tick checksums. Netplay compares checksums every N ticks (M6).
+7. A **replay test** runs a recorded input stream twice (and in CI on Linux, Windows and macOS) and asserts equal per-tick checksums. Netplay compares checksums every 30 frames once they are final (M6, see NETCODE.md).
 
 ## 8. Mod API surface (M5)
 
@@ -291,5 +292,5 @@ Palette tokens: owner colours `#FF3D7F #3DF5FF #B6FF3D #FFB23D`, ink `#0A0D1A`, 
 - [x] M3 – GPU particles & juice (see README for measured results and what is unverified without a GPU)
 - [x] M4 – Effects & cards, plus the ability slot / parry / arena-law design additions (see README)
 - [x] M5 – Modding (see README and MODDING.md; WASM ABI is core-WASM records instead of WIT, see §8)
-- [ ] M6 – Netcode
+- [x] M6 – Netcode (see NETCODE.md and README; cross-platform determinism still unverified)
 - [ ] M7 – Polish

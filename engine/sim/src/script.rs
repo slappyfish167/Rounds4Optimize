@@ -17,6 +17,10 @@ pub trait ScriptHost: Send {
 
     /// Human-readable problems so far (for the HUD / console).
     fn errors(&self) -> &[String];
+
+    /// Netplay: a failing call must only void that call, never permanently disable the
+    /// mod (whether a call fails can depend on predicted inputs, which differ per peer).
+    fn set_sticky_disable(&mut self, _sticky: bool) {}
 }
 
 /// Max script calls queued per tick (overflow is counted, never allocated).

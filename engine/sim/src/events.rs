@@ -155,20 +155,39 @@ pub struct VisualEvent {
 pub struct VisualQueue {
     events: Vec<VisualEvent>,
     cap: usize,
+    /// Sequence within `seq_tick`: restarts every tick so re-simulating a tick
+    /// after a rollback produces the same ids.
     seq: u64,
+    seq_tick: u64,
     pub dropped: u64,
+}
+
+/// Event id: tick, per-tick sequence and a hash of what happened. A re-simulated
+/// tick that produces the same event gets the same id (so VFX dedupe skips it);
+/// if the rollback changed the outcome, the id differs and the new effect plays.
+fn event_id(tick: u64, seq: u64, kind: VisualKind, owner: u8, pos: Vec2) -> u64 {
+    let q = |v: f32| (v * 8.0).round() as i32 as u32 as u64;
+    let mut h = (kind as u64) << 8 | owner as u64;
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ q(pos.x);
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ q(pos.y).rotate_left(17);
+    h ^= h >> 29;
+    (tick << 24) | ((seq & 0xFFF) << 12) | (h & 0xFFF)
 }
 
 impl VisualQueue {
     pub fn with_capacity(cap: usize) -> Self {
-        Self { events: Vec::with_capacity(cap), cap, seq: 0, dropped: 0 }
+        Self { events: Vec::with_capacity(cap), cap, seq: 0, seq_tick: 0, dropped: 0 }
     }
 
     #[inline]
     pub fn push(&mut self, tick: u64, kind: VisualKind, owner: u8, pos: Vec2, dir: Vec2, magnitude: f32) {
-        self.seq = self.seq.wrapping_add(1);
+        if tick != self.seq_tick {
+            self.seq_tick = tick;
+            self.seq = 0;
+        }
+        self.seq += 1;
         if self.events.len() < self.cap {
-            self.events.push(VisualEvent { kind, owner, pos, dir, magnitude, id: (tick << 24) ^ self.seq, effect: 0 });
+            self.events.push(VisualEvent { kind, owner, pos, dir, magnitude, id: event_id(tick, self.seq, kind, owner, pos), effect: 0 });
         } else {
             self.dropped += 1;
         }

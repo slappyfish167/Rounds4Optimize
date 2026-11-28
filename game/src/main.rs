@@ -11,6 +11,10 @@
 //!   stackshot --particles 1000000                   particle soak test (keeps ~N particles alive)
 //!   stackshot --vfx-off lights,decals,distortion,particles,shake   disable effect categories (A/B costs)
 //!   stackshot --legacy-flashes                      also feed wall-impact events to the CPU flash system
+//!   stackshot --host [PORT] [--players N]           host a rollback netplay match (default port 7777)
+//!   stackshot --join HOST:PORT                      join one (mod set, sim version and initial state are verified)
+//!   stackshot --net-sim LAT[,JITTER[,LOSS]]         bot opponent in this process over a simulated lossy network
+//!   stackshot --net-delay TICKS                     input delay in 120 Hz ticks (default 3)
 //!
 //! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/S tap = parry / hold = block, Shift/E ability, F3 overlay, T theme,
 //! F4 quality preset, F5 reduced shake/flash mode, F6-F9 toggle decals/lights/distortion/particles, Esc quit.
@@ -18,6 +22,7 @@
 mod editor;
 mod hud;
 mod mods;
+mod netplay;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -71,6 +76,10 @@ struct Args {
     legacy_flashes: bool,
     reduced: bool,
     vfx_off: Vec<SliderKind>,
+    net: Option<netplay::NetMode>,
+    net_delay: u32,
+    seed_set: bool,
+    players: u8,
 }
 
 fn parse_args() -> Args {
@@ -99,8 +108,12 @@ fn parse_args() -> Args {
         legacy_flashes: false,
         reduced: false,
         vfx_off: Vec::new(),
+        net: None,
+        net_delay: 3,
+        seed_set: false,
+        players: 2,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--bots" => a.bots = true,
@@ -157,7 +170,24 @@ fn parse_args() -> Args {
                     }
                 }
             }
-            "--seed" => a.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.seed),
+            "--seed" => {
+                a.seed = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.seed);
+                a.seed_set = true;
+            }
+            "--players" => a.players = it.next().and_then(|v| v.parse().ok()).unwrap_or(2u8).clamp(2, 4),
+            "--net-delay" => a.net_delay = it.next().and_then(|v| v.parse().ok()).unwrap_or(3u32).min(12),
+            "--host" => {
+                let port = it.next_if(|v| v.parse::<u16>().is_ok()).and_then(|v| v.parse().ok()).unwrap_or(7777);
+                a.net = Some(netplay::NetMode::Host { port, players: 2 });
+            }
+            "--join" => match it.next() {
+                Some(addr) => a.net = Some(netplay::NetMode::Join { addr }),
+                None => eprintln!("--join expects HOST:PORT"),
+            },
+            "--net-sim" => match it.next().as_deref().and_then(netplay::parse_link) {
+                Some(link) => a.net = Some(netplay::NetMode::Sim { players: 2, link }),
+                None => eprintln!("--net-sim expects LATENCY_MS[,JITTER_MS[,LOSS]]"),
+            },
             "--size" => {
                 if let Some((w, h)) = it.next().as_deref().and_then(|s| s.split_once('x')) {
                     a.size = (w.parse().unwrap_or(1920), h.parse().unwrap_or(1080));
@@ -168,6 +198,19 @@ fn parse_args() -> Args {
                 std::process::exit(0);
             }
             other => eprintln!("unknown argument: {other}"),
+        }
+    }
+    if let Some(netplay::NetMode::Host { players, .. } | netplay::NetMode::Sim { players, .. }) = &mut a.net {
+        *players = a.players;
+    }
+    if a.net.is_some() {
+        // Netplay starts from a clean, identical state on every peer.
+        a.dev = false;
+        a.stress = None;
+        a.law = None;
+        a.cards = [Vec::new(), Vec::new()];
+        if !a.seed_set && matches!(a.net, Some(netplay::NetMode::Host { .. })) {
+            a.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64);
         }
     }
     a
@@ -189,7 +232,13 @@ fn load_mods(args: &Args) -> mods::ModRuntime {
 }
 
 fn make_world(args: &Args, mods: &mut mods::ModRuntime) -> World {
-    let map = match &args.map {
+    make_world_spec(args, mods, 2, args.seed, args.map.as_deref(), false)
+}
+
+/// Build the match world. Netplay passes the host's players/seed/map; debug options
+/// (`--cards*`, `--law`, `--stress`) are single-player only.
+fn make_world_spec(args: &Args, mods: &mut mods::ModRuntime, players: u8, seed: u64, map_name: Option<&str>, net: bool) -> World {
+    let map = match map_name {
         Some(name) => mods.map_named(name).unwrap_or_else(|| {
             eprintln!("unknown map {name:?}; available: {}", mods.map_names().join(", "));
             ss_sim::map::Map::foundry()
@@ -197,14 +246,20 @@ fn make_world(args: &Args, mods: &mut mods::ModRuntime) -> World {
         None => ss_sim::map::Map::foundry(),
     };
     let mut w = World::new(SimConfig {
-        seed: args.seed,
-        players: 2,
-        stress: args.stress.map(|target| StressConfig { target, rate: 4_000, invulnerable: true }),
+        seed,
+        players,
+        stress: if net { None } else { args.stress.map(|target| StressConfig { target, rate: 4_000, invulnerable: true }) },
         cards: mods.set.cards.clone(),
         map,
         ..Default::default()
     });
     mods.attach(&mut w);
+    if net {
+        if let Some(h) = w.script_host.as_mut() {
+            h.set_sticky_disable(false);
+        }
+        return w;
+    }
     for (i, ids) in args.cards.iter().enumerate() {
         for id in ids {
             match w.cards.index_of(id) {
@@ -222,6 +277,26 @@ fn make_world(args: &Args, mods: &mut mods::ModRuntime) -> World {
     w
 }
 
+type NetBoot = (Box<dyn ss_net::Transport>, u8, ss_net::lobby::Setup);
+
+/// Build the world and (for netplay) the session. `boot` is the finished lobby.
+fn build_match(args: &Args, mods: &mut mods::ModRuntime, boot: Option<NetBoot>) -> (World, Option<netplay::NetPlay>, usize) {
+    match (&args.net, boot) {
+        (Some(netplay::NetMode::Sim { players, link }), _) => {
+            let world = make_world_spec(args, mods, *players, args.seed, args.map.as_deref(), true);
+            let remote = (1..*players).map(|_| make_world_spec(args, mods, *players, args.seed, args.map.as_deref(), true)).collect();
+            let net = netplay::NetPlay::simulated(*players, *link, args.net_delay, remote, &world);
+            (world, Some(net), 0)
+        }
+        (Some(_), Some((transport, me, setup))) => {
+            let world = make_world_spec(args, mods, setup.players, setup.seed, Some(&setup.map), true);
+            let net = netplay::NetPlay::from_transport(transport, me, &setup, &world);
+            (world, Some(net), me as usize)
+        }
+        _ => (make_world(args, mods), None, 0),
+    }
+}
+
 /// Local keyboard + mouse state for player 0.
 #[derive(Default)]
 struct LocalInput {
@@ -235,8 +310,8 @@ struct LocalInput {
 }
 
 impl LocalInput {
-    fn to_input(&self, world: &World, r: &Renderer) -> PlayerInput {
-        let p = &world.players[0];
+    fn to_input(&self, world: &World, r: &Renderer, me: usize) -> PlayerInput {
+        let p = &world.players[me.min(world.players.len() - 1)];
         let target = r.screen_to_world(world, self.cursor);
         let dir = dmath::normalize_or(target - p.pos, p.aim);
         let mut b = 0;
@@ -264,7 +339,11 @@ struct Game {
     renderer: Renderer,
     world: World,
     visuals: Visuals,
-    bots: [Bot; 2],
+    bots: Vec<Bot>,
+    /// Netplay session (None = local match vs bot).
+    net: Option<netplay::NetPlay>,
+    /// Index of the player this machine controls.
+    me: usize,
     timestep: FixedTimestep,
     local: LocalInput,
     perf: hud::PerfStats,
@@ -324,10 +403,23 @@ impl Game {
         let t0 = Instant::now();
         for _ in 0..ticks {
             let idle = PlayerInput::default();
+            if let Some(net) = self.net.as_mut() {
+                // Netplay: our input goes to the rollback session, which simulates (and
+                // re-simulates) the world and hands every tick's visuals through dedupe.
+                let input = if human {
+                    self.local.to_input(&self.world, &self.renderer, self.me)
+                } else {
+                    self.bots[self.me].think(&self.world, self.me)
+                };
+                let (visuals, renderer, scratch, legacy) =
+                    (&mut self.visuals, &mut self.renderer, &mut self.flash_events, self.legacy_flashes);
+                net.tick(&mut self.world, input, &mut |ev| feed_visuals(visuals, renderer, scratch, legacy, ev));
+                continue;
+            }
             let p0 = if editing {
                 idle
             } else if human {
-                self.local.to_input(&self.world, &self.renderer)
+                self.local.to_input(&self.world, &self.renderer, 0)
             } else {
                 self.bots[0].think(&self.world, 0)
             };
@@ -351,6 +443,18 @@ impl Game {
             ed.update(&mut self.renderer, dt as f32, self.world.map.size * 0.5);
         }
         let alpha = self.timestep.alpha();
+        let mut lines;
+        let overlay: &[String] = match &self.net {
+            Some(n) => {
+                lines = self.mod_lines.clone();
+                lines.extend(n.lines());
+                &lines
+            }
+            None => &self.mod_lines,
+        };
+        if let Some(e) = self.net.as_ref().and_then(|n| n.ended.clone()) {
+            self.perf.toast(e); // re-armed every frame: stays up until quit
+        }
         hud::build(
             &mut self.renderer,
             &self.world,
@@ -360,7 +464,7 @@ impl Game {
             alpha,
             self.show_perf,
             &self.adapter,
-            &self.mod_lines,
+            overlay,
             &mut self.line,
         );
         if let Some(ed) = self.editor.as_mut() {
@@ -398,6 +502,8 @@ impl Game {
 struct App {
     args: Args,
     game: Option<Game>,
+    mods: Option<mods::ModRuntime>,
+    net_boot: Option<NetBoot>,
 }
 
 impl ApplicationHandler for App {
@@ -412,8 +518,8 @@ impl ApplicationHandler for App {
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface))).expect("gpu");
         let size = window.inner_size();
         let surface = WindowSurface::configure(&gpu, surface, size.width, size.height, self.args.vsync).expect("configure surface");
-        let mut mods = load_mods(&self.args);
-        let world = make_world(&self.args, &mut mods);
+        let mut mods = self.mods.take().unwrap_or_else(|| load_mods(&self.args));
+        let (world, net, me) = build_match(&self.args, &mut mods, self.net_boot.take());
         let mut renderer =
             Renderer::new_with_quality(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world, self.args.quality);
         renderer.set_theme(&gpu.queue, &world, self.args.theme);
@@ -438,7 +544,9 @@ impl ApplicationHandler for App {
             renderer,
             world,
             visuals: Visuals::new(),
-            bots: [Bot::new(self.args.seed ^ 1), Bot::new(self.args.seed ^ 2)],
+            bots: (0..4).map(|i| Bot::new(self.args.seed ^ (i + 1))).collect(),
+            net,
+            me,
             timestep: FixedTimestep::default(),
             local: LocalInput::default(),
             perf: hud::PerfStats::default(),
@@ -572,7 +680,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let (w, h) = args.size;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut mods = load_mods(args);
-    let mut world = make_world(args, &mut mods);
+    let (mut world, mut net, me) = build_match(args, &mut mods, None);
     let mut renderer = Renderer::new_with_quality(&gpu.device, &gpu.queue, format, w, h, &world, args.quality);
     renderer.set_theme(&gpu.queue, &world, args.theme);
     mods.apply_renderer(&mut renderer, &gpu.device, &gpu.queue, &world);
@@ -589,6 +697,8 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let mut visuals = Visuals::new();
     let mut flash_events = Vec::with_capacity(4096);
     let mut bots = [Bot::new(args.seed ^ 1), Bot::new(args.seed ^ 2)];
+    let mut vclock = 0u64;
+    let net_lines: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let capture = Capture::new(&gpu, w, h, format);
     let mut perf = hud::PerfStats::default();
     let mut menu = hud::MenuAnim::default();
@@ -603,11 +713,21 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let pre = args.ticks - live_ticks;
     let mut step = |world: &mut World, renderer: &mut Renderer, visuals: &mut Visuals, sim_s: &mut f64| {
         let ts = Instant::now();
-        let inputs = [bots[0].think(world, 0), bots[1].think(world, 1)];
-        world.step(&inputs);
+        if let Some(n) = net.as_mut() {
+            // Virtual clock: the simulated link runs in sim time, not wall time.
+            vclock += 1;
+            let now = vclock * 1000 / 120;
+            let input = bots[me].think(world, me);
+            let legacy = args.legacy_flashes;
+            n.tick_at(now, world, input, &mut |ev| feed_visuals(visuals, renderer, &mut flash_events, legacy, ev));
+            *net_lines.borrow_mut() = n.lines();
+        } else {
+            let inputs = [bots[0].think(world, 0), bots[1].think(world, 1)];
+            world.step(&inputs);
+            feed_visuals(visuals, renderer, &mut flash_events, args.legacy_flashes, world.visuals.as_slice());
+            world.visuals.clear();
+        }
         *sim_s += ts.elapsed().as_secs_f64();
-        feed_visuals(visuals, renderer, &mut flash_events, args.legacy_flashes, world.visuals.as_slice());
-        world.visuals.clear();
         visuals.update(ss_core::time::DT, world);
     };
 
@@ -619,7 +739,20 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
                      copy: bool|
      -> Result<f32, Box<dyn std::error::Error>> {
         renderer.refresh_palette(&gpu.queue, world);
-        hud::build(renderer, world, perf, &mut menu, 1.0 / 60.0, alpha, args.stress.is_some(), &adapter, &mod_lines, &mut line);
+        let mut all = mod_lines.clone();
+        all.extend(net_lines.borrow().iter().cloned());
+        hud::build(
+            renderer,
+            world,
+            perf,
+            &mut menu,
+            1.0 / 60.0,
+            alpha,
+            args.stress.is_some() || args.net.is_some(),
+            &adapter,
+            &all,
+            &mut line,
+        );
         let tr = Instant::now();
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         renderer.render(&gpu.device, &gpu.queue, &mut enc, &capture.view, world, visuals, alpha);
@@ -708,6 +841,30 @@ fn main() {
         return;
     }
     let event_loop = EventLoop::new().expect("event loop");
-    let mut app = App { args, game: None };
+    // Netplay: load mods now (the lobby verifies the mod-set hash) and run the lobby before the window opens.
+    let mut mods = None;
+    let mut net_boot = None;
+    if matches!(args.net, Some(netplay::NetMode::Host { .. } | netplay::NetMode::Join { .. })) {
+        let mut m = load_mods(&args);
+        let mode = args.net.clone().unwrap();
+        let make_setup = || ss_net::lobby::Setup {
+            seed: args.seed,
+            players: 2,
+            input_delay: args.net_delay,
+            map: args.map.clone().unwrap_or_else(|| "Foundry".to_string()),
+            initial_checksum: 0,
+        };
+        let hash = m.set.hash;
+        let mut check = |s: &ss_net::lobby::Setup| make_world_spec(&args, &mut m, s.players, s.seed, Some(&s.map), true).checksum();
+        match netplay::lobby(&mode, hash, &make_setup, &mut check) {
+            Ok(b) => net_boot = Some(b),
+            Err(e) => {
+                eprintln!("netplay: {e}");
+                std::process::exit(1);
+            }
+        }
+        mods = Some(m);
+    }
+    let mut app = App { args, game: None, mods, net_boot };
     event_loop.run_app(&mut app).expect("run app");
 }

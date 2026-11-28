@@ -268,6 +268,10 @@ It's plain core WebAssembly, so C, Zig, AssemblyScript or hand-written WAT all w
 
 ### Sandbox and determinism
 
+**Scripts are stateless.** Every call runs in a fresh instance: memory, globals and tables start from the module's initial image, so a
+`static mut` counter resets each call. State must come from the world view. This is what makes rollback netplay safe. In netplay a script
+call that traps or runs out of fuel voids only that call (the mod is not disabled for the rest of the session).
+
 Scripts run inside the deterministic simulation (rollback netcode will re-run them), so:
 
 * **Fuel, not time:** 5,000,000 fuel per `ss_run`. Fuel is counted in instructions, so every machine stops a runaway mod on exactly the

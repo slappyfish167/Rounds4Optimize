@@ -71,3 +71,47 @@ fn steady_state_tick_does_not_allocate() {
     let multi = measure(4, 30_000);
     assert_eq!(multi, 0, "parallel sim allocated {multi} times in 600 ticks");
 }
+
+#[test]
+fn snapshot_save_and_load_do_not_allocate_after_warmup() {
+    use ss_sim::world::Snapshot;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let n = pool.install(|| {
+        let mut w = World::new(SimConfig {
+            seed: 9,
+            stress: Some(StressConfig { target: 30_000, rate: 4_000, invulnerable: true }),
+            ..Default::default()
+        });
+        let mut ring: Vec<Snapshot> = (0..8).map(|_| Snapshot::new()).collect();
+        let none = [Default::default(); 2];
+        // Warm up: grow the world and every snapshot to the working size.
+        for t in 0..400usize {
+            w.step(&none);
+            w.visuals.clear();
+            w.save(&mut ring[t % 8]);
+        }
+        for t in 400..460usize {
+            w.step(&none);
+            w.visuals.clear();
+            w.save(&mut ring[t % 8]);
+        }
+        ALLOCS.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        for t in 460..700usize {
+            w.step(&none);
+            w.visuals.clear();
+            w.save(&mut ring[t % 8]);
+            if t % 10 == 0 {
+                w.load(&ring[(t - 3) % 8]);
+                for j in (t - 3)..t {
+                    w.step(&none);
+                    w.save(&mut ring[(j + 1) % 8]);
+                }
+                w.visuals.clear();
+            }
+        }
+        COUNTING.store(false, Ordering::SeqCst);
+        ALLOCS.load(Ordering::SeqCst)
+    });
+    assert_eq!(n, 0, "save/load allocated {n} times");
+}

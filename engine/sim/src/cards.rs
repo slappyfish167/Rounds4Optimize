@@ -755,7 +755,7 @@ impl Loadout {
         arch.glow = f(Stat::Glow, base_arch.glow, 0.1, 5.0);
         arch.style = style;
 
-        let mut gun = base_gun.clone();
+        let mut gun = *base_gun;
         gun.bullets_per_shot = f(Stat::BulletsPerShot, base_gun.bullets_per_shot as f32, 1.0, 10_000.0).round() as u16;
         gun.spread = f(Stat::Spread, base_gun.spread.to_degrees(), 0.0, 360.0).to_radians();
         let rate = f(Stat::FireRate, 1.0 / base_gun.fire_interval.max(1e-3), 0.1, 60.0);
@@ -763,7 +763,7 @@ impl Loadout {
         gun.ammo_max = f(Stat::Ammo, base_gun.ammo_max as f32, 1.0, 1000.0).round() as u16;
         gun.reload_time = (f(Stat::ReloadTime, base_gun.reload_time, 0.05, 10.0) * law.reload_time).max(0.05);
 
-        let mut tuning = base_tuning.clone();
+        let mut tuning = *base_tuning;
         tuning.run_speed = f(Stat::RunSpeed, base_tuning.run_speed, 2.0, 30.0) * law.move_speed;
         tuning.jump_speed = f(Stat::JumpPower, base_tuning.jump_speed, 4.0, 40.0);
         tuning.air_jumps = f(Stat::AirJumps, base_tuning.air_jumps as f32, 0.0, 10.0).round() as u8;

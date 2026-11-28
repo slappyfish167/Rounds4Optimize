@@ -2,7 +2,7 @@
 # Mod script crates build for wasm32 on their own (see MODDING.md).
 exclude = ["mods"]
 resolver = "3"
-members = ["engine/core", "engine/sim", "engine/render", "engine/vfx", "engine/mods", "engine/script", "mod_api", "game"]
+members = ["engine/core", "engine/sim", "engine/render", "engine/vfx", "engine/mods", "engine/script", "engine/net", "mod_api", "game"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,7 @@ ss_sim = { path = "engine/sim" }
 ss_render = { path = "engine/render" }
 ss_mods = { path = "engine/mods" }
 ss_script = { path = "engine/script" }
+ss_net = { path = "engine/net" }
 ss_mod_api = { path = "mod_api" }
 ss_vfx = { path = "engine/vfx" }
 glam = { version = "0.30", features = ["bytemuck"] }

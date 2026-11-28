@@ -65,3 +65,63 @@ fn scripted_cards_run_deterministically() {
     assert!(cmds > 10, "script commands were applied ({cmds})");
     assert_eq!(a, b, "scripted match is deterministic across thread counts");
 }
+
+/// Scripts are re-run when ticks are re-simulated after a rollback: the result
+/// must equal the straight run (this is what the stateless-instance rule buys).
+#[test]
+fn scripted_cards_survive_rollback() {
+    use ss_sim::world::Snapshot;
+    let set = ss_mods::load(&[mods_root()], CardPool::builtin());
+    let scripts: Vec<(String, Vec<u8>)> = set.scripts.iter().map(|s| (s.mod_id.clone(), s.bytes.clone())).collect();
+    let make = || {
+        let mut w = World::new(SimConfig { seed: 8, cards: set.cards.clone(), ..Default::default() });
+        let mut host = WasmHost::new(&scripts);
+        host.sticky_disable = false; // netplay mode
+        w.script_host = Some(Box::new(host));
+        for (p, ids) in [(0, ["neon_pack:ricochet_sniper", "neon_pack:lucky_dice"]), (1, ["neon_pack:tether", "neon_pack:static_shell"])] {
+            for id in ids {
+                let c = w.cards.index_of(id).unwrap();
+                w.give_card(p, c);
+            }
+        }
+        w
+    };
+    // Record the inputs from a bot-driven run.
+    let mut w = make();
+    let mut bots = [Bot::new(1), Bot::new(2)];
+    let mut inputs = Vec::new();
+    let mut reference = Vec::new();
+    for _ in 0..6000 {
+        let i = [bots[0].think(&w, 0), bots[1].think(&w, 1)];
+        w.step(&i);
+        w.visuals.clear();
+        inputs.push(i);
+        reference.push(w.checksum());
+    }
+    let mut calls_total = 0;
+    // Same match, but roll back 7 ticks every 53 ticks.
+    let mut w = make();
+    let mut ring: Vec<Snapshot> = (0..16).map(|_| Snapshot::new()).collect();
+    w.save(&mut ring[0]);
+    let mut t = 0;
+    while t < inputs.len() {
+        w.step(&inputs[t]);
+        w.visuals.clear();
+        calls_total += w.stats.script_calls;
+        t += 1;
+        assert_eq!(w.checksum(), reference[t - 1], "tick {t}");
+        w.save(&mut ring[t % 16]);
+        if t % 53 == 0 {
+            let to = t - 7;
+            w.load(&ring[to % 16]);
+            for j in to..t {
+                w.step(&inputs[j]);
+                w.visuals.clear();
+                assert_eq!(w.checksum(), reference[j], "resim tick {}", j + 1);
+                w.save(&mut ring[(j + 1) % 16]);
+            }
+        }
+    }
+    assert!(calls_total > 20, "scripts ran ({calls_total})");
+    assert!(w.script_host.as_ref().unwrap().errors().is_empty());
+}

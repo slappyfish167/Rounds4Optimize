@@ -6,8 +6,9 @@ It's built for **massive performance and stability** (bullet hell that never cra
 - [`PROMPT.md`](PROMPT.md): the full project brief.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): the design (tick pipeline, storage, budgets, degradation, render graph, mod API, determinism).
 - [`MODDING.md`](MODDING.md): how to make a mod (cards, maps, VFX, bullet shaders, WASM scripts).
+- [`NETCODE.md`](NETCODE.md): rollback netplay (lobby, prediction, rollback, desync detection, tests, soak).
 
-**Status: M1–M5 done**, including the ability-slot / parry / arena-law design additions and modding. Next up is M6 (netcode).
+**Status: M1–M6 done**, including the ability-slot / parry / arena-law design additions, modding and rollback netplay. Next up is M7 (polish).
 
 ## Art direction (blob pass)
 
@@ -57,6 +58,9 @@ cargo run --release -- --no-mods            # vanilla (mods load from ./mods by 
 cargo run --release -- --map twin           # pick a map by name prefix (Foundry or a mod map)
 cargo run --release -- --dev                # hot-reload mod files while playing
 cargo run --release -- --vfx-editor         # VFX previewer/tuner; S saves mod effects as RON (--vfx-out)
+cargo run --release -- --host --players 2   # host a rollback netplay match (UDP, port 7777)
+cargo run --release -- --join 192.168.1.5:7777
+cargo run --release -- --net-sim 80,30,8    # bot opponent over a simulated 80 ms / 30 ms jitter / 8% loss link
 ```
 
 **Controls:** `A`/`D` move · `W`/`Space` jump (hold for height, wall-jump off walls) · mouse aim · `LMB` fire ·
@@ -83,6 +87,7 @@ engine/sim      ss_sim     SoA projectile pool, map + collision grid, spatial ha
 engine/render   ss_render  wgpu HDR renderer, bloom, composite, trails, flashes, procedural animation, overlay
 engine/vfx      ss_vfx     GPU particles (compute), decals, 2D lights, distortion, quality presets, budget scaler, juice, VFX RON
 engine/mods     ss_mods    mod discovery, manifests, semver/deps, load order, mod-set hash, card/map/vfx/shader/script loading
+engine/net      ss_net     rollback session, wire format, lobby (mod-hash + initial-state checks), UDP + simulated network
 engine/script   ss_script  wasmtime host: fuel + memory limits, import allow-list, batched calls, disable-on-error
 mod_api         ss_mod_api the versioned mod ABI (no_std) + guest SDK (`export_mod!`)
 mods/examples   neon_pack  example mod using every feature
@@ -161,6 +166,37 @@ Profiled first (`cargo run --release -p ss_sim --features profile --example prof
 - **GPU-simulate the bullets.** The sim must be bit-identical across machines for rollback netcode, and GPUs don't guarantee that across vendors. Hit results would also have to be read back, adding frame latency. The GPU is for cosmetic work: particles, trails, bloom (M3).
 - **More threads.** Already at ~85% scaling efficiency, and what remains is 95% inside one parallel loop.
 - **Wider SIMD** (`-C target-cpu=x86-64-v3`): measured, no change. The loop is scalar and branchy. Real SIMD needs a structure-of-scalar-columns rewrite, worth it only if a profile on target hardware says integrate is still the bottleneck.
+
+## M6 report: rollback netcode
+
+Full details: [`NETCODE.md`](NETCODE.md).
+
+![netsim](docs/media/m6-netsim.jpg)
+*`--net-sim 80,30,8`: a match against an in-process peer over a simulated 80 ms / 30 ms jitter / 8% loss link (overlay: rollbacks, resimulated ticks, packets, dedupe).*
+
+### What's in
+- **Snapshots:** `World::save` / `World::load`, allocation-free after warm-up; 0.25 ms to save 50,000 bullets.
+- **Rollback session** (`ss_net`): input delay, prediction, batched rollback, stall at the prediction limit, redundant input resend (no
+  retransmit logic), RTT and frame-advantage pacing, 2 to 4 players, plain UDP.
+- **Desync detector:** state checksum every 30 frames, compared only once inputs are confirmed; both peers report the frame and checksums.
+- **Lobby:** `--host` / `--join` refuse a different **mod set**, sim version or **initial state** with a readable reason.
+- **VFX dedupe during rollback:** visual event ids are stable across re-simulation, so replayed ticks don't double effects.
+- **Mod scripts are stateless** (fresh WASM instance per call) so re-simulation is safe; in netplay a failing call voids only that call.
+- Checksum now also covers menu state, Equalizer state and compiled loadouts.
+
+### Verified here
+- Rollback equals a straight run over whole matches, including after simulating wrong inputs (5 sim tests, mutation-checked), also with
+  the neon_pack scripted cards.
+- Over a simulated network (60 to 150 ms, jitter, up to 15% loss, duplicates, a 1.5 s blackout) every peer's checkpoints equal an
+  authoritative replay of the confirmed inputs; an injected desync is detected by both peers.
+- Two real processes (`--host` and `--join` on loopback, Xvfb) played and finished with the same score, and a join with a different mod
+  set was refused.
+- 50,000 bullets live over a lossy link for 30 s: 119 identical checkpoints, no desync.
+
+### Not verified / known gaps
+- Cross-platform (Windows / macOS / ARM) determinism: only Linux x86-64 was run.
+- Real internet conditions; no NAT traversal / relay / matchmaking; dropped peers end the match.
+- At 50k bullets the p99 rollback tick (about 10 to 13 ms in the soak) is over the 8.3 ms tick budget; at 10k it is under 3.5 ms.
 
 ## M5 report: modding
 

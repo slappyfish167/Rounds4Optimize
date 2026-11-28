@@ -50,7 +50,7 @@ impl PlayerInput {
 }
 
 /// Movement tuning (per player; cards modify it).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MoveTuning {
     pub run_speed: f32,
     pub ground_accel: f32,
@@ -88,7 +88,7 @@ impl Default for MoveTuning {
 }
 
 /// Weapon stats (cards modify these).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gun {
     pub archetype: u16,
     pub fire_interval: f32,
@@ -193,6 +193,16 @@ pub struct Player {
     pub ghost_cooldown: f32,
     pub tuning: MoveTuning,
     pub gun: Gun,
+}
+
+impl Player {
+    /// Overwrite `self` with `o` without allocating (reuses the `cards` buffer).
+    /// Used by rollback snapshots.
+    pub fn copy_from(&mut self, o: &Player) {
+        let mut cards = std::mem::take(&mut self.cards);
+        cards.clone_from(&o.cards);
+        *self = Player { cards, ..*o };
+    }
 }
 
 /// Things that happened to a player this tick (turned into events by the world).
@@ -326,7 +336,7 @@ impl Player {
     pub fn step(&mut self, input: PlayerInput, map: &Map, props: &[Rect], gravity: f32) -> PlayerTickOut {
         let mut out = PlayerTickOut::default();
         let dt = DT;
-        let t = self.tuning.clone(); // plain data, no heap
+        let t = self.tuning; // plain data, no heap
 
         // Frozen players keep physics but lose all control.
         let frozen = self.freeze_timer > 0.0;

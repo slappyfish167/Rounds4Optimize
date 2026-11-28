@@ -17,3 +17,4 @@ ss_mods.workspace = true
 ss_mod_api.workspace = true
 ss_script.workspace = true
 ron.workspace = true
+ss_net.workspace = true

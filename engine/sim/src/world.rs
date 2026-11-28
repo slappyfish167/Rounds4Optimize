@@ -235,6 +235,10 @@ pub struct World {
     pub archetypes: Vec<ProjectileArchetype>,
     /// Bumped whenever archetypes change (renderer refreshes its palette).
     pub archetype_version: u32,
+    /// Identity of the current loadout/archetype contents (rollback snapshots share
+    /// unchanged sets). Fresh values come from `gen_counter`, which is never rewound.
+    loadout_gen: u64,
+    gen_counter: u64,
     pub projectiles: ProjectilePool,
     pub events: EventQueue,
     pub visuals: VisualQueue,
@@ -328,6 +332,8 @@ impl World {
             players,
             archetypes,
             archetype_version: 0,
+            loadout_gen: 0,
+            gen_counter: 0,
             map,
             budgets: cfg.budgets,
             base_gun: Gun::default(),
@@ -342,6 +348,7 @@ impl World {
             p.hp = p.max_hp;
             p.ammo = p.gun.ammo_max;
         }
+        w.touch_loadouts();
         w
     }
 
@@ -638,7 +645,7 @@ impl World {
 
     fn fire(&mut self, pi: usize) {
         let p = &self.players[pi];
-        let gun = p.gun.clone(); // plain data, no heap
+        let gun = p.gun; // plain data, no heap
         let arch_i = gun.archetype;
         let base = p.aim;
         let origin = p.pos + base * 0.75;
@@ -1818,9 +1825,9 @@ impl World {
     fn apply_loadout(&mut self, i: usize) {
         let l = &self.loadouts[i];
         let p = &mut self.players[i];
-        p.gun = l.gun.clone();
+        p.gun = l.gun;
         p.gun.archetype = player_arch(i);
-        p.tuning = l.tuning.clone();
+        p.tuning = l.tuning;
         p.tuning.parry_window = l.parry_window;
         p.max_hp = l.max_hp;
         p.hp = p.hp.min(p.max_hp);
@@ -1840,6 +1847,12 @@ impl World {
     pub fn recompile(&mut self, i: usize) {
         self.loadouts[i] = self.compile_loadout(i);
         self.apply_loadout(i);
+        self.touch_loadouts();
+    }
+
+    fn touch_loadouts(&mut self) {
+        self.gen_counter += 1;
+        self.loadout_gen = self.gen_counter;
     }
 
     /// Swap in a new card pool (mod hot reload): held cards are remapped by id,
@@ -2232,6 +2245,26 @@ impl World {
                 h.u32(c as u32);
             }
         }
+        // Menu state and statuses the fight checksum above doesn't otherwise see.
+        match self.phase {
+            RoundPhase::Picking(ps) => {
+                h.u32(ps.picker as u32 | (ps.queue as u32) << 8 | (ps.chosen.map_or(255, |c| c as u32)) << 16);
+                for &o in &ps.offers[..ps.n_offers as usize] {
+                    h.u32(o as u32);
+                }
+            }
+            RoundPhase::Voting(vs) => {
+                h.u32s(&vs.options.map(|o| o as u32));
+                h.u32s(&vs.votes.map(|v| v as u32));
+            }
+            RoundPhase::Ending { winner, .. } => h.u32(winner.map_or(255, |w| w as u32)),
+            RoundPhase::MatchOver { winner, .. } => h.u32(winner as u32),
+            RoundPhase::Fighting => {}
+        }
+        for d in &self.disabled {
+            h.u64(d.map_or(u64::MAX, |(slot, secs)| (slot as u64) << 32 | secs.to_bits() as u64));
+        }
+        h.u64(self.loadout_digest());
         for d in &self.deployables {
             h.f32s(&[d.pos.x, d.pos.y, d.hp, d.timer]);
         }
@@ -2257,6 +2290,167 @@ impl World {
 
     pub fn dt(&self) -> f32 {
         DT
+    }
+}
+
+// ---------------------------------------------------------------------- rollback
+
+/// Compiled card stacks: change only when a pick, law or Equalizer changes a
+/// loadout, so snapshots share them instead of copying every tick.
+#[derive(Debug)]
+pub struct LoadoutSet {
+    loadouts: Vec<Loadout>,
+    archetypes: Vec<crate::projectile::ProjectileArchetype>,
+}
+
+/// Everything that can influence a future tick (the deterministic state). Saved
+/// into preallocated storage with [`World::save`] and restored with [`World::load`].
+pub struct Snapshot {
+    tick: u64,
+    round: u32,
+    round_ticks: u32,
+    phase: RoundPhase,
+    law: Option<Law>,
+    law_rounds_left: u8,
+    rounds_to_win: u32,
+    rng: Pcg32,
+    players: Vec<Player>,
+    disabled: Vec<Option<(usize, f32)>>,
+    deployables: Vec<Deployable>,
+    fields: Vec<Field>,
+    fuses: Vec<Fuse>,
+    props: Vec<Prop>,
+    threats: [u32; MAX_TARGETS],
+    deferred: Vec<SimEvent>,
+    projectiles: ProjectilePool,
+    set: Option<std::sync::Arc<LoadoutSet>>,
+    set_gen: u64,
+}
+
+impl Snapshot {
+    pub fn new() -> Self {
+        Self {
+            tick: 0,
+            round: 0,
+            round_ticks: 0,
+            phase: RoundPhase::Fighting,
+            law: None,
+            law_rounds_left: 0,
+            rounds_to_win: 0,
+            rng: Pcg32::new(0, 0),
+            players: Vec::new(),
+            disabled: Vec::new(),
+            deployables: Vec::new(),
+            fields: Vec::new(),
+            fuses: Vec::new(),
+            props: Vec::new(),
+            threats: [0; MAX_TARGETS],
+            deferred: Vec::new(),
+            projectiles: ProjectilePool::snapshot_target(),
+            set: None,
+            set_gen: u64::MAX,
+        }
+    }
+
+    /// The sim tick this snapshot was taken after.
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    /// Approximate heap bytes held (for budgeting the snapshot ring).
+    pub fn bytes(&self) -> usize {
+        self.projectiles.len() * 76
+            + self.players.len() * std::mem::size_of::<Player>()
+            + self.deferred.len() * std::mem::size_of::<SimEvent>()
+    }
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl World {
+    /// Save the full deterministic state into `snap`. Call between ticks.
+    /// Allocation-free once `snap` has grown to the working size.
+    pub fn save(&self, snap: &mut Snapshot) {
+        snap.tick = self.tick;
+        snap.round = self.round;
+        snap.round_ticks = self.round_ticks;
+        snap.phase = self.phase;
+        snap.law = self.law;
+        snap.law_rounds_left = self.law_rounds_left;
+        snap.rounds_to_win = self.rounds_to_win;
+        snap.rng = self.rng;
+        snap.players.truncate(self.players.len());
+        for (i, p) in self.players.iter().enumerate() {
+            match snap.players.get_mut(i) {
+                Some(d) => d.copy_from(p),
+                None => snap.players.push(p.clone()),
+            }
+        }
+        snap.disabled.clone_from(&self.disabled);
+        snap.deployables.clone_from(&self.deployables);
+        snap.fields.clone_from(&self.fields);
+        snap.fuses.clone_from(&self.fuses);
+        snap.props.clone_from(&self.props);
+        snap.threats = self.threats;
+        snap.deferred.clone_from(&self.deferred);
+        snap.projectiles.copy_state_from(&self.projectiles);
+        if snap.set.is_none() || snap.set_gen != self.loadout_gen {
+            snap.set = Some(std::sync::Arc::new(LoadoutSet { loadouts: self.loadouts.clone(), archetypes: self.archetypes.clone() }));
+            snap.set_gen = self.loadout_gen;
+        }
+    }
+
+    /// Restore a state saved with [`World::save`]. Output queues are cleared.
+    pub fn load(&mut self, snap: &Snapshot) {
+        self.tick = snap.tick;
+        self.round = snap.round;
+        self.round_ticks = snap.round_ticks;
+        self.phase = snap.phase;
+        self.law = snap.law;
+        self.law_rounds_left = snap.law_rounds_left;
+        self.rounds_to_win = snap.rounds_to_win;
+        self.rng = snap.rng;
+        for (d, s) in self.players.iter_mut().zip(&snap.players) {
+            d.copy_from(s);
+        }
+        self.disabled.clone_from(&snap.disabled);
+        self.deployables.clone_from(&snap.deployables);
+        self.fields.clone_from(&snap.fields);
+        self.fuses.clone_from(&snap.fuses);
+        self.props.clone_from(&snap.props);
+        self.rebuild_prop_rects();
+        self.threats = snap.threats;
+        self.deferred.clone_from(&snap.deferred);
+        self.carry.clear();
+        self.projectiles.copy_state_from(&snap.projectiles);
+        if let Some(set) = &snap.set
+            && snap.set_gen != self.loadout_gen
+        {
+            self.loadouts.clone_from(&set.loadouts);
+            self.archetypes.clone_from(&set.archetypes);
+            self.loadout_gen = snap.set_gen;
+            // The renderer rebuilds its palette when this changes.
+            self.archetype_version = self.archetype_version.wrapping_add(1);
+        }
+        self.events.clear();
+        self.stats = TickStats::default();
+        self.script_calls.clear();
+        self.script_batch.clear();
+        self.script_cmds.clear();
+    }
+
+    /// Cheap, order-independent digest of the compiled loadouts (desync detail).
+    pub fn loadout_digest(&self) -> u64 {
+        let mut h = Checksum::default();
+        for l in &self.loadouts {
+            h.f32s(&[l.max_hp, l.arch.damage, l.arch.speed, l.arch.radius, l.gun.fire_interval, l.tuning.run_speed]);
+            h.u32(l.triggers.len() as u32 | (l.mask as u32) << 16);
+        }
+        h.finish()
     }
 }
 

@@ -2411,6 +2411,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ss_net"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "rayon",
+ "ss_core",
+ "ss_sim",
+ "ss_vfx",
+]
+
+[[package]]
 name = "ss_render"
 version = "0.1.0"
 dependencies = [
@@ -2487,6 +2498,7 @@ dependencies = [
  "ss_core",
  "ss_mod_api",
  "ss_mods",
+ "ss_net",
  "ss_render",
  "ss_script",
  "ss_sim",

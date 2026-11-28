@@ -6,6 +6,11 @@
 //! * **Fuel**, not wall-clock time, bounds each run (fuel is deterministic, so
 //!   every peer disables a runaway mod on the same tick).
 //! * Memory capped per mod; NaNs canonicalised; relaxed SIMD off (threads are not compiled in).
+//! * **Stateless**: every `ss_run` happens in a *fresh instance* (memory, globals
+//!   and tables start from the module's initial image). A script is therefore a
+//!   pure function of (world view, calls, rng), which is what makes rollback
+//!   netcode safe: re-simulating a tick can never see state left by a discarded
+//!   prediction. State a mod needs must come from the world view.
 //! * Any trap, fuel exhaustion, bad export or malformed output **disables that
 //!   mod** with a message. The game keeps running.
 
@@ -14,7 +19,7 @@ use ss_mod_api::{
     ABI_VERSION, CALL_BYTES, COMMAND_BYTES, CallRecord, Command, IO_BYTES, MAX_CALLS, MAX_COMMANDS, OUT_OFFSET, WORLD_BYTES, WorldView,
 };
 use ss_sim::script::ScriptHost;
-use wasmtime::{Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc};
+use wasmtime::{Caller, Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc};
 
 /// Fuel (roughly: wasm instructions) per mod per tick.
 pub const FUEL_PER_RUN: u64 = 5_000_000;
@@ -32,11 +37,19 @@ struct HostState {
 struct ModRt {
     id: String,
     ns: u32,
-    store: Store<HostState>,
-    memory: Memory,
-    run: TypedFunc<(), i32>,
+    engine: Engine,
+    pre: InstancePre<HostState>,
     io: usize,
+    logs: Vec<String>,
     disabled: bool,
+}
+
+fn new_store(engine: &Engine, seed_rng: Pcg32, fuel: u64) -> Result<Store<HostState>, String> {
+    let limits = StoreLimitsBuilder::new().memory_size(MEMORY_LIMIT).instances(1).tables(4).memories(1).build();
+    let mut store = Store::new(engine, HostState { rng: seed_rng, limits, logs: Vec::new() });
+    store.limiter(|s| &mut s.limits);
+    store.set_fuel(fuel).map_err(|e| e.to_string())?;
+    Ok(store)
 }
 
 pub struct WasmHost {
@@ -44,6 +57,10 @@ pub struct WasmHost {
     errors: Vec<String>,
     scratch: Vec<u8>,
     pub fuel_per_run: u64,
+    /// A failing mod stays disabled (default). Rollback netplay turns this off:
+    /// whether a call fails can depend on predicted inputs, so a failure must only
+    /// void that one call or peers could disagree about which mods are enabled.
+    pub sticky_disable: bool,
 }
 
 fn engine() -> Result<Engine, String> {
@@ -59,7 +76,8 @@ impl WasmHost {
     /// Compile and instantiate each `(mod_id, wasm bytes)`. Broken modules are
     /// reported in `errors()` and skipped.
     pub fn new(scripts: &[(String, Vec<u8>)]) -> Self {
-        let mut host = Self { mods: Vec::new(), errors: Vec::new(), scratch: vec![0; IO_BYTES], fuel_per_run: FUEL_PER_RUN };
+        let mut host =
+            Self { mods: Vec::new(), errors: Vec::new(), scratch: vec![0; IO_BYTES], fuel_per_run: FUEL_PER_RUN, sticky_disable: true };
         let engine = match engine() {
             Ok(e) => e,
             Err(e) => {
@@ -83,10 +101,7 @@ impl WasmHost {
                 return Err(format!("forbidden import {}.{} (only stackshot.rng / stackshot.log)", imp.module(), imp.name()));
             }
         }
-        let limits = StoreLimitsBuilder::new().memory_size(MEMORY_LIMIT).instances(1).tables(4).memories(1).build();
-        let mut store = Store::new(engine, HostState { rng: Pcg32::new(0, 1), limits, logs: Vec::new() });
-        store.limiter(|s| &mut s.limits);
-        store.set_fuel(FUEL_PER_RUN).map_err(|e| e.to_string())?;
+        let mut store = new_store(engine, Pcg32::new(0, 1), FUEL_PER_RUN)?;
         let mut linker: Linker<HostState> = Linker::new(engine);
         linker
             .func_wrap("stackshot", "rng", |mut c: Caller<'_, HostState>| -> i32 { c.data_mut().rng.next_u32() as i32 })
@@ -102,12 +117,13 @@ impl WasmHost {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let instance: Instance = linker.instantiate(&mut store, &module).map_err(|e| format!("instantiate: {e}"))?;
+        let pre = linker.instantiate_pre(&module).map_err(|e| format!("link: {e}"))?;
+        let instance = pre.instantiate(&mut store).map_err(|e| format!("instantiate: {e}"))?;
         let memory = instance.get_memory(&mut store, "memory").ok_or("missing export `memory`")?;
         let version: TypedFunc<(), i32> =
             instance.get_typed_func(&mut store, "ss_api_version").map_err(|e| format!("ss_api_version: {e}"))?;
         let io_fn: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "ss_io").map_err(|e| format!("ss_io: {e}"))?;
-        let run: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "ss_run").map_err(|e| format!("ss_run: {e}"))?;
+        let _: TypedFunc<(), i32> = instance.get_typed_func(&mut store, "ss_run").map_err(|e| format!("ss_run: {e}"))?;
         let v = version.call(&mut store, ()).map_err(|e| format!("ss_api_version trapped: {e}"))?;
         if v != ABI_VERSION {
             return Err(format!("ABI version {v}, engine supports {ABI_VERSION}"));
@@ -116,22 +132,7 @@ impl WasmHost {
         if !io.is_multiple_of(4) || io + IO_BYTES > memory.data_size(&store) {
             return Err(format!("ss_io() = {io:#x} is not a valid {IO_BYTES}-byte buffer"));
         }
-        Ok(ModRt { id: id.to_string(), ns: ss_mod_api::name_hash(id), store, memory, run, io, disabled: false })
-    }
-
-    pub fn mod_ids(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.mods.iter().map(|m| (m.id.as_str(), m.disabled))
-    }
-
-    /// Debug log lines a mod printed (drained).
-    pub fn take_logs(&mut self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for m in &mut self.mods {
-            for l in m.store.data_mut().logs.drain(..) {
-                out.push((m.id.clone(), l));
-            }
-        }
-        out
+        Ok(ModRt { id: id.to_string(), ns: ss_mod_api::name_hash(id), engine: engine.clone(), pre, io, logs: Vec::new(), disabled: false })
     }
 }
 
@@ -153,20 +154,32 @@ impl ScriptHost for WasmHost {
         let call_bytes: &[u8] = bytemuck::cast_slice(&calls[..n_calls]);
         self.scratch[WORLD_BYTES..WORLD_BYTES + call_bytes.len()].copy_from_slice(call_bytes);
         let input_len = WORLD_BYTES + n_calls * CALL_BYTES;
+        let sticky = self.sticky_disable;
         let fail = |m: &mut ModRt, errors: &mut Vec<String>, msg: String| {
-            m.disabled = true;
-            let msg = format!("{}: disabled: {msg}", m.id);
-            errors.push(msg.clone());
+            m.disabled |= sticky;
+            let msg = format!("{}: {}: {msg}", m.id, if sticky { "disabled" } else { "call failed" });
+            if errors.len() < 32 {
+                errors.push(msg.clone());
+            }
             Err(msg)
         };
-        if let Err(e) = m.memory.write(&mut m.store, m.io, &self.scratch[..input_len]) {
+        // Fresh instance per run (stateless scripts, see the module docs).
+        let mut store = match new_store(&m.engine, Pcg32::new(seed, ns as u64), fuel) {
+            Ok(st) => st,
+            Err(e) => return fail(m, &mut self.errors, e),
+        };
+        let instance = match m.pre.instantiate(&mut store) {
+            Ok(i) => i,
+            Err(e) => return fail(m, &mut self.errors, format!("instantiate: {e}")),
+        };
+        let (Some(memory), Ok(run)) = (instance.get_memory(&mut store, "memory"), instance.get_typed_func::<(), i32>(&mut store, "ss_run"))
+        else {
+            return fail(m, &mut self.errors, "missing exports".into());
+        };
+        if let Err(e) = memory.write(&mut store, m.io, &self.scratch[..input_len]) {
             return fail(m, &mut self.errors, format!("write I/O buffer: {e}"));
         }
-        m.store.data_mut().rng = Pcg32::new(seed, ns as u64);
-        if let Err(e) = m.store.set_fuel(fuel) {
-            return fail(m, &mut self.errors, e.to_string());
-        }
-        let n = match m.run.call(&mut m.store, ()) {
+        let n = match run.call(&mut store, ()) {
             Ok(n) => n,
             Err(e) => {
                 let why = match e.downcast_ref::<Trap>() {
@@ -182,15 +195,20 @@ impl ScriptHost for WasmHost {
         }
         // One read of the whole command block, then unaligned decode.
         let bytes = n as usize * COMMAND_BYTES;
-        if let Err(e) = m.memory.read(&m.store, m.io + OUT_OFFSET, &mut self.scratch[..bytes]) {
+        if let Err(e) = memory.read(&store, m.io + OUT_OFFSET, &mut self.scratch[..bytes]) {
             return fail(m, &mut self.errors, format!("read commands: {e}"));
         }
+        m.logs.append(&mut store.data_mut().logs);
         out.extend(self.scratch[..bytes].chunks_exact(COMMAND_BYTES).map(bytemuck::pod_read_unaligned::<Command>));
         Ok(())
     }
 
     fn errors(&self) -> &[String] {
         &self.errors
+    }
+
+    fn set_sticky_disable(&mut self, sticky: bool) {
+        self.sticky_disable = sticky;
     }
 }
 
@@ -272,5 +290,35 @@ mod tests {
         assert!(h.errors()[0].contains("ABI version"), "{:?}", h.errors());
         let garbage = WasmHost::new(&[("junk".to_string(), vec![0, 1, 2, 3])]);
         assert!(!garbage.errors().is_empty());
+    }
+
+    /// Counts its own calls in linear memory and a mutable global; both must reset.
+    const COUNTER: &str = r#"
+    (module
+      (memory (export "memory") 2)
+      (global $g (mut i32) (i32.const 0))
+      (func (export "ss_api_version") (result i32) i32.const 1)
+      (func (export "ss_io") (result i32) i32.const 0)
+      (func (export "ss_run") (result i32)
+        ;; counter in memory at 60000 and in the global; report the sum as effect of command 0
+        (i32.store (i32.const 60000) (i32.add (i32.load (i32.const 60000)) (i32.const 1)))
+        (global.set $g (i32.add (global.get $g) (i32.const 1)))
+        (i32.store (i32.const 32768) (i32.const 6))
+        (i32.store offset=12 (i32.const 32768) (i32.add (i32.load (i32.const 60000)) (global.get $g)))
+        (i32.const 1)))
+    "#;
+
+    #[test]
+    fn scripts_are_stateless_across_calls() {
+        let mut h = WasmHost::new(&[("ctr".to_string(), wat::parse_str(COUNTER).unwrap())]);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+        let ns = ss_mod_api::name_hash("ctr");
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let mut out = Vec::with_capacity(4);
+            h.run(ns, 1, &WorldView::default(), &[CallRecord { ns, ..Default::default() }], &mut out).unwrap();
+            seen.push(out[0].effect);
+        }
+        assert_eq!(seen, vec![2; 5], "memory/globals must start fresh every run");
     }
 }

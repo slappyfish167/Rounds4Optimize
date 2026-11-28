@@ -1,0 +1,13 @@
+[package]
+name = "ss_net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ss_sim.workspace = true
+ss_core.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+rayon.workspace = true
+ss_vfx = { path = "../vfx" }

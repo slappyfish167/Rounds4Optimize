@@ -1,0 +1,140 @@
+//! Real sockets on loopback: lobby handshake (including refusals) and a short
+//! rollback match between two threads.
+
+use std::time::{Duration, Instant};
+
+use ss_net::lobby::{Client, ClientStatus, Host, HostStatus, Setup};
+use ss_net::{Config, Session, State};
+use ss_sim::bot::Bot;
+use ss_sim::{SimConfig, World};
+
+fn world(setup: &Setup) -> World {
+    World::new(SimConfig { seed: setup.seed, players: setup.players, ..Default::default() })
+}
+
+fn setup() -> (Setup, u64) {
+    let mut s = Setup { seed: 4242, players: 2, input_delay: 3, map: "Foundry".into(), initial_checksum: 0 };
+    s.initial_checksum = world(&s).checksum();
+    (s, 0xFEED_FACE_CAFE_BEEF)
+}
+
+fn wait<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let t0 = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn mismatched_mods_are_refused() {
+    let (s, hash) = setup();
+    let mut host = Host::new("127.0.0.1:0", s, hash).unwrap();
+    let addr = host.local_addr();
+    let mut client = Client::connect(&addr.to_string(), hash ^ 1).unwrap();
+    let why = wait("rejection", || {
+        host.poll();
+        match client.poll() {
+            ClientStatus::Rejected(w) => Some(w),
+            _ => None,
+        }
+    });
+    assert!(why.contains("mod set mismatch"), "{why}");
+    assert!(host.rejected.iter().any(|r| r.contains("mod set")));
+}
+
+#[test]
+fn initial_state_mismatch_is_refused_by_the_client() {
+    let (s, hash) = setup();
+    let mut host = Host::new("127.0.0.1:0", s.clone(), hash).unwrap();
+    let mut client = Client::connect(&host.local_addr().to_string(), hash).unwrap();
+    let got = wait("welcome", || {
+        host.poll();
+        match client.poll() {
+            ClientStatus::Welcomed(i, st) => Some((i, st)),
+            _ => None,
+        }
+    });
+    assert_eq!(got.0, 1);
+    assert_eq!(got.1, s);
+    assert!(client.confirm(s.initial_checksum ^ 1).unwrap_err().contains("initial state mismatch"));
+    // A refused client reports the reason and the host forgets it.
+    assert!(matches!(client.poll(), ClientStatus::Rejected(_)));
+}
+
+#[test]
+fn handshake_then_real_match_over_udp() {
+    let (s, hash) = setup();
+    let host_setup = s.clone();
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+
+    let host_thread = std::thread::spawn(move || {
+        let mut host = Host::new("127.0.0.1:0", host_setup.clone(), hash).unwrap();
+        addr_tx.send(host.local_addr()).unwrap();
+        wait("clients", || (host.poll() == HostStatus::Ready).then_some(()));
+        let (transport, me) = host.finish();
+        play(transport, me, &host_setup)
+    });
+    let addr = addr_rx.recv().unwrap();
+    let client_thread = std::thread::spawn(move || {
+        let mut c = Client::connect(&addr.to_string(), hash).unwrap();
+        let setup = wait("welcome", || match c.poll() {
+            ClientStatus::Welcomed(_, s) => Some(s),
+            _ => None,
+        });
+        c.confirm(world(&setup).checksum()).expect("initial state matches");
+        wait("start", || (c.poll() == ClientStatus::Ready).then_some(()));
+        let (transport, me, setup) = c.finish().unwrap();
+        play(transport, me, &setup)
+    });
+    let a = host_thread.join().unwrap();
+    let b = client_thread.join().unwrap();
+    assert!(a.0 == State::Running && b.0 == State::Running, "{:?} {:?}", a.0, b.0);
+    assert!(a.1 > 300 && b.1 > 300, "confirmed {} / {}", a.1, b.1);
+    // Same checkpoint sums at every common frame.
+    let mut common = 0;
+    for (f, sa) in &a.2 {
+        if let Some((_, sb)) = b.2.iter().find(|(g, _)| g == f) {
+            assert_eq!(sa, sb, "checkpoint {f}");
+            common += 1;
+        }
+    }
+    assert!(common >= 5, "{common} common checkpoints");
+}
+
+fn play(transport: ss_net::UdpTransport, me: u8, setup: &Setup) -> (State, u32, Vec<(u32, u64)>) {
+    let mut w = world(setup);
+    let mut cfg = Config::new(setup.players, me);
+    cfg.input_delay = setup.input_delay;
+    let mut sess = Session::new(cfg, transport, &w);
+    let mut bot = Bot::new(5 + me as u64);
+    let t0 = Instant::now();
+    let mut sums = Vec::new();
+    let mut tick = 0u64;
+    while t0.elapsed() < Duration::from_secs(4) {
+        let now = t0.elapsed().as_millis() as u64;
+        // Fixed 120 Hz pacing.
+        if now * 120 / 1000 >= tick {
+            tick += 1;
+            if sess.should_wait() {
+                sess.pump(now);
+            } else {
+                let input = bot.think(&w, me as usize);
+                sess.update(&mut w, input, now, &mut |w| w.visuals.clear());
+            }
+            let f = sess.confirmed_frame() / ss_net::CHECK_INTERVAL * ss_net::CHECK_INTERVAL;
+            if f > 0
+                && let Some(s) = sess.checkpoint(f)
+                && sums.last().is_none_or(|(g, _)| *g != f)
+            {
+                sums.push((f, s));
+            }
+        } else {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+    (sess.state(), sess.confirmed_frame(), sums)
+}

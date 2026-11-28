@@ -1,0 +1,378 @@
+//! Host / join handshake over UDP.
+//!
+//! ```text
+//! client                         host
+//!   Join{sim_version, mod_hash} ->           (resent every 250 ms)
+//!                              <- Welcome{index, setup}     or Reject{reason}
+//!   (client builds the world from `setup` and compares the initial checksum)
+//!                              <- Start{roster}             (resent until Ready)
+//!   Ready ->
+//! ```
+//!
+//! The host verifies the **mod-set hash** and the **sim version**; the client
+//! verifies the **initial state checksum** (it covers seed, map, cards, mods and
+//! every sim constant). Any mismatch refuses the match with a readable reason
+//! instead of letting it start and desync.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+use crate::transport::UdpTransport;
+use crate::wire::{Kind, Reader, Writer};
+
+/// Bump when sim behaviour changes in a way that breaks lockstep with older builds.
+pub const SIM_VERSION: u32 = 1;
+
+/// Match parameters chosen by the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Setup {
+    pub seed: u64,
+    pub players: u8,
+    pub input_delay: u32,
+    pub map: String,
+    /// Checksum of the host's initial world (verified by every client).
+    pub initial_checksum: u64,
+}
+
+pub fn encode_ready(out: &mut Vec<u8>) {
+    Writer::new(out).header(Kind::Ready);
+}
+
+fn encode_reject(out: &mut Vec<u8>, why: &str) {
+    Writer::new(out).header(Kind::Reject).str(why);
+}
+
+fn put_addr(w: &mut Writer, a: Option<SocketAddr>) {
+    match a {
+        None => {
+            w.u8(0);
+        }
+        Some(SocketAddr::V4(a)) => {
+            w.u8(4).bytes(&a.ip().octets()).u16(a.port());
+        }
+        Some(SocketAddr::V6(a)) => {
+            w.u8(6).bytes(&a.ip().octets()).u16(a.port());
+        }
+    }
+}
+
+fn get_addr(r: &mut Reader) -> Option<Option<SocketAddr>> {
+    Some(match r.u8()? {
+        0 => None,
+        4 => {
+            let o: [u8; 4] = r.bytes(4)?.try_into().ok()?;
+            Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(o)), r.u16()?))
+        }
+        6 => {
+            let o: [u8; 16] = r.bytes(16)?.try_into().ok()?;
+            Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(o)), r.u16()?))
+        }
+        _ => return None,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostStatus {
+    /// `joined` of `needed` clients have connected.
+    Waiting { joined: usize, needed: usize },
+    /// Everyone has acknowledged Start: call [`Host::finish`].
+    Ready,
+    /// Gave up (a client vanished before acknowledging).
+    Failed(String),
+}
+
+pub struct Host {
+    sock: UdpTransport,
+    setup: Setup,
+    mod_hash: u64,
+    /// `clients[i]` is player `i + 1`.
+    clients: Vec<SocketAddr>,
+    acked: Vec<bool>,
+    last_start: Option<Instant>,
+    started_at: Option<Instant>,
+    buf: Vec<u8>,
+    out: Vec<u8>,
+    /// Rejections sent (for the UI / tests).
+    pub rejected: Vec<String>,
+}
+
+impl Host {
+    pub fn new(bind: &str, setup: Setup, mod_hash: u64) -> io::Result<Self> {
+        Ok(Self {
+            sock: UdpTransport::bind(bind)?,
+            setup,
+            mod_hash,
+            clients: Vec::new(),
+            acked: Vec::new(),
+            last_start: None,
+            started_at: None,
+            buf: Vec::new(),
+            out: Vec::new(),
+            rejected: Vec::new(),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.sock.local_addr()
+    }
+
+    fn roster_packet(&mut self) {
+        let mut w = Writer::new(&mut self.out);
+        w.header(Kind::Start).u8(self.setup.players);
+        put_addr(&mut w, None); // the host itself: clients use the address they dialled
+        for c in &self.clients {
+            put_addr(&mut w, Some(*c));
+        }
+    }
+
+    /// Drive the handshake; call every few milliseconds.
+    pub fn poll(&mut self) -> HostStatus {
+        let needed = self.setup.players as usize - 1;
+        while let Some(from) = self.sock.recv_from(&mut self.buf) {
+            let buf = std::mem::take(&mut self.buf);
+            let mut r = Reader::new(&buf);
+            match r.header() {
+                Some(Kind::Join) => self.on_join(from, &mut r),
+                Some(Kind::Ready) => {
+                    if let Some(i) = self.clients.iter().position(|c| *c == from) {
+                        self.acked[i] = true;
+                    }
+                }
+                Some(Kind::Reject) => {
+                    if let Some(i) = self.clients.iter().position(|c| *c == from) {
+                        let why = r.str().unwrap_or_default();
+                        self.clients.remove(i);
+                        self.acked.remove(i);
+                        self.last_start = None;
+                        self.started_at = None;
+                        self.rejected.push(format!("client left: {why}"));
+                    }
+                }
+                _ => {}
+            }
+            self.buf = buf;
+        }
+        if self.clients.len() < needed {
+            return HostStatus::Waiting { joined: self.clients.len(), needed };
+        }
+        let now = Instant::now();
+        let t0 = *self.started_at.get_or_insert(now);
+        if self.acked.iter().all(|a| *a) {
+            return HostStatus::Ready;
+        }
+        if now.duration_since(t0) > Duration::from_secs(10) {
+            return HostStatus::Failed("a client never acknowledged the start".into());
+        }
+        if self.last_start.is_none_or(|t| now.duration_since(t) > Duration::from_millis(200)) {
+            self.roster_packet();
+            for (i, c) in self.clients.iter().enumerate() {
+                if !self.acked[i] {
+                    self.sock.send_to(*c, &self.out);
+                }
+            }
+            self.last_start = Some(now);
+        }
+        HostStatus::Waiting { joined: self.clients.len(), needed }
+    }
+
+    fn on_join(&mut self, from: SocketAddr, r: &mut Reader) {
+        let (Some(ver), Some(hash)) = (r.u32(), r.u64()) else { return };
+        let why = if ver != SIM_VERSION {
+            Some(format!("sim version mismatch (host {SIM_VERSION}, you {ver})"))
+        } else if hash != self.mod_hash {
+            Some(format!("mod set mismatch (host {:016x}, you {hash:016x}): install the same mods", self.mod_hash))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            encode_reject(&mut self.out, &why);
+            self.sock.send_to(from, &self.out);
+            self.rejected.push(why);
+            return;
+        }
+        let idx = match self.clients.iter().position(|c| *c == from) {
+            Some(i) => i,
+            None if self.clients.len() < self.setup.players as usize - 1 => {
+                self.clients.push(from);
+                self.acked.push(false);
+                self.clients.len() - 1
+            }
+            None => {
+                encode_reject(&mut self.out, "match is full");
+                self.sock.send_to(from, &self.out);
+                return;
+            }
+        };
+        let s = &self.setup;
+        Writer::new(&mut self.out)
+            .header(Kind::Welcome)
+            .u8(idx as u8 + 1)
+            .u8(s.players)
+            .u64(s.seed)
+            .u32(s.input_delay)
+            .str(&s.map)
+            .u64(s.initial_checksum);
+        self.sock.send_to(from, &self.out);
+    }
+
+    /// Hand over the socket with every peer address set. Player 0 is the host.
+    pub fn finish(self) -> (UdpTransport, u8) {
+        let mut t = self.sock;
+        t.peers = std::iter::once(None).chain(self.clients.iter().map(|c| Some(*c))).collect();
+        (t, 0)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClientStatus {
+    Connecting,
+    /// Got the setup; build the world and call [`Client::confirm`].
+    Welcomed(u8, Setup),
+    /// Waiting for the other players.
+    Waiting,
+    Ready,
+    Rejected(String),
+}
+
+pub struct Client {
+    sock: UdpTransport,
+    host: SocketAddr,
+    sim_version: u32,
+    mod_hash: u64,
+    last_join: Option<Instant>,
+    welcomed: Option<(u8, Setup)>,
+    reported: bool,
+    /// The caller verified the initial state; only then do we acknowledge Start.
+    confirmed: bool,
+    roster: Option<Vec<Option<SocketAddr>>>,
+    rejected: Option<String>,
+    buf: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl Client {
+    pub fn connect(host: &str, mod_hash: u64) -> io::Result<Self> {
+        let host =
+            host.to_socket_addrs()?.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cannot resolve host address"))?;
+        let bind = if host.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+        Ok(Self {
+            sock: UdpTransport::bind(bind)?,
+            host,
+            sim_version: SIM_VERSION,
+            mod_hash,
+            last_join: None,
+            welcomed: None,
+            reported: false,
+            confirmed: false,
+            roster: None,
+            rejected: None,
+            buf: Vec::new(),
+            out: Vec::new(),
+        })
+    }
+
+    pub fn poll(&mut self) -> ClientStatus {
+        while let Some(from) = self.sock.recv_from(&mut self.buf) {
+            if from != self.host {
+                continue;
+            }
+            let buf = std::mem::take(&mut self.buf);
+            let mut r = Reader::new(&buf);
+            match r.header() {
+                Some(Kind::Welcome) => {
+                    if let (Some(idx), Some(players), Some(seed), Some(delay), Some(map), Some(sum)) =
+                        (r.u8(), r.u8(), r.u64(), r.u32(), r.str(), r.u64())
+                        && (2..=4).contains(&players)
+                        && idx < players
+                        && idx > 0
+                        && self.welcomed.is_none()
+                    {
+                        self.welcomed = Some((idx, Setup { seed, players, input_delay: delay, map, initial_checksum: sum }));
+                    }
+                }
+                Some(Kind::Start) => {
+                    if let Some(n) = r.u8()
+                        && self.confirmed
+                        && self.welcomed.as_ref().is_some_and(|(_, s)| s.players == n)
+                    {
+                        let mut roster = Vec::new();
+                        for _ in 0..n {
+                            match get_addr(&mut r) {
+                                Some(a) => roster.push(a),
+                                None => {
+                                    roster.clear();
+                                    break;
+                                }
+                            }
+                        }
+                        if roster.len() == n as usize {
+                            self.roster = Some(roster);
+                            encode_ready(&mut self.out);
+                            self.sock.send_to(self.host, &self.out);
+                        }
+                    }
+                }
+                Some(Kind::Reject) => self.rejected = Some(r.str().unwrap_or_else(|| "refused".into())),
+                _ => {}
+            }
+            self.buf = buf;
+        }
+        if let Some(why) = &self.rejected {
+            return ClientStatus::Rejected(why.clone());
+        }
+        if let Some((idx, setup)) = &self.welcomed {
+            if !self.reported {
+                self.reported = true;
+                return ClientStatus::Welcomed(*idx, setup.clone());
+            }
+            return if self.roster.is_some() { ClientStatus::Ready } else { ClientStatus::Waiting };
+        }
+        let now = Instant::now();
+        if self.last_join.is_none_or(|t| now.duration_since(t) > Duration::from_millis(250)) {
+            Writer::new(&mut self.out).header(Kind::Join).u32(self.sim_version).u64(self.mod_hash);
+            self.sock.send_to(self.host, &self.out);
+            self.last_join = Some(now);
+        }
+        ClientStatus::Connecting
+    }
+
+    /// Compare our freshly built initial world with the host's. On mismatch the host is
+    /// told and the match is refused locally.
+    pub fn confirm(&mut self, local_checksum: u64) -> Result<(), String> {
+        let Some((_, s)) = &self.welcomed else { return Err("not welcomed yet".into()) };
+        if s.initial_checksum != local_checksum {
+            let why = format!(
+                "initial state mismatch (host {:016x}, ours {local_checksum:016x}): different map, cards, mods or build",
+                s.initial_checksum
+            );
+            encode_reject(&mut self.out, &why);
+            self.sock.send_to(self.host, &self.out);
+            self.rejected = Some(why.clone());
+            return Err(why);
+        }
+        self.confirmed = true;
+        Ok(())
+    }
+
+    /// Transport with all peer addresses set, and our player index.
+    pub fn finish(self) -> Option<(UdpTransport, u8, Setup)> {
+        let (idx, setup) = self.welcomed?;
+        let roster = self.roster?;
+        let mut t = self.sock;
+        t.peers = roster
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if i == 0 {
+                    Some(self.host)
+                } else if i as u8 == idx {
+                    None
+                } else {
+                    a
+                }
+            })
+            .collect();
+        Some((t, idx, setup))
+    }
+}

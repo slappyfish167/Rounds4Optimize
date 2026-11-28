@@ -310,6 +310,30 @@ impl ProjectilePool {
         for_each_column!(self, clear);
     }
 
+    /// An empty pool used as a rollback snapshot target (grows to what it stores).
+    pub fn snapshot_target() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// Copy all live projectiles (and the id counter) from `o`, reusing this
+    /// pool's buffers. No allocation once the buffers have grown to the working size.
+    pub fn copy_state_from(&mut self, o: &ProjectilePool) {
+        self.next_id = o.next_id;
+        for_each_column!(self, clear);
+        self.pos.extend_from_slice(&o.pos);
+        self.vel.extend_from_slice(&o.vel);
+        self.prev.extend_from_slice(&o.prev);
+        self.anchor.extend_from_slice(&o.anchor);
+        self.radius.extend_from_slice(&o.radius);
+        self.damage.extend_from_slice(&o.damage);
+        self.life.extend_from_slice(&o.life);
+        self.bounces.extend_from_slice(&o.bounces);
+        self.merged.extend_from_slice(&o.merged);
+        self.flags.extend_from_slice(&o.flags);
+        self.meta.extend_from_slice(&o.meta);
+        self.id.extend_from_slice(&o.id);
+    }
+
     /// Remove index `i` by swapping in the last element. O(1), deterministic.
     #[inline]
     pub fn swap_remove(&mut self, i: usize) {
