@@ -225,6 +225,28 @@ enum Dmg {
     Hazard,
 }
 
+/// Per-player counters for the whole session (never reset between matches):
+/// deterministic, snapshotted and checksummed, so platform achievements/stats can
+/// read them safely under rollback (only committing values from confirmed frames).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Career {
+    pub shots: u32,
+    pub kills: u32,
+    pub deaths: u32,
+    pub parries: u32,
+    pub blocks: u32,
+    pub abilities: u32,
+    pub rounds_won: u32,
+    pub matches_won: u32,
+    /// Matches won without the opponents scoring a round.
+    pub flawless_wins: u32,
+    pub cards_picked: u32,
+    /// Most cards held at once.
+    pub peak_cards: u32,
+    /// Most live projectiles in the arena while this player was in a fight.
+    pub peak_bullets: u32,
+}
+
 pub struct World {
     pub phases: PhaseTimes,
     pub tick: u64,
@@ -251,6 +273,8 @@ pub struct World {
     pub stats: TickStats,
     pub cards: CardPool,
     pub loadouts: Vec<Loadout>,
+    /// Session-long per-player counters (achievements / stats).
+    pub career: Vec<Career>,
     /// Equalizer: (card slot, seconds) disabled per player.
     pub disabled: Vec<Option<(usize, f32)>>,
     pub law: Option<Law>,
@@ -318,6 +342,7 @@ impl World {
             stats: TickStats::default(),
             cards: cfg.cards,
             loadouts: Vec::with_capacity(np),
+            career: vec![Career::default(); np],
             disabled: vec![None; np],
             law: None,
             law_rounds_left: 0,
@@ -468,6 +493,12 @@ impl World {
             };
             self.threats = self.projectiles.integrate(&sw);
         });
+        let live = self.projectiles.len() as u32;
+        for (c, p) in self.career.iter_mut().zip(&self.players) {
+            if p.alive {
+                c.peak_bullets = c.peak_bullets.max(live);
+            }
+        }
 
         // 3. Flagged projectiles (most have no flag: test 4 at a time).
         phase!(self, 2, {
@@ -644,6 +675,7 @@ impl World {
     }
 
     fn fire(&mut self, pi: usize) {
+        self.career[pi].shots += 1;
         let p = &self.players[pi];
         let gun = p.gun; // plain data, no heap
         let arch_i = gun.archetype;
@@ -696,6 +728,7 @@ impl World {
 
     fn use_ability(&mut self, i: usize, input: PlayerInput) {
         let Some(kind) = self.loadouts[i].ability else { return };
+        self.career[i].abilities += 1;
         let l = &self.loadouts[i];
         let (aoe, knock_mul, deploy_hp, extra_time, explode) =
             (l.ability_aoe, l.ability_knockback, l.deploy_hp, l.deploy_extra_time, l.deploy_explode);
@@ -1007,6 +1040,7 @@ impl World {
             }
             p.shield = (p.shield - (dmg / 200.0).max(0.05)).max(0.0);
             self.stats.blocks += 1;
+            self.career[pi].blocks += 1;
             let pos = p.pos;
             self.visuals.push(tick, VisualKind::Block, pi as u8, pos, -dmath::normalize_or(knock, Vec2::Y), dmg);
             self.events.push(SimEvent {
@@ -1091,6 +1125,10 @@ impl World {
         } else {
             NO_PLAYER
         };
+        self.career[pi].deaths += 1;
+        if killer != NO_PLAYER {
+            self.career[killer as usize].kills += 1;
+        }
         self.events.push(SimEvent {
             kind: EventKind::Kill,
             depth,
@@ -1305,6 +1343,7 @@ impl World {
         let (pos, dmg, id) = (pool.pos[i], pool.damage[i], pool.id[i]);
         self.players[parrier].parry_success = true;
         self.stats.parries += 1;
+        self.career[parrier].parries += 1;
         self.events.push(SimEvent {
             kind: EventKind::Parry,
             depth,
@@ -1903,6 +1942,7 @@ impl World {
                 }
                 if let Some(w) = winner {
                     self.players[w as usize].score += 1;
+                    self.career[w as usize].rounds_won += 1;
                 }
                 // A law lasts for two completed rounds.
                 if self.law_rounds_left > 0 {
@@ -1914,6 +1954,11 @@ impl World {
                 if let Some(w) = winner
                     && self.players[w as usize].score >= self.rounds_to_win
                 {
+                    let c = &mut self.career[w as usize];
+                    c.matches_won += 1;
+                    if self.players.iter().all(|p| p.index == w || p.score == 0) {
+                        c.flawless_wins += 1;
+                    }
                     self.phase = RoundPhase::MatchOver { timer_ticks: 420, winner: w };
                     return;
                 }
@@ -2009,6 +2054,10 @@ impl World {
             if ps.chosen_ticks >= PICK_REVEAL {
                 let picker = ps.picker as usize;
                 self.give_card(picker, ps.offers[c as usize]);
+                let held = self.players[picker].cards.len() as u32;
+                let cr = &mut self.career[picker];
+                cr.cards_picked += 1;
+                cr.peak_cards = cr.peak_cards.max(held);
                 if ps.queue != 0 {
                     self.start_pick(ps.queue);
                 } else {
@@ -2261,6 +2310,20 @@ impl World {
             RoundPhase::MatchOver { winner, .. } => h.u32(winner as u32),
             RoundPhase::Fighting => {}
         }
+        for c in &self.career {
+            h.u32s(&[
+                c.shots,
+                c.kills,
+                c.deaths,
+                c.parries,
+                c.blocks,
+                c.abilities,
+                c.rounds_won,
+                c.matches_won,
+                c.cards_picked,
+                c.peak_bullets,
+            ]);
+        }
         for d in &self.disabled {
             h.u64(d.map_or(u64::MAX, |(slot, secs)| (slot as u64) << 32 | secs.to_bits() as u64));
         }
@@ -2315,6 +2378,7 @@ pub struct Snapshot {
     rounds_to_win: u32,
     rng: Pcg32,
     players: Vec<Player>,
+    career: Vec<Career>,
     disabled: Vec<Option<(usize, f32)>>,
     deployables: Vec<Deployable>,
     fields: Vec<Field>,
@@ -2339,6 +2403,7 @@ impl Snapshot {
             rounds_to_win: 0,
             rng: Pcg32::new(0, 0),
             players: Vec::new(),
+            career: Vec::new(),
             disabled: Vec::new(),
             deployables: Vec::new(),
             fields: Vec::new(),
@@ -2390,6 +2455,7 @@ impl World {
                 None => snap.players.push(p.clone()),
             }
         }
+        snap.career.clone_from(&self.career);
         snap.disabled.clone_from(&self.disabled);
         snap.deployables.clone_from(&self.deployables);
         snap.fields.clone_from(&self.fields);
@@ -2417,6 +2483,7 @@ impl World {
         for (d, s) in self.players.iter_mut().zip(&snap.players) {
             d.copy_from(s);
         }
+        self.career.clone_from(&snap.career);
         self.disabled.clone_from(&snap.disabled);
         self.deployables.clone_from(&snap.deployables);
         self.fields.clone_from(&snap.fields);

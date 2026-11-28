@@ -7,6 +7,7 @@ It's built for **massive performance and stability** (bullet hell that never cra
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): the design (tick pipeline, storage, budgets, degradation, render graph, mod API, determinism).
 - [`MODDING.md`](MODDING.md): how to make a mod (cards, maps, VFX, bullet shaders, WASM scripts).
 - [`NETCODE.md`](NETCODE.md): rollback netplay (lobby, prediction, rollback, desync detection, tests, soak).
+- [`STEAM.md`](STEAM.md): Steamworks integration (lobbies + relay networking, achievements, rich presence, Workshop, Deck, packaging, partner-site checklist).
 
 **Status: M1–M6 done**, including the ability-slot / parry / arena-law design additions, modding and rollback netplay. Next up is M7 (polish).
 
@@ -61,6 +62,8 @@ cargo run --release -- --vfx-editor         # VFX previewer/tuner; S saves mod e
 cargo run --release -- --host --players 2   # host a rollback netplay match (UDP, port 7777)
 cargo run --release -- --join 192.168.1.5:7777
 cargo run --release -- --net-sim 80,30,8    # bot opponent over a simulated 80 ms / 30 ms jitter / 8% loss link
+cargo run --release --features steam -- --steam-host 2              # Steam lobby; friends join via the overlay invite
+cargo run --release --features steam -- --workshop-upload mods/my_mod  # publish a mod to the Workshop
 ```
 
 **Controls:** `A`/`D` move · `W`/`Space` jump (hold for height, wall-jump off walls) · mouse aim · `LMB` fire ·
@@ -87,6 +90,7 @@ engine/sim      ss_sim     SoA projectile pool, map + collision grid, spatial ha
 engine/render   ss_render  wgpu HDR renderer, bloom, composite, trails, flashes, procedural animation, overlay
 engine/vfx      ss_vfx     GPU particles (compute), decals, 2D lights, distortion, quality presets, budget scaler, juice, VFX RON
 engine/mods     ss_mods    mod discovery, manifests, semver/deps, load order, mod-set hash, card/map/vfx/shader/script loading
+engine/platform ss_platform Steam (feature `steam`) or offline: lobbies, relay transport, achievements, presence, Workshop
 engine/net      ss_net     rollback session, wire format, lobby (mod-hash + initial-state checks), UDP + simulated network
 engine/script   ss_script  wasmtime host: fuel + memory limits, import allow-list, batched calls, disable-on-error
 mod_api         ss_mod_api the versioned mod ABI (no_std) + guest SDK (`export_mod!`)
@@ -166,6 +170,15 @@ Profiled first (`cargo run --release -p ss_sim --features profile --example prof
 - **GPU-simulate the bullets.** The sim must be bit-identical across machines for rollback netcode, and GPUs don't guarantee that across vendors. Hit results would also have to be read back, adding frame latency. The GPU is for cosmetic work: particles, trails, bloom (M3).
 - **More threads.** Already at ~85% scaling efficiency, and what remains is 95% inside one parallel loop.
 - **Wider SIMD** (`-C target-cpu=x86-64-v3`): measured, no change. The loop is scalar and branchy. Real SIMD needs a structure-of-scalar-columns rewrite, worth it only if a profile on target hardware says integrate is still the bottleneck.
+
+## Steam integration
+
+Behind `--features steam` (steamworks-rs; the default build has no Steam dependency). Covered: init with relaunch-through-Steam;
+lobbies with overlay invites and join-from-friends-list (verified mod set, version and initial state); P2P over Steam Datagram Relay
+for the rollback netcode; 15 achievements and 14 stats that only count confirmed frames; rich presence; Workshop (subscribed mods load
+automatically, `--workshop-upload`, auto-download of a host's mods); overlay pause; Steam Deck fullscreen; packaging and SteamPipe scripts; a
+golden cross-platform checksum test in CI. Details, the partner-site checklist and what still needs a real Steam account to verify:
+[`STEAM.md`](STEAM.md).
 
 ## M6 report: rollback netcode
 

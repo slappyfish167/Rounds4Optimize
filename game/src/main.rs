@@ -15,6 +15,10 @@
 //!   stackshot --join HOST:PORT                      join one (mod set, sim version and initial state are verified)
 //!   stackshot --net-sim LAT[,JITTER[,LOSS]]         bot opponent in this process over a simulated lossy network
 //!   stackshot --net-delay TICKS                     input delay in 120 Hz ticks (default 3)
+//!   stackshot --steam-host [N]                      Steam lobby for N players; friends are invited via the overlay
+//!   stackshot --steam-join LOBBY_ID                 join a Steam lobby (Steam also passes +connect_lobby ID)
+//!   stackshot --workshop-upload DIR [--change-note TEXT]   publish / update a mod folder on the Steam Workshop
+//!   stackshot --no-steam                            skip Steam even in a Steam build; --fullscreen for borderless fullscreen
 //!
 //! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/S tap = parry / hold = block, Shift/E ability, F3 overlay, T theme,
 //! F4 quality preset, F5 reduced shake/flash mode, F6-F9 toggle decals/lights/distortion/particles, Esc quit.
@@ -23,6 +27,7 @@ mod editor;
 mod hud;
 mod mods;
 mod netplay;
+mod platform_glue;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -80,6 +85,12 @@ struct Args {
     net_delay: u32,
     seed_set: bool,
     players: u8,
+    no_steam: bool,
+    steam_host: Option<u8>,
+    steam_join: Option<u64>,
+    fullscreen: bool,
+    workshop_upload: Option<std::path::PathBuf>,
+    change_note: String,
 }
 
 fn parse_args() -> Args {
@@ -112,6 +123,12 @@ fn parse_args() -> Args {
         net_delay: 3,
         seed_set: false,
         players: 2,
+        no_steam: false,
+        steam_host: None,
+        steam_join: None,
+        fullscreen: false,
+        workshop_upload: None,
+        change_note: String::from("Update"),
     };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
@@ -176,6 +193,15 @@ fn parse_args() -> Args {
             }
             "--players" => a.players = it.next().and_then(|v| v.parse().ok()).unwrap_or(2u8).clamp(2, 4),
             "--net-delay" => a.net_delay = it.next().and_then(|v| v.parse().ok()).unwrap_or(3u32).min(12),
+            "--no-steam" => a.no_steam = true,
+            "--fullscreen" => a.fullscreen = true,
+            "--steam-host" => {
+                let n = it.next_if(|v| v.parse::<u8>().is_ok()).and_then(|v| v.parse().ok()).unwrap_or(2u8);
+                a.steam_host = Some(n.clamp(2, 4));
+            }
+            "--steam-join" | "+connect_lobby" => a.steam_join = it.next().and_then(|v| v.parse().ok()),
+            "--workshop-upload" => a.workshop_upload = it.next().map(std::path::PathBuf::from),
+            "--change-note" => a.change_note = it.next().unwrap_or_default(),
             "--host" => {
                 let port = it.next_if(|v| v.parse::<u16>().is_ok()).and_then(|v| v.parse().ok()).unwrap_or(7777);
                 a.net = Some(netplay::NetMode::Host { port, players: 2 });
@@ -217,15 +243,22 @@ fn parse_args() -> Args {
 }
 
 fn load_mods(args: &Args) -> mods::ModRuntime {
+    load_mods_with(args, &[])
+}
+
+/// Mod roots: `--mods` (or ./mods) plus installed Steam Workshop items.
+fn load_mods_with(args: &Args, workshop: &[std::path::PathBuf]) -> mods::ModRuntime {
     if args.no_mods {
         return mods::ModRuntime::none();
     }
-    let roots = if args.mods.is_empty() {
-        let d = std::path::PathBuf::from("mods");
-        if d.is_dir() { vec![d] } else { Vec::new() }
+    let mut roots = if args.mods.is_empty() {
+        // ./mods, else the folder next to the executable (Steam installs).
+        let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("mods")));
+        [Some(std::path::PathBuf::from("mods")), exe_dir].into_iter().flatten().find(|d| d.is_dir()).into_iter().collect()
     } else {
         args.mods.clone()
     };
+    roots.extend(workshop.iter().cloned());
     let m = mods::ModRuntime::load(roots);
     m.print();
     m
@@ -363,6 +396,10 @@ struct Game {
     dev: bool,
     editor: Option<editor::Editor>,
     shift: bool,
+    /// Steam / offline platform services.
+    glue: platform_glue::Glue,
+    requests: Vec<platform_glue::Request>,
+    args: Args,
 }
 
 /// Feed one tick's visual events to the cosmetic systems.
@@ -388,8 +425,19 @@ impl Game {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f64();
         self.last = now;
-        let ticks = self.timestep.advance(dt);
+        let mut ticks = self.timestep.advance(dt);
         let human = !self.bot_controlled();
+        // Platform: callbacks, lobby progress, invites, presence, stats.
+        let mut reqs = std::mem::take(&mut self.requests);
+        self.glue.frame(&self.world, self.me, self.net.is_some(), self.mods.set.hash, &mut reqs);
+        for r in reqs.drain(..) {
+            self.handle_request(r);
+        }
+        self.requests = reqs;
+        // Offline: the Steam overlay pauses the match (netplay can't pause).
+        if self.net.is_none() && self.glue.overlay_active() {
+            ticks = 0;
+        }
         // Dev mode: hot-reload mods when their files change.
         if self.dev && self.mods.changed() {
             self.mods.reload(&mut self.world, &mut self.renderer, &self.gpu.device, &self.gpu.queue);
@@ -411,9 +459,14 @@ impl Game {
                 } else {
                     self.bots[self.me].think(&self.world, self.me)
                 };
-                let (visuals, renderer, scratch, legacy) =
-                    (&mut self.visuals, &mut self.renderer, &mut self.flash_events, self.legacy_flashes);
-                net.tick(&mut self.world, input, &mut |ev| feed_visuals(visuals, renderer, scratch, legacy, ev));
+                let (visuals, renderer, scratch, legacy, glue) =
+                    (&mut self.visuals, &mut self.renderer, &mut self.flash_events, self.legacy_flashes, &mut self.glue);
+                net.tick(&mut self.world, input, &mut |w, ev| {
+                    feed_visuals(visuals, renderer, scratch, legacy, ev);
+                    glue.observe(w);
+                });
+                // Achievements only count frames whose inputs everyone has confirmed.
+                glue.commit(net.sess.confirmed_frame() as u64);
                 continue;
             }
             let p0 = if editing {
@@ -427,6 +480,8 @@ impl Game {
             self.world.step(&[p0, p1]);
             feed_visuals(&mut self.visuals, &mut self.renderer, &mut self.flash_events, self.legacy_flashes, self.world.visuals.as_slice());
             self.world.visuals.clear();
+            self.glue.observe(&self.world);
+            self.glue.commit(self.world.tick);
         }
         let sim_ms = t0.elapsed().as_secs_f32() * 1e3;
         self.visuals.update(dt as f32, &self.world);
@@ -443,17 +498,16 @@ impl Game {
             ed.update(&mut self.renderer, dt as f32, self.world.map.size * 0.5);
         }
         let alpha = self.timestep.alpha();
-        let mut lines;
-        let overlay: &[String] = match &self.net {
-            Some(n) => {
-                lines = self.mod_lines.clone();
-                lines.extend(n.lines());
-                &lines
-            }
-            None => &self.mod_lines,
-        };
+        let mut lines = self.mod_lines.clone();
+        lines.extend(self.glue.lines());
+        if let Some(n) = &self.net {
+            lines.extend(n.lines());
+        }
+        let overlay: &[String] = &lines;
         if let Some(e) = self.net.as_ref().and_then(|n| n.ended.clone()) {
             self.perf.toast(e); // re-armed every frame: stays up until quit
+        } else if let Some(b) = self.glue.banner() {
+            self.perf.toast(b.to_string());
         }
         hud::build(
             &mut self.renderer,
@@ -497,6 +551,63 @@ impl Game {
     fn bot_controlled(&self) -> bool {
         std::env::args().any(|a| a == "--bots")
     }
+
+    fn handle_request(&mut self, r: platform_glue::Request) {
+        use platform_glue::Request;
+        match r {
+            Request::Toast(t) => self.perf.toast(t),
+            Request::Check(setup) => {
+                let sum = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true).checksum();
+                if let Err(e) = self.glue.confirm(sum) {
+                    self.perf.toast(format!("CAN'T JOIN: {}", e.to_uppercase()));
+                }
+            }
+            Request::Start { transport, me, setup } => self.start_online(transport, me, &setup),
+            Request::ReloadMods { lobby } => {
+                let dirs = self.glue.p.workshop_dirs();
+                self.mods = load_mods_with(&self.args, &dirs);
+                self.mod_lines = self.mods.lines();
+                self.world = make_world(&self.args, &mut self.mods);
+                self.rebuild_renderer();
+                self.glue.rejoin(lobby, self.mods.set.hash);
+                self.perf.toast("WORKSHOP MODS INSTALLED: REJOINING".into());
+            }
+        }
+    }
+
+    /// Switch from practice to the online match the lobby just started.
+    fn start_online(&mut self, transport: Box<dyn ss_net::Transport>, me: u8, setup: &ss_net::lobby::Setup) {
+        let world = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true);
+        self.net = Some(netplay::NetPlay::from_transport(transport, me, setup, &world));
+        self.world = world;
+        self.me = me as usize;
+        self.timestep = FixedTimestep::default();
+        self.rebuild_renderer();
+        self.glue.retarget(&self.world, self.me, true);
+        self.perf.toast(format!("ONLINE MATCH: YOU ARE PLAYER {}", me + 1));
+    }
+
+    /// The renderer holds map geometry and arena-sized VFX state: rebuild it for a new world.
+    fn rebuild_renderer(&mut self) {
+        let size = self.window.inner_size();
+        let theme = self.renderer.theme;
+        let mut r = Renderer::new_with_quality(
+            &self.gpu.device,
+            &self.gpu.queue,
+            self.surface.config.format,
+            size.width.max(1),
+            size.height.max(1),
+            &self.world,
+            self.args.quality,
+        );
+        r.set_theme(&self.gpu.queue, &self.world, theme);
+        self.mods.apply_renderer(&mut r, &self.gpu.device, &self.gpu.queue, &self.world);
+        r.vfx.set_reduced(self.renderer.vfx.reduced());
+        r.timer = self.renderer.timer.take();
+        self.renderer = r;
+        self.visuals = Visuals::new();
+        self.arch_version = u32::MAX;
+    }
 }
 
 struct App {
@@ -504,6 +615,7 @@ struct App {
     game: Option<Game>,
     mods: Option<mods::ModRuntime>,
     net_boot: Option<NetBoot>,
+    platform: Option<Box<dyn ss_platform::Platform>>,
 }
 
 impl ApplicationHandler for App {
@@ -511,14 +623,19 @@ impl ApplicationHandler for App {
         if self.game.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("Stackshot").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0));
+        let platform = self.platform.take().unwrap_or_else(|| Box::<ss_platform::Offline>::default());
+        let mut attrs = Window::default_attributes().with_title("Stackshot").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0));
+        // Steam Deck (or --fullscreen): borderless fullscreen at the native resolution.
+        if self.args.fullscreen || platform.steam_deck() {
+            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
         let window = Arc::new(el.create_window(attrs).expect("create window"));
         let instance = Gpu::instance(Some(Box::new(el.owned_display_handle())));
         let surface = WindowSurface::create(&instance, window.clone()).expect("surface");
         let gpu = pollster::block_on(Gpu::new(instance, Some(&surface))).expect("gpu");
         let size = window.inner_size();
         let surface = WindowSurface::configure(&gpu, surface, size.width, size.height, self.args.vsync).expect("configure surface");
-        let mut mods = self.mods.take().unwrap_or_else(|| load_mods(&self.args));
+        let mut mods = self.mods.take().unwrap_or_else(|| load_mods_with(&self.args, &platform.workshop_dirs()));
         let (world, net, me) = build_match(&self.args, &mut mods, self.net_boot.take());
         let mut renderer =
             Renderer::new_with_quality(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world, self.args.quality);
@@ -565,7 +682,41 @@ impl ApplicationHandler for App {
             dev: self.args.dev,
             editor: None,
             shift: false,
+            glue: platform_glue::Glue::new(platform),
+            requests: Vec::new(),
+            args: self.args.clone(),
         });
+        if let Some(g) = self.game.as_mut() {
+            // Achievements: only for a human playing a normal match.
+            let a = &self.args;
+            let fair = a.stress.is_none()
+                && !a.vfx_editor
+                && a.particles.is_none()
+                && a.cards.iter().all(|c| c.is_empty())
+                && a.law.is_none()
+                && !a.bots;
+            if fair {
+                g.glue.track(&g.world, g.me, g.net.is_some(), ss_sim::cards::CardPool::builtin().len());
+            }
+            // Steam lobbies: host one (practice vs bot until friends arrive), or join one.
+            if let Some(players) = a.steam_host {
+                let mut setup = ss_net::lobby::Setup {
+                    seed: if a.seed_set { a.seed } else { random_seed() },
+                    players,
+                    input_delay: a.net_delay,
+                    map: a.map.clone().unwrap_or_else(|| "Foundry".into()),
+                    initial_checksum: 0,
+                };
+                setup.initial_checksum = make_world_spec(a, &mut g.mods, setup.players, setup.seed, Some(&setup.map), true).checksum();
+                let ws = g.mods.set.workshop_ids();
+                if let Err(e) = g.glue.host(setup, g.mods.set.hash, ws) {
+                    eprintln!("{e}");
+                    g.perf.toast(e.to_uppercase());
+                }
+            } else if let Some(id) = a.steam_join.or_else(|| g.glue.p.launch_lobby()) {
+                g.glue.join(id, g.mods.set.hash);
+            }
+        }
         if self.args.vfx_editor
             && let Some(g) = self.game.as_mut()
         {
@@ -719,7 +870,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
             let now = vclock * 1000 / 120;
             let input = bots[me].think(world, me);
             let legacy = args.legacy_flashes;
-            n.tick_at(now, world, input, &mut |ev| feed_visuals(visuals, renderer, &mut flash_events, legacy, ev));
+            n.tick_at(now, world, input, &mut |_, ev| feed_visuals(visuals, renderer, &mut flash_events, legacy, ev));
             *net_lines.borrow_mut() = n.lines();
         } else {
             let inputs = [bots[0].think(world, 0), bots[1].think(world, 1)];
@@ -831,6 +982,66 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+fn random_seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64)
+}
+
+/// `--workshop-upload DIR`: validate the mod, then create / update its Workshop item.
+fn workshop_upload(platform: &mut dyn ss_platform::Platform, dir: &std::path::Path, note: &str) -> i32 {
+    let manifest = match ss_mods::read_manifest(dir) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("workshop: {e}");
+            return 1;
+        }
+    };
+    // Refuse to publish a mod that doesn't load cleanly on its own.
+    let set = ss_mods::load(&[dir.to_path_buf()], ss_sim::cards::CardPool::builtin());
+    if !set.errors.is_empty() || set.mods.len() != 1 {
+        eprintln!("workshop: {} does not load cleanly:", dir.display());
+        for e in &set.errors {
+            eprintln!("  {e}");
+        }
+        return 1;
+    }
+    let info = &set.mods[0];
+    let mut tags = vec!["Mod".to_string()];
+    for (n, t) in [(info.cards, "Cards"), (info.maps, "Maps"), (info.vfx, "VFX"), (info.shaders, "Shaders"), (info.scripts, "Scripts")] {
+        if n > 0 {
+            tags.push(t.to_string());
+        }
+    }
+    let description =
+        if manifest.description.is_empty() { format!("{} for Stackshot.", manifest.name) } else { manifest.description.clone() };
+    let metadata = format!("{}@{}", manifest.id, manifest.version);
+    let item = ss_platform::WorkshopItem {
+        dir,
+        existing: manifest.workshop_id,
+        title: &manifest.name,
+        description: &description,
+        tags: &tags,
+        metadata: &metadata,
+        change_note: note,
+    };
+    println!("workshop: publishing {} {} ({})", manifest.id, manifest.version, tags.join(", "));
+    match platform.upload_workshop(&item, &mut |line| println!("  {line}")) {
+        Ok(id) => {
+            if manifest.workshop_id != Some(id)
+                && let Err(e) = ss_mods::set_workshop_id(dir, id)
+            {
+                eprintln!("workshop: uploaded as {id} but could not update mod.toml: {e}");
+                return 1;
+            }
+            println!("workshop: done: https://steamcommunity.com/sharedfiles/filedetails/?id={id}");
+            0
+        }
+        Err(e) => {
+            eprintln!("workshop: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let args = parse_args();
     if let Some(path) = args.shot.clone() {
@@ -840,12 +1051,22 @@ fn main() {
         }
         return;
     }
+    // Platform services (Steam in a `--features steam` build, else offline).
+    let (init, msg) = ss_platform::init(!args.no_steam);
+    println!("{msg}");
+    let mut platform = match init {
+        ss_platform::Init::Ready(p) => p,
+        ss_platform::Init::Restart => return, // Steam relaunches us
+    };
+    if let Some(dir) = args.workshop_upload.clone() {
+        std::process::exit(workshop_upload(&mut *platform, &dir, &args.change_note));
+    }
     let event_loop = EventLoop::new().expect("event loop");
     // Netplay: load mods now (the lobby verifies the mod-set hash) and run the lobby before the window opens.
     let mut mods = None;
     let mut net_boot = None;
     if matches!(args.net, Some(netplay::NetMode::Host { .. } | netplay::NetMode::Join { .. })) {
-        let mut m = load_mods(&args);
+        let mut m = load_mods_with(&args, &platform.workshop_dirs());
         let mode = args.net.clone().unwrap();
         let make_setup = || ss_net::lobby::Setup {
             seed: args.seed,
@@ -865,6 +1086,6 @@ fn main() {
         }
         mods = Some(m);
     }
-    let mut app = App { args, game: None, mods, net_boot };
+    let mut app = App { args, game: None, mods, net_boot, platform: Some(platform) };
     event_loop.run_app(&mut app).expect("run app");
 }

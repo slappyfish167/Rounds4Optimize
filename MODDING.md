@@ -296,6 +296,18 @@ The architecture sketch said WIT. The ABI is plain core WASM instead, on purpose
 records is cheaper than component-model lifting (no per-record allocation), deterministic to the byte, and buildable from any toolchain
 without `wit-bindgen`. If a component-model wrapper is ever wanted it can sit on top of this ABI.
 
+## Steam Workshop
+
+Players' subscribed Workshop items load automatically (each item folder is a mod root). To publish:
+
+```sh
+stackshot --workshop-upload mods/my_mod --change-note "First release"
+```
+
+This needs a `--features steam` build with the Steam client running. The mod must load cleanly on its own. Add a `preview.png` to the
+folder for the Workshop image. The first upload writes `workshop_id = ...` into `mod.toml`; later uploads update that item. Online lobbies
+list the host's Workshop ids, so a joiner who is missing them downloads them automatically before joining.
+
 ## What isn't moddable yet
 
 Sounds, sprites/textures, game modes, UI panels and new player abilities beyond composing the existing primitives. Maps aren't

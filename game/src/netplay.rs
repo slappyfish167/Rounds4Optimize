@@ -89,15 +89,16 @@ impl NetPlay {
         s
     }
 
-    /// Advance one 120 Hz tick. Visual events of every simulated step (including
+    /// Advance one 120 Hz tick. `sink` sees the world after every simulated step and its
+    /// new visual events. Visual events of every simulated step (including
     /// re-simulated ones) go to `sink` once: ids already seen are skipped.
-    pub fn tick(&mut self, world: &mut World, local: PlayerInput, sink: &mut dyn FnMut(&[VisualEvent])) {
+    pub fn tick(&mut self, world: &mut World, local: PlayerInput, sink: &mut dyn FnMut(&World, &[VisualEvent])) {
         let now = self.started.elapsed().as_millis() as u64;
         self.tick_at(now, world, local, sink);
     }
 
     /// Like [`NetPlay::tick`] with an explicit clock (ms): headless runs use virtual time.
-    pub fn tick_at(&mut self, now: u64, world: &mut World, local: PlayerInput, sink: &mut dyn FnMut(&[VisualEvent])) {
+    pub fn tick_at(&mut self, now: u64, world: &mut World, local: PlayerInput, sink: &mut dyn FnMut(&World, &[VisualEvent])) {
         if let Some((net, peers, _)) = &mut self.sim {
             net.advance_to(now);
             for p in peers.iter_mut() {
@@ -121,7 +122,7 @@ impl NetPlay {
                         scratch.push(*e);
                     }
                 }
-                sink(scratch);
+                sink(w, scratch);
                 w.visuals.clear();
             });
         }

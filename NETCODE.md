@@ -11,7 +11,8 @@ stackshot --net-delay 3                   # input delay in 120 Hz ticks (host's 
 ```
 
 Plain UDP, peer to peer. Clients must be able to reach the host's port (LAN, VPN, or a forwarded port) and each other for 3 to 4
-players. There is no NAT traversal or relay yet.
+players. **On Steam** (`--steam-host`, invites) the same session runs over Steam Datagram Relay instead: NAT traversal and relayed routes,
+no port forwarding (see STEAM.md).
 
 ## How a match works
 
@@ -98,9 +99,9 @@ bullet budget lower: see "Known gaps".
 
 ## Known gaps
 
-* **Cross-platform determinism is not verified here.** All checks ran on one Linux machine. The design rules (libm trig, no fast-math,
-  no HashMap iteration, fuel-based WASM limits) are meant to hold across machines; a Windows / macOS / ARM replay run in CI is still to do.
-* No NAT traversal, relay, matchmaking, spectators or replay file format (the session can record confirmed inputs, `record_inputs`).
+* **Cross-platform determinism is not verified here.** All checks ran on one Linux machine. `engine/sim/tests/golden.rs` pins exact
+  checksums and CI runs it on Linux, Windows and macOS: once that passes there, the platforms are bit-identical. ARM is still unchecked.
+* Plain-UDP mode has no NAT traversal (Steam mode does, via the relay). No public matchmaking, spectators or replay file format (the session can record confirmed inputs, `record_inputs`).
 * Peers that drop end the match (no AI takeover).
 * Input delay is fixed per match (no adaptive delay).
 * Rollback cost scales with bullets: see the soak above.

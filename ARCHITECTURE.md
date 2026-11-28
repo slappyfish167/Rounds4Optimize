@@ -30,6 +30,7 @@ game/        the actual game: cards, round flow, menus, main binary
   mods/      (M5) mod discovery, manifest/semver/deps, load order, mod-set hash
   script/    (M5) wasmtime host (fuel, memory caps, import allow-list)
   net/       (M6) rollback session, wire format, lobby, UDP + simulated network
+  platform/  Steam (feature) or offline: lobbies, relay transport, achievements, presence, Workshop
 mod_api/     (M5) versioned core-WASM ABI records + guest SDK
 mods/examples/
 benches/     criterion benches + headless stress scenes

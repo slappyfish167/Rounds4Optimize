@@ -22,7 +22,7 @@ use crate::transport::UdpTransport;
 use crate::wire::{Kind, Reader, Writer};
 
 /// Bump when sim behaviour changes in a way that breaks lockstep with older builds.
-pub const SIM_VERSION: u32 = 1;
+pub const SIM_VERSION: u32 = 2;
 
 /// Match parameters chosen by the host.
 #[derive(Clone, Debug, PartialEq, Eq)]

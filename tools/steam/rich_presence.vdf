@@ -1,0 +1,12 @@
+"lang"
+{
+	"Language"	"english"
+	"Tokens"
+	{
+		"#Status_Practice"	"Practice vs bots: round %round%, %score%"
+		"#Status_Online"	"Online match: round %round%, %score%"
+		"#Status_Lobby"	"In a lobby (%members%/%max%)"
+		"#Status_Picking"	"Drafting cards: round %round%, %score%"
+		"#Status_Voting"	"Voting on an arena law: round %round%, %score%"
+	}
+}

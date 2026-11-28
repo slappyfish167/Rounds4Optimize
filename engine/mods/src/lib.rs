@@ -39,6 +39,9 @@ pub struct Manifest {
     pub load_after: Vec<String>,
     #[serde(default)]
     pub dependencies: BTreeMap<String, String>,
+    /// Steam Workshop item id, written by `stackshot --workshop-upload` after the first upload.
+    #[serde(default)]
+    pub workshop_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +114,55 @@ pub fn parse_map(src: &str) -> Result<Map, String> {
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 48 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Read and parse `dir/mod.toml`.
+pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
+    let path = dir.join("mod.toml");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    toml::from_str(&text).map_err(|e| format!("{}: invalid manifest: {e}", path.display()))
+}
+
+/// Record a Workshop id in `dir/mod.toml` (replacing an existing `workshop_id` line).
+pub fn set_workshop_id(dir: &Path, id: u64) -> Result<(), String> {
+    let path = dir.join("mod.toml");
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut out: Vec<String> = Vec::new();
+    let mut done = false;
+    let mut in_table = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with('[') {
+            // Top-level keys must come before the first table.
+            if !done && !in_table {
+                out.push(format!("workshop_id = {id}"));
+                done = true;
+            }
+            in_table = true;
+        }
+        if !in_table && t.starts_with("workshop_id") {
+            out.push(format!("workshop_id = {id}"));
+            done = true;
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if !done {
+        out.push(format!("workshop_id = {id}"));
+    }
+    std::fs::write(&path, out.join("\n") + "\n").map_err(|e| e.to_string())?;
+    let m = read_manifest(dir)?;
+    if m.workshop_id != Some(id) {
+        return Err("could not record workshop_id in mod.toml".into());
+    }
+    Ok(())
+}
+
+impl ModSet {
+    /// Workshop ids of the loaded mods (lobbies advertise these so joiners can subscribe).
+    pub fn workshop_ids(&self) -> Vec<u64> {
+        self.mods.iter().filter_map(|m| m.manifest.workshop_id).collect()
+    }
 }
 
 /// Find mod folders (containing `mod.toml`) up to two levels below each root.
@@ -418,6 +470,23 @@ mod tests {
         assert!(set.errors.iter().any(|e| e.contains("missing dependency")));
         assert!(set.errors.iter().any(|e| e.contains("not satisfied")));
         assert!(set.errors.iter().any(|e| e.contains("must start with")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workshop_id_is_recorded_in_the_manifest() {
+        let root = tmp("ws");
+        write(
+            &root.join("w"),
+            "mod.toml",
+            &format!("{}[dependencies]\n", manifest("w", "1.0.0", "^1", "").replace("[dependencies]\n", "")),
+        );
+        set_workshop_id(&root.join("w"), 3_141_592_653).unwrap();
+        assert_eq!(read_manifest(&root.join("w")).unwrap().workshop_id, Some(3_141_592_653));
+        set_workshop_id(&root.join("w"), 42).unwrap();
+        assert_eq!(read_manifest(&root.join("w")).unwrap().workshop_id, Some(42));
+        let set = load(std::slice::from_ref(&root), CardPool::builtin());
+        assert_eq!(set.workshop_ids(), vec![42]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

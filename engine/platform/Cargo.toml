@@ -1,0 +1,16 @@
+[package]
+name = "ss_platform"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+# Steamworks SDK (steamworks-rs). Off by default so the engine builds and runs anywhere.
+steam = ["dep:steamworks"]
+
+[dependencies]
+ss_net.workspace = true
+ss_sim.workspace = true
+serde.workspace = true
+ron.workspace = true
+steamworks = { version = "0.13.1", optional = true }

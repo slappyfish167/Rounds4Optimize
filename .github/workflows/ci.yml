@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Lint once.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --release -- -D warnings
+      - run: cargo clippy -p ss_platform -p stackshot --features stackshot/steam --all-targets --release -- -D warnings
+
+  # The sim, netcode, mods and platform layers on every desktop OS. `golden`
+  # pins exact checksums: passing on all three means Windows, macOS and Linux
+  # players simulate bit-identically (required for cross-platform netplay).
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release -p ss_sim --test golden -- --nocapture
+      - run: cargo test --release -p ss_core -p ss_sim -p ss_net -p ss_mods -p ss_script -p ss_platform -p ss_mod_api
+      - name: Steam build (links the Steamworks redistributable)
+        run: cargo build --release -p stackshot --features steam
