@@ -9,6 +9,8 @@ fn main() {
         let mut w = World::new(SimConfig {
             seed: 99,
             stress: Some(StressConfig { target, rate: 16_000, invulnerable: true }),
+            // Raw throughput: keep the population at target (no L2 merging).
+            budgets: ss_sim::world::Budgets { merge_above: 2.0, ..Default::default() },
             ..Default::default()
         });
         let mut bots = [Bot::new(1), Bot::new(2)];

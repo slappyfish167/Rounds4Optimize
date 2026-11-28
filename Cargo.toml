@@ -21,6 +21,8 @@ winit = "0.30"
 pollster = "0.4"
 png = "0.17"
 font8x8 = "0.3"
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"
 
 [profile.release]
 debug = 1

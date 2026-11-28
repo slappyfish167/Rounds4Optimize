@@ -196,6 +196,183 @@ impl Visuals {
                         seed,
                     }
                 }
+                VisualKind::Explode => {
+                    let r = e.magnitude.max(0.5);
+                    self.push(Flash {
+                        pos: e.pos,
+                        dir: Vec2::ZERO,
+                        color: c,
+                        radius: r * 1.3,
+                        age: 0.0,
+                        life: 0.5,
+                        kind: flash_kind::RING,
+                        intensity: 3.0,
+                        seed,
+                    });
+                    Flash {
+                        pos: e.pos,
+                        dir: Vec2::ZERO,
+                        color: c,
+                        radius: r * 1.1,
+                        age: 0.0,
+                        life: 0.45,
+                        kind: flash_kind::BURST,
+                        intensity: 3.5,
+                        seed: seed * 0.6 + 0.3,
+                    }
+                }
+                VisualKind::Zap => {
+                    let end = e.pos + e.dir;
+                    self.push(Flash {
+                        pos: e.pos,
+                        dir: e.dir,
+                        color: c,
+                        radius: 0.9,
+                        age: 0.0,
+                        life: 0.18,
+                        kind: flash_kind::SPARK,
+                        intensity: 3.0,
+                        seed,
+                    });
+                    Flash {
+                        pos: end,
+                        dir: -e.dir,
+                        color: [1.0, 1.0, 1.0],
+                        radius: 1.1,
+                        age: 0.0,
+                        life: 0.22,
+                        kind: flash_kind::SPARK,
+                        intensity: 4.0,
+                        seed: seed * 0.5,
+                    }
+                }
+                VisualKind::Heal => Flash {
+                    pos: e.pos,
+                    dir: Vec2::Y,
+                    color: [0.3, 1.0, 0.55],
+                    radius: 1.1,
+                    age: 0.0,
+                    life: 0.45,
+                    kind: flash_kind::BURST,
+                    intensity: 1.8,
+                    seed,
+                },
+                VisualKind::Status => {
+                    let col = match e.magnitude as u32 {
+                        0 => [0.55, 0.85, 1.0],
+                        1 => [1.0, 0.45, 0.1],
+                        2 => [0.85, 0.95, 1.0],
+                        _ => [1.0, 0.85, 0.2],
+                    };
+                    Flash {
+                        pos: e.pos,
+                        dir: Vec2::Y,
+                        color: col,
+                        radius: 1.2,
+                        age: 0.0,
+                        life: 0.35,
+                        kind: flash_kind::RING,
+                        intensity: 2.0,
+                        seed,
+                    }
+                }
+                VisualKind::Parry => {
+                    self.push(Flash {
+                        pos: e.pos,
+                        dir: e.dir,
+                        color: [1.0, 1.0, 1.0],
+                        radius: 1.2,
+                        age: 0.0,
+                        life: 0.2,
+                        kind: flash_kind::SPARK,
+                        intensity: 4.5,
+                        seed,
+                    });
+                    Flash {
+                        pos: e.pos,
+                        dir: e.dir,
+                        color: c,
+                        radius: 2.0,
+                        age: 0.0,
+                        life: 0.3,
+                        kind: flash_kind::RING,
+                        intensity: 4.0,
+                        seed,
+                    }
+                }
+                VisualKind::Dash => Flash {
+                    pos: e.pos,
+                    dir: -e.dir,
+                    color: c,
+                    radius: 1.4,
+                    age: 0.0,
+                    life: 0.25,
+                    kind: flash_kind::SPARK,
+                    intensity: 2.5,
+                    seed,
+                },
+                VisualKind::Pulse => Flash {
+                    pos: e.pos,
+                    dir: Vec2::ZERO,
+                    color: c,
+                    radius: e.magnitude.clamp(1.0, 30.0),
+                    age: 0.0,
+                    life: 0.5,
+                    kind: flash_kind::RING,
+                    intensity: 2.5,
+                    seed,
+                },
+                VisualKind::Deploy => {
+                    if e.magnitude <= 0.0 {
+                        continue; // menu confirmations / grapple casts carry no flash
+                    }
+                    Flash {
+                        pos: e.pos,
+                        dir: Vec2::Y,
+                        color: c,
+                        radius: e.magnitude.max(0.9),
+                        age: 0.0,
+                        life: 0.3,
+                        kind: flash_kind::RING,
+                        intensity: 1.8,
+                        seed,
+                    }
+                }
+                VisualKind::Shatter => Flash {
+                    pos: e.pos,
+                    dir: Vec2::Y,
+                    color: c,
+                    radius: 1.2 * e.magnitude.max(1.0),
+                    age: 0.0,
+                    life: 0.4,
+                    kind: flash_kind::BURST,
+                    intensity: 2.5,
+                    seed,
+                },
+                VisualKind::Rewind => {
+                    self.push(Flash {
+                        pos: e.pos + e.dir,
+                        dir: Vec2::ZERO,
+                        color: c,
+                        radius: 1.6,
+                        age: 0.0,
+                        life: 0.4,
+                        kind: flash_kind::BURST,
+                        intensity: 2.5,
+                        seed,
+                    });
+                    Flash {
+                        pos: e.pos,
+                        dir: Vec2::ZERO,
+                        color: [0.4, 1.0, 0.75],
+                        radius: 2.4,
+                        age: 0.0,
+                        life: 0.5,
+                        kind: flash_kind::RING,
+                        intensity: 3.0,
+                        seed,
+                    }
+                }
                 VisualKind::Block => Flash {
                     pos: e.pos,
                     dir: e.dir,

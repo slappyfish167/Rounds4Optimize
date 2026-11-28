@@ -6,8 +6,12 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod abilities;
 pub mod bot;
+pub mod cards;
+pub mod entities;
 pub mod events;
+pub mod laws;
 pub mod map;
 pub mod player;
 pub mod projectile;

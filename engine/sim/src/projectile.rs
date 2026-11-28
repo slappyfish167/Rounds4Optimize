@@ -3,25 +3,30 @@
 //! * No per-bullet allocation: every column is allocated once at startup.
 //! * Behaviour lives in a shared [`ProjectileArchetype`] table (compiled from a
 //!   player's card stack); each bullet only stores a 16-bit index into it.
-//! * Integration + map collision run in parallel chunks. Every projectile is
+//! * Integration, map/prop collision, effect fields and hit tests against
+//!   players and deployables run in one parallel pass. Every projectile is
 //!   independent there, so results don't depend on thread scheduling.
 
 use glam::Vec2;
 use rayon::prelude::*;
 use ss_core::time::DT;
 
-use crate::map::{MAX_SUBSTEP_TRAVEL, Map};
+use crate::map::{MAX_SUBSTEP_TRAVEL, Map, Rect, push_circle_out};
 
 /// Per-tick flags (column `flags`).
 pub mod flag {
-    pub const BOUNCED: u8 = 1;
-    pub const DEAD: u8 = 2;
+    pub const BOUNCED: u16 = 1;
+    pub const DEAD: u16 = 2;
     /// Died by hitting a wall with no bounces left.
-    pub const FIZZLED: u8 = 4;
-    pub const EXPIRED: u8 = 8;
-    /// Bits 4..8: the bullet hit player `i` (bit `HIT_SHIFT + i`). Players <= 4.
-    pub const HIT_SHIFT: u32 = 4;
-    pub const HIT_MASK: u8 = 0xF0;
+    pub const FIZZLED: u16 = 4;
+    pub const EXPIRED: u16 = 8;
+    /// Touched a dynamic prop (crate/barrel) this tick.
+    pub const PROP: u16 = 16;
+    /// Erased by an enemy Nullify dome.
+    pub const ERASED: u16 = 32;
+    /// Bits 8..16: the bullet hit target `i` (bit `HIT_SHIFT + i`). Targets <= 8.
+    pub const HIT_SHIFT: u32 = 8;
+    pub const HIT_MASK: u16 = 0xFF00;
 }
 
 /// Shared behaviour/visual description for a family of projectiles.
@@ -41,6 +46,8 @@ pub struct ProjectileArchetype {
     pub lifetime: f32,
     /// Velocity kept along the normal on bounce (1 = perfectly elastic).
     pub restitution: f32,
+    /// Speed multiplier applied on every bounce (Ricochet Arena law).
+    pub bounce_speed: f32,
     pub knockback: f32,
     // --- visual traits (cosmetic, read by the renderer) ---
     /// Seconds of travel shown as a trail.
@@ -62,6 +69,7 @@ impl ProjectileArchetype {
             bounces: 1,
             lifetime: 3.0,
             restitution: 0.9,
+            bounce_speed: 1.0,
             knockback: 7.0,
             trail: 0.06,
             glow: 1.0,
@@ -81,9 +89,30 @@ impl ProjectileArchetype {
             bounces: 24,
             lifetime: 8.0,
             restitution: 1.0,
+            bounce_speed: 1.0,
             knockback: 0.2,
             trail: 0.05,
             glow: 0.8,
+        }
+    }
+
+    /// Mini-turret harassment shots: small, quick, weak, no card triggers.
+    pub fn turret() -> Self {
+        Self {
+            name: "turret",
+            speed: 34.0,
+            radius: 0.09,
+            damage: 6.0,
+            gravity: 0.1,
+            drag: 0.0,
+            homing: 0.0,
+            bounces: 0,
+            lifetime: 1.6,
+            restitution: 0.9,
+            bounce_speed: 1.0,
+            knockback: 1.5,
+            trail: 0.04,
+            glow: 0.9,
         }
     }
 }
@@ -106,13 +135,41 @@ pub const fn meta_depth(m: u32) -> u8 {
     (m >> 24) as u8
 }
 
-/// What integration needs to know about players: homing, hit tests, threat counts.
-/// The target's index in the slice is its player index.
+/// Something bullets can hit: players first, then deployables (decoys, turrets).
+/// Its index in the slice is the hit-bit index.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Target {
     pub pos: Vec2,
     pub owner: u8,
+    /// False for dead or intangible (dashing) targets.
     pub alive: bool,
+    pub radius: f32,
+}
+
+/// Effect fields that act on bullets inside them (owner's own bullets are unaffected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    /// Gravity Pulse: curve nearby bullets inward.
+    Attract,
+    /// Nullify dome: erase enemy bullets inside.
+    Erase,
+    /// Afterimage: slow enemy bullets passing through.
+    SlowBullets,
+    /// Ghost ping: slow enemy players inside (no effect on bullets).
+    SlowPlayers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Field {
+    pub kind: FieldKind,
+    pub owner: u8,
+    pub pos: Vec2,
+    pub radius: f32,
+    pub strength: f32,
+    /// Seconds remaining.
+    pub timer: f32,
+    /// Seconds at creation (for visuals).
+    pub duration: f32,
 }
 
 /// Player body radius used for bullet hits.
@@ -122,10 +179,24 @@ pub const THREAT_RADIUS: f32 = 2.0;
 /// Homing steering runs every `HOMING_PERIOD` ticks per bullet (staggered by index), at a
 /// proportionally higher rate. At 120 Hz this is imperceptible and halves the cost.
 pub const HOMING_PERIOD: u32 = 2;
-pub const MAX_TARGETS: usize = 4;
+/// Players (<= 4) plus deployables (<= 4).
+pub const MAX_TARGETS: usize = 8;
 /// Owner ids are masked to 3 bits (palette size).
 pub const MAX_OWNERS: usize = 8;
+/// Hard speed cap (keeps Ricochet Arena stacks finite and sub-stepping bounded).
+pub const MAX_SPEED: f32 = 200.0;
 const CHUNK: usize = 2048;
+
+/// Everything integration reads from the world.
+pub struct StepWorld<'a> {
+    pub archetypes: &'a [ProjectileArchetype],
+    pub map: &'a Map,
+    pub targets: &'a [Target],
+    pub fields: &'a [Field],
+    pub props: &'a [Rect],
+    pub gravity: f32,
+    pub tick: u32,
+}
 
 pub struct ProjectilePool {
     cap: usize,
@@ -141,7 +212,7 @@ pub struct ProjectilePool {
     pub life: Vec<f32>,
     pub bounces: Vec<u16>,
     pub merged: Vec<u16>,
-    pub flags: Vec<u8>,
+    pub flags: Vec<u16>,
     // cold
     pub meta: Vec<u32>,
     pub id: Vec<u32>,
@@ -240,24 +311,17 @@ impl ProjectilePool {
         for_each_column!(self, swap_remove, i);
     }
 
-    /// Integrate motion, steer homing bullets, collide/bounce against the map and
-    /// test against players, all in one parallel pass over the columns.
+    /// Integrate motion, steer homing bullets, apply effect fields, collide/bounce
+    /// against the map and props, and test against targets: one parallel pass.
     ///
     /// Also records `prev` (render interpolation) and rewrites `flags`.
-    /// Returns, per player, how many enemy bullets are within `THREAT_RADIUS`
-    /// and heading toward them (integer counts: deterministic under any thread schedule).
-    pub fn integrate(
-        &mut self,
-        archetypes: &[ProjectileArchetype],
-        map: &Map,
-        targets: &[Target],
-        gravity: f32,
-        tick: u32,
-    ) -> [u32; MAX_TARGETS] {
+    /// Returns, per target, how many enemy bullets are within `THREAT_RADIUS`
+    /// and heading toward it (integer counts: deterministic under any schedule).
+    pub fn integrate(&mut self, w: &StepWorld) -> [u32; MAX_TARGETS] {
         let n = self.len();
-        let targets = &targets[..targets.len().min(MAX_TARGETS)];
-        // Per owner: living enemy target indices, ascending. Built once per tick so the
-        // per-bullet loops need no `alive` / `owner` branches.
+        let targets = &w.targets[..w.targets.len().min(MAX_TARGETS)];
+        // Per owner: living enemy target indices, ascending. Built once per tick so
+        // the per-bullet loops need no `alive` / `owner` branches.
         let mut enemy_idx = [[0u8; MAX_TARGETS]; MAX_OWNERS];
         let mut enemy_n = [0u8; MAX_OWNERS];
         for o in 0..MAX_OWNERS {
@@ -268,7 +332,18 @@ impl ProjectilePool {
                 }
             }
         }
-        let ctx = StepCtx { archetypes, map, targets, enemy_idx, enemy_n, gravity, bounds: map.size, tick };
+        let ctx = StepCtx {
+            archetypes: w.archetypes,
+            map: w.map,
+            targets,
+            fields: w.fields,
+            props: w.props,
+            enemy_idx,
+            enemy_n,
+            gravity: w.gravity,
+            bounds: w.map.size,
+            tick: w.tick,
+        };
         let nchunks = n.div_ceil(CHUNK);
         self.chunk_threats.clear();
         self.chunk_threats.resize(nchunks, [0; MAX_TARGETS]); // within capacity: no allocation
@@ -321,6 +396,8 @@ struct StepCtx<'a> {
     archetypes: &'a [ProjectileArchetype],
     map: &'a Map,
     targets: &'a [Target],
+    fields: &'a [Field],
+    props: &'a [Rect],
     enemy_idx: [[u8; MAX_TARGETS]; MAX_OWNERS],
     enemy_n: [u8; MAX_OWNERS],
     gravity: f32,
@@ -339,7 +416,7 @@ fn step_slice(
     anchor: &mut [Vec2],
     life: &mut [f32],
     bounces: &mut [u16],
-    flags: &mut [u8],
+    flags: &mut [u16],
     radius: &[f32],
     meta: &[u32],
 ) -> [u32; MAX_TARGETS] {
@@ -357,7 +434,7 @@ fn step_slice(
         prev[i] = p;
         let mut v = vel[i];
         let r = radius[i];
-        let mut f = 0u8;
+        let mut f = 0u16;
 
         let l = life[i] - dt;
         life[i] = l;
@@ -394,22 +471,64 @@ fn step_slice(
             }
         }
 
+        // Effect fields (rare; usually an empty slice).
+        for fl in ctx.fields {
+            if fl.owner == owner {
+                continue;
+            }
+            let d = fl.pos - p;
+            let d2 = d.x * d.x + d.y * d.y;
+            if d2 >= fl.radius * fl.radius {
+                continue;
+            }
+            match fl.kind {
+                FieldKind::Attract => {
+                    if d2 > 1e-4 {
+                        v += d * (fl.strength * dt / d2.sqrt());
+                    }
+                }
+                FieldKind::Erase => f |= flag::DEAD | flag::ERASED,
+                FieldKind::SlowBullets => v *= (1.0 - fl.strength * dt).max(0.0),
+                FieldKind::SlowPlayers => {}
+            }
+        }
+        if f & flag::ERASED != 0 {
+            pos[i] = p;
+            vel[i] = v;
+            flags[i] = f;
+            continue;
+        }
+
         // Sub-stepped motion so bullets can't tunnel through MIN_THICKNESS walls.
         let travel2 = (v.x * v.x + v.y * v.y) * (dt * dt);
-        let steps = if travel2 <= sub_limit2 { 1 } else { (((travel2.sqrt()) / MAX_SUBSTEP_TRAVEL) as u32 + 1).min(16) };
+        let steps = if travel2 <= sub_limit2 { 1 } else { ((travel2.sqrt() / MAX_SUBSTEP_TRAVEL) as u32 + 1).min(16) };
         let sub = if steps == 1 { dt } else { dt / steps as f32 };
         let mut b = bounces[i];
         for _ in 0..steps {
             p += v * sub;
-            if let Some(n) = ctx.map.resolve_circle(&mut p, r) {
-                let vn = v.x * n.x + v.y * n.y;
+            let mut normal = ctx.map.resolve_circle(&mut p, r);
+            for pr in ctx.props {
+                if let Some(nrm) = push_circle_out(pr, &mut p, r) {
+                    normal = Some(nrm);
+                    f |= flag::PROP;
+                }
+            }
+            if let Some(nrm) = normal {
+                let vn = v.x * nrm.x + v.y * nrm.y;
                 if vn < 0.0 {
                     if b == 0 {
                         f |= flag::DEAD | flag::FIZZLED;
                         break;
                     }
                     b -= 1;
-                    v -= n * ((1.0 + a.restitution) * vn);
+                    v -= nrm * ((1.0 + a.restitution) * vn);
+                    if a.bounce_speed != 1.0 {
+                        v *= a.bounce_speed;
+                        let s2 = v.x * v.x + v.y * v.y;
+                        if s2 > MAX_SPEED * MAX_SPEED {
+                            v *= MAX_SPEED / s2.sqrt();
+                        }
+                    }
                     anchor[i] = p;
                     f |= flag::BOUNCED;
                 }
@@ -421,16 +540,17 @@ fn step_slice(
             f |= flag::DEAD;
         }
 
-        // Player hits and threat counting, fused here so no spatial structure is needed.
-        // First matching player (ascending index) consumes the bullet.
+        // Target hits and threat counting, fused here so no spatial structure is needed.
+        // First matching target (ascending index: players before deployables) consumes it.
         if f & flag::DEAD == 0 {
             for &tiu in enemies {
                 let ti = tiu as usize;
-                let d = p - ctx.targets[ti].pos;
+                let t = &ctx.targets[ti];
+                let d = p - t.pos;
                 let d2 = d.x * d.x + d.y * d.y;
-                let rr = HIT_RADIUS + r;
+                let rr = t.radius + r;
                 if d2 < rr * rr {
-                    f |= flag::DEAD | (1u8 << (flag::HIT_SHIFT + tiu as u32));
+                    f |= flag::DEAD | (1u16 << (flag::HIT_SHIFT + tiu as u32));
                     break;
                 } else if d2 < THREAT_RADIUS * THREAT_RADIUS && d.x * v.x + d.y * v.y < 0.0 {
                     threats[ti] += 1;
@@ -447,6 +567,10 @@ fn step_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn world<'a>(archs: &'a [ProjectileArchetype], map: &'a Map, targets: &'a [Target], fields: &'a [Field]) -> StepWorld<'a> {
+        StepWorld { archetypes: archs, map, targets, fields, props: &[], gravity: 38.0, tick: 0 }
+    }
 
     #[test]
     fn meta_packing() {
@@ -480,7 +604,7 @@ mod tests {
             let x = 2.0 + k as f32 * 0.17;
             pool.spawn(&a, 0, 0, 0, Vec2::new(x, 4.0 + (k as f32 * 0.013)), Vec2::new(0.0, -300.0));
             for _ in 0..10 {
-                pool.integrate(&archs, &map, &[], 38.0, 0);
+                pool.integrate(&world(&archs, &map, &[], &[]));
                 if pool.flags[0] & flag::DEAD != 0 {
                     break;
                 }
@@ -501,11 +625,42 @@ mod tests {
         pool.spawn(&a, 0, 0, 0, Vec2::new(10.0, 1.5), Vec2::new(0.0, -40.0));
         let mut bounced = false;
         for _ in 0..10 {
-            pool.integrate(&archs, &map, &[], 38.0, 0);
+            pool.integrate(&world(&archs, &map, &[], &[]));
             bounced |= pool.flags[0] & flag::BOUNCED != 0;
         }
         assert!(bounced);
         assert!(pool.vel[0].y > 0.0);
         assert_eq!(pool.bounces[0], 2);
+    }
+
+    #[test]
+    fn erase_field_kills_only_enemy_bullets() {
+        let map = Map::foundry();
+        let mut a = ProjectileArchetype::basic();
+        a.gravity = 0.0;
+        let archs = [a.clone()];
+        let mut pool = ProjectilePool::with_capacity(2);
+        pool.spawn(&a, 0, 1, 0, Vec2::new(20.0, 12.0), Vec2::X);
+        pool.spawn(&a, 0, 0, 0, Vec2::new(20.0, 12.0), Vec2::X);
+        let fields =
+            [Field { kind: FieldKind::Erase, owner: 0, pos: Vec2::new(20.0, 12.0), radius: 2.0, strength: 0.0, timer: 1.0, duration: 1.0 }];
+        pool.integrate(&world(&archs, &map, &[], &fields));
+        assert!(pool.flags[0] & flag::ERASED != 0, "enemy bullet erased");
+        assert_eq!(pool.flags[1] & flag::DEAD, 0, "own bullet untouched");
+    }
+
+    #[test]
+    fn deployable_targets_take_hits() {
+        let map = Map::foundry();
+        let mut a = ProjectileArchetype::basic();
+        a.gravity = 0.0;
+        let archs = [a.clone()];
+        let mut pool = ProjectilePool::with_capacity(1);
+        pool.spawn(&a, 0, 1, 0, Vec2::new(18.0, 12.0), Vec2::new(40.0, 0.0));
+        // target 5 = a deployable owned by player 0
+        let mut targets = [Target::default(); 6];
+        targets[5] = Target { pos: Vec2::new(18.4, 12.0), owner: 0, alive: true, radius: 0.4 };
+        pool.integrate(&world(&archs, &map, &targets, &[]));
+        assert_ne!(pool.flags[0] & (1 << (flag::HIT_SHIFT + 5)), 0);
     }
 }

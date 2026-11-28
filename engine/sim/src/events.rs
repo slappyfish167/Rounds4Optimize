@@ -17,6 +17,10 @@ pub enum EventKind {
     Kill,
     Block,
     Expire,
+    Ability,
+    Parry,
+    Guard,
+    RoundStart,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -29,7 +33,23 @@ pub struct SimEvent {
     /// Usually the target player index (u32::MAX if none).
     pub target: u32,
     pub pos: Vec2,
+    /// Damage for Hit/Bounce/Expire/Fire, overkill for Kill.
     pub value: f32,
+    /// Player whose card triggers react to this event (projectile owner, or the
+    /// blocker for Block). `u8::MAX` = nobody.
+    pub actor: u8,
+    /// Archetype of the projectile involved (`u16::MAX` = none).
+    pub arch: u16,
+    /// Velocity of the projectile involved (direction + speed), or aim.
+    pub dir: Vec2,
+}
+
+impl SimEvent {
+    /// Bit matching `cards::On::bit` (the enums share their order).
+    #[inline]
+    pub const fn bit(&self) -> u16 {
+        1 << self.kind as u16
+    }
 }
 
 pub struct EventQueue {
@@ -62,6 +82,11 @@ impl EventQueue {
         &self.events
     }
 
+    #[inline]
+    pub fn get(&self, i: usize) -> SimEvent {
+        self.events[i]
+    }
+
     pub fn len(&self) -> usize {
         self.events.len()
     }
@@ -89,6 +114,26 @@ pub enum VisualKind {
     Jump,
     /// Projectile ran out of bounces / lifetime.
     Fizzle,
+    /// Card explosion: `magnitude` = radius (m).
+    Explode,
+    /// Card zap from `pos` along `dir` (dir length = distance).
+    Zap,
+    /// Heal on a player.
+    Heal,
+    /// Status applied: `magnitude` 0 = slow, 1 = burn, 2 = freeze.
+    Status,
+    /// Projectile parried (reflected) by `owner`.
+    Parry,
+    /// Phase Dash start (`dir` = dash direction).
+    Dash,
+    /// Gravity / Nullify pulse: `magnitude` = radius.
+    Pulse,
+    /// Deployable placed (decoy, turret, anchor, field).
+    Deploy,
+    /// Deployable or prop destroyed.
+    Shatter,
+    /// Phase Anchor rewind (`pos` = anchor, `dir` = from where).
+    Rewind,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -904,7 +904,7 @@ impl Renderer {
             let pos = pl.prev.lerp(pl.pos, alpha);
             let sc = a.scale();
             let col = hex(Style::OWNERS[pl.index as usize & 3]);
-            let block_cd = (pl.block_cooldown / ss_sim::player::BLOCK_COOLDOWN).clamp(0.0, 1.0);
+            let block_cd = (pl.block_cooldown / pl.tuning.block_cooldown.max(0.01)).clamp(0.0, 1.0);
             players[np] = PlayerInst {
                 a: [pos.x, pos.y, sc.x, sc.y],
                 b: [pl.aim.x, pl.aim.y, a.lean, a.recoil],

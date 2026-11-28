@@ -8,6 +8,8 @@ ss_core.workspace = true
 glam.workspace = true
 rayon.workspace = true
 bytemuck.workspace = true
+serde.workspace = true
+ron.workspace = true
 
 [features]
 # Per-phase wall-clock timers for profiling. Off by default; never affects sim state.

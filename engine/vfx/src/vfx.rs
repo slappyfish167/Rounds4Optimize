@@ -244,7 +244,7 @@ impl Vfx {
     /// Replace the emitter/effect tables (M5 loads these from RON).
     pub fn set_tables(&mut self, emitters: Vec<EmitterDef>, effects: Vec<EffectDef>) {
         assert!(emitters.len() <= MAX_EMITTERS);
-        assert_eq!(effects.len(), VisualKind::Fizzle as usize + 1);
+        assert_eq!(effects.len(), VisualKind::Rewind as usize + 1);
         self.emitters = emitters;
         self.effects = effects;
     }

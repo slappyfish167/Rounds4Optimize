@@ -185,7 +185,7 @@ impl Map {
 
 /// Push a circle out of a rect. Returns the push normal if they overlapped.
 #[inline]
-fn push_circle_out(rect: &Rect, p: &mut Vec2, r: f32) -> Option<Vec2> {
+pub fn push_circle_out(rect: &Rect, p: &mut Vec2, r: f32) -> Option<Vec2> {
     let cx = p.x.clamp(rect.min.x, rect.max.x);
     let cy = p.y.clamp(rect.min.y, rect.max.y);
     let dx = p.x - cx;

@@ -1,19 +1,23 @@
 //! Player controller: run, jump (coyote time + buffering + variable height),
-//! wall-cling/slide + wall jump, aim, shoot, block.
+//! wall-cling/slide + wall jump, aim, shoot, tap-parry / hold-block, ability
+//! charges, Phase Dash movement, statuses.
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use ss_core::time::DT;
 
-use crate::map::Map;
+use crate::abilities::{DASH_INTANGIBLE, DASH_MAX_WALL, DASH_SPEED, DASH_TIME};
+use crate::map::{Map, Rect};
 
 pub mod button {
     pub const JUMP: u8 = 1;
     pub const FIRE: u8 = 2;
+    /// Defensive key: tap = parry, hold = block.
     pub const BLOCK: u8 = 4;
+    pub const ABILITY: u8 = 8;
 }
 
-/// One tick of input for one player. 4 bytes, POD: ready for netcode.
+/// One tick of input for one player. 8 bytes, POD: ready for netcode.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct PlayerInput {
@@ -22,6 +26,9 @@ pub struct PlayerInput {
     pub buttons: u8,
     /// Quantised aim angle (full turn = 65536).
     pub aim: u16,
+    /// Cursor position, quantised to 1/65535 of the map size (ghost pings).
+    pub cursor_x: u16,
+    pub cursor_y: u16,
 }
 
 impl PlayerInput {
@@ -29,9 +36,20 @@ impl PlayerInput {
     pub fn held(&self, b: u8) -> bool {
         self.buttons & b != 0
     }
+
+    /// Cursor in world units.
+    pub fn cursor(&self, map_size: Vec2) -> Vec2 {
+        Vec2::new(self.cursor_x as f32 / 65535.0 * map_size.x, self.cursor_y as f32 / 65535.0 * map_size.y)
+    }
+
+    pub fn with_cursor(mut self, p: Vec2, map_size: Vec2) -> Self {
+        self.cursor_x = ((p.x / map_size.x).clamp(0.0, 1.0) * 65535.0) as u16;
+        self.cursor_y = ((p.y / map_size.y).clamp(0.0, 1.0) * 65535.0) as u16;
+        self
+    }
 }
 
-/// Movement tuning (per player so cards can modify it later).
+/// Movement tuning (per player; cards modify it).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MoveTuning {
     pub run_speed: f32,
@@ -44,6 +62,10 @@ pub struct MoveTuning {
     pub air_jumps: u8,
     pub coyote: f32,
     pub jump_buffer: f32,
+    /// Standard cooldown after a held block (parry cooldowns scale with it).
+    pub block_cooldown: f32,
+    /// Parry window after pressing the defensive key.
+    pub parry_window: f32,
 }
 
 impl Default for MoveTuning {
@@ -59,11 +81,13 @@ impl Default for MoveTuning {
             air_jumps: 0,
             coyote: 0.08,
             jump_buffer: 0.1,
+            block_cooldown: BLOCK_COOLDOWN,
+            parry_window: crate::cards::BASE_PARRY_WINDOW,
         }
     }
 }
 
-/// Weapon stats (cards modify these in M4).
+/// Weapon stats (cards modify these).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gun {
     pub archetype: u16,
@@ -85,8 +109,14 @@ impl Default for Gun {
 
 pub const PLAYER_HALF: Vec2 = Vec2::new(0.45, 0.45);
 pub const PLAYER_HIT_RADIUS: f32 = crate::projectile::HIT_RADIUS;
-pub const BLOCK_DURATION: f32 = 0.25;
+/// Standard held-block cooldown.
 pub const BLOCK_COOLDOWN: f32 = 3.0;
+/// Parry cooldowns at the standard block cooldown (they scale with it).
+pub const PARRY_CD_SUCCESS: f32 = 1.5;
+pub const PARRY_CD_WHIFF: f32 = 4.5;
+/// A full shield meter sustains a held block for this long.
+pub const SHIELD_SECONDS: f32 = 1.6;
+pub const SHIELD_REGEN: f32 = 0.6;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Player {
@@ -105,12 +135,62 @@ pub struct Player {
     pub jump_buffer: f32,
     pub air_jumps_left: u8,
     pub prev_buttons: u8,
-    pub block_timer: f32,
+    // --- defence ---
+    /// Remaining parry (reflect) window.
+    pub parry_timer: f32,
+    /// A projectile was parried during the current window.
+    pub parry_success: bool,
+    /// Held block active (sustained while the key is held and the meter lasts).
+    pub guarding: bool,
+    /// Shield meter 0..1.
+    pub shield: f32,
+    /// Remaining cooldown before the defensive key works again.
     pub block_cooldown: f32,
+    // --- weapon ---
     pub fire_cooldown: f32,
     pub ammo: u16,
     pub reload_timer: f32,
+    /// Next-shot empowerment (Kinetic Battery).
+    pub charge_damage: f32,
+    pub charge_size: f32,
+    // --- ability slot ---
+    pub ability_charges: u8,
+    pub ability_max: u8,
+    pub ability_cooldown: f32,
+    /// Seconds until the next charge comes back (0 when full).
+    pub ability_recharge: f32,
+    pub dash_timer: f32,
+    pub dash_dir: Vec2,
+    pub dash_start: Vec2,
+    /// Bullets pass through while > 0.
+    pub intangible: f32,
+    /// Grapple anchor and remaining pull time.
+    pub grapple: Option<Vec2>,
+    pub grapple_timer: f32,
+    /// Phase Anchor position and remaining window.
+    pub anchor: Option<Vec2>,
+    pub anchor_timer: f32,
+    pub anchor_used: bool,
+    // --- match ---
     pub score: u32,
+    /// Picked cards (indices into the match's `CardPool`), in pick order.
+    pub cards: Vec<u16>,
+    // --- statuses ---
+    /// Movement slow 0..1 and its remaining time.
+    pub slow: f32,
+    pub slow_timer: f32,
+    /// Damage over time, remaining time, and who applied it (kill credit).
+    pub burn_dps: f32,
+    pub burn_timer: f32,
+    pub burn_by: u8,
+    /// Frozen: no movement, aim or actions.
+    pub freeze_timer: f32,
+    /// Immune to explosions and area hazards.
+    pub aoe_immune: f32,
+    /// Last player that damaged us (kill credit).
+    pub last_hit_by: u8,
+    /// Seconds until a ghost ping is available (eliminated, 3+ players).
+    pub ghost_cooldown: f32,
     pub tuning: MoveTuning,
     pub gun: Gun,
 }
@@ -122,7 +202,14 @@ pub struct PlayerTickOut {
     pub wall_jumped: bool,
     pub landed: Option<f32>,
     pub fire: bool,
-    pub block_started: bool,
+    /// Defensive key pressed: parry window opened.
+    pub parry_started: bool,
+    /// The parry window turned into a held block.
+    pub guard_started: bool,
+    /// Ability key pressed with a charge available (world performs it).
+    pub ability: bool,
+    /// Phase Dash finished this tick.
+    pub dash_ended: bool,
 }
 
 impl Player {
@@ -143,12 +230,40 @@ impl Player {
             jump_buffer: 0.0,
             air_jumps_left: 0,
             prev_buttons: 0,
-            block_timer: 0.0,
+            parry_timer: 0.0,
+            parry_success: false,
+            guarding: false,
+            shield: 1.0,
             block_cooldown: 0.0,
             fire_cooldown: 0.0,
             ammo: gun.ammo_max,
             reload_timer: 0.0,
+            charge_damage: 1.0,
+            charge_size: 1.0,
+            ability_charges: 0,
+            ability_max: 0,
+            ability_cooldown: 8.0,
+            ability_recharge: 0.0,
+            dash_timer: 0.0,
+            dash_dir: Vec2::ZERO,
+            dash_start: pos,
+            intangible: 0.0,
+            grapple: None,
+            grapple_timer: 0.0,
+            anchor: None,
+            anchor_timer: 0.0,
+            anchor_used: false,
             score: 0,
+            cards: Vec::new(),
+            slow: 0.0,
+            slow_timer: 0.0,
+            burn_dps: 0.0,
+            burn_timer: 0.0,
+            burn_by: u8::MAX,
+            freeze_timer: 0.0,
+            aoe_immune: 0.0,
+            last_hit_by: u8::MAX,
+            ghost_cooldown: 0.0,
             tuning: MoveTuning::default(),
             gun,
         }
@@ -160,38 +275,88 @@ impl Player {
         self.vel = Vec2::ZERO;
         self.hp = self.max_hp;
         self.alive = true;
-        self.block_timer = 0.0;
+        self.parry_timer = 0.0;
+        self.parry_success = false;
+        self.guarding = false;
+        self.shield = 1.0;
         self.block_cooldown = 0.0;
         self.fire_cooldown = 0.0;
         self.ammo = self.gun.ammo_max;
         self.reload_timer = 0.0;
+        self.charge_damage = 1.0;
+        self.charge_size = 1.0;
+        self.ability_charges = self.ability_max;
+        self.ability_recharge = 0.0;
+        self.dash_timer = 0.0;
+        self.intangible = 0.0;
+        self.grapple = None;
+        self.grapple_timer = 0.0;
+        self.anchor = None;
+        self.anchor_timer = 0.0;
+        self.anchor_used = false;
+        self.slow = 0.0;
+        self.slow_timer = 0.0;
+        self.burn_dps = 0.0;
+        self.burn_timer = 0.0;
+        self.burn_by = u8::MAX;
+        self.freeze_timer = 0.0;
+        self.aoe_immune = 0.0;
+        self.last_hit_by = u8::MAX;
         self.jump_buffer = 0.0;
         self.coyote = 0.0;
     }
 
+    /// Parry window or held block: incoming bullets are reflected / absorbed.
     #[inline]
     pub fn blocking(&self) -> bool {
-        self.block_timer > 0.0
+        self.parry_timer > 0.0 || self.guarding
     }
 
-    /// Movement + timers. Firing is resolved by the world (it needs the pool).
-    pub fn step(&mut self, input: PlayerInput, map: &Map, gravity: f32) -> PlayerTickOut {
+    #[inline]
+    pub fn parrying(&self) -> bool {
+        self.parry_timer > 0.0
+    }
+
+    /// Scale applied to parry cooldowns by block-cooldown cards and laws.
+    fn cd_scale(&self) -> f32 {
+        self.tuning.block_cooldown / BLOCK_COOLDOWN
+    }
+
+    /// Movement + timers. Firing and abilities are resolved by the world.
+    pub fn step(&mut self, input: PlayerInput, map: &Map, props: &[Rect], gravity: f32) -> PlayerTickOut {
         let mut out = PlayerTickOut::default();
         let dt = DT;
         let t = self.tuning.clone(); // plain data, no heap
+
+        // Frozen players keep physics but lose all control.
+        let frozen = self.freeze_timer > 0.0;
+        if frozen {
+            self.freeze_timer = (self.freeze_timer - dt).max(0.0);
+        }
+        let input = if frozen { PlayerInput { aim: ss_core::dmath::dir_to_aim(self.aim), ..Default::default() } } else { input };
         let pressed = input.buttons & !self.prev_buttons;
         let released = !input.buttons & self.prev_buttons;
         self.prev_buttons = input.buttons;
 
-        let aim = ss_core::dmath::aim_to_dir(input.aim);
-        self.aim = aim;
+        if !frozen {
+            self.aim = ss_core::dmath::aim_to_dir(input.aim);
+        }
 
         // Timers.
-        self.block_timer = (self.block_timer - dt).max(0.0);
         self.block_cooldown = (self.block_cooldown - dt).max(0.0);
         self.fire_cooldown = (self.fire_cooldown - dt).max(0.0);
         self.coyote = (self.coyote - dt).max(0.0);
         self.jump_buffer = (self.jump_buffer - dt).max(0.0);
+        self.aoe_immune = (self.aoe_immune - dt).max(0.0);
+        self.intangible = (self.intangible - dt).max(0.0);
+        self.ghost_cooldown = (self.ghost_cooldown - dt).max(0.0);
+        if self.anchor_timer > 0.0 {
+            self.anchor_timer -= dt;
+            if self.anchor_timer <= 0.0 {
+                self.anchor_timer = 0.0;
+                self.anchor = None;
+            }
+        }
         if self.reload_timer > 0.0 {
             self.reload_timer -= dt;
             if self.reload_timer <= 0.0 {
@@ -199,10 +364,89 @@ impl Player {
                 self.ammo = self.gun.ammo_max;
             }
         }
+        if self.slow_timer > 0.0 {
+            self.slow_timer = (self.slow_timer - dt).max(0.0);
+            if self.slow_timer == 0.0 {
+                self.slow = 0.0;
+            }
+        }
+        // Ability charges come back one at a time.
+        if self.ability_charges < self.ability_max {
+            self.ability_recharge -= dt;
+            if self.ability_recharge <= 0.0 {
+                self.ability_charges += 1;
+                self.ability_recharge = if self.ability_charges < self.ability_max { self.ability_cooldown } else { 0.0 };
+            }
+        }
+
+        // Defence: tap = parry window, hold past the window = sustained block.
+        let block_held = input.held(button::BLOCK);
+        if pressed & button::BLOCK != 0 && self.block_cooldown <= 0.0 && !self.blocking() {
+            self.parry_timer = t.parry_window;
+            self.parry_success = false;
+            out.parry_started = true;
+        }
+        if self.parry_timer > 0.0 {
+            self.parry_timer -= dt;
+            if self.parry_timer <= 0.0 {
+                self.parry_timer = 0.0;
+                if self.parry_success {
+                    self.block_cooldown = PARRY_CD_SUCCESS * self.cd_scale();
+                } else if block_held && self.shield > 0.0 {
+                    self.guarding = true;
+                    out.guard_started = true;
+                } else {
+                    self.block_cooldown = PARRY_CD_WHIFF * self.cd_scale();
+                }
+            }
+        } else if self.guarding {
+            self.shield -= dt / SHIELD_SECONDS;
+            if !block_held || self.shield <= 0.0 {
+                self.shield = self.shield.max(0.0);
+                self.guarding = false;
+                self.block_cooldown = t.block_cooldown;
+            }
+        } else {
+            self.shield = (self.shield + SHIELD_REGEN * dt).min(1.0);
+        }
+
+        // Ability request.
+        if pressed & button::ABILITY != 0 && self.ability_charges > 0 && self.dash_timer <= 0.0 {
+            self.ability_charges -= 1;
+            if self.ability_recharge <= 0.0 {
+                self.ability_recharge = self.ability_cooldown;
+            }
+            out.ability = true;
+        }
+
+        // Fire request (world spawns the bullets).
+        if input.held(button::FIRE) && self.fire_cooldown <= 0.0 && self.ammo > 0 && self.reload_timer <= 0.0 {
+            out.fire = true;
+            self.fire_cooldown = self.gun.fire_interval;
+            self.ammo -= 1;
+            if self.ammo == 0 {
+                self.reload_timer = self.gun.reload_time;
+            }
+        }
+
+        // Phase Dash overrides normal movement.
+        if self.dash_timer > 0.0 {
+            self.dash_timer -= dt;
+            self.vel = self.dash_dir * DASH_SPEED;
+            self.dash_move(map, props, self.vel * dt);
+            if self.dash_timer <= 0.0 {
+                self.dash_timer = 0.0;
+                self.vel *= 0.35;
+                self.finish_dash(map, props);
+                out.dash_ended = true;
+            }
+            self.update_contacts(map, props, &t, 0.0, true, &mut out);
+            return out;
+        }
 
         // Horizontal.
         let mx = input.move_x.clamp(-1, 1) as f32;
-        let target = mx * t.run_speed;
+        let target = mx * t.run_speed * (1.0 - self.slow.clamp(0.0, 0.9));
         let accel = if self.grounded { t.ground_accel } else { t.air_accel };
         self.vel.x = approach(self.vel.x, target, accel * dt);
 
@@ -211,11 +455,14 @@ impl Player {
         if self.wall != 0 && !self.grounded && mx == self.wall as f32 && self.vel.y < -t.wall_slide {
             self.vel.y = -t.wall_slide;
         }
-        self.vel.y = self.vel.y.max(-t.max_fall);
+        if self.grapple.is_none() {
+            self.vel.y = self.vel.y.max(-t.max_fall);
+        }
 
-        // Jumping.
+        // Jumping (also cancels a grapple).
         if pressed & button::JUMP != 0 {
             self.jump_buffer = t.jump_buffer;
+            self.grapple = None;
         }
         if self.jump_buffer > 0.0 {
             if self.grounded || self.coyote > 0.0 {
@@ -241,35 +488,31 @@ impl Player {
             self.vel.y *= 0.5;
         }
 
-        // Block.
-        if pressed & button::BLOCK != 0 && self.block_cooldown <= 0.0 {
-            self.block_timer = BLOCK_DURATION;
-            self.block_cooldown = BLOCK_COOLDOWN;
-            out.block_started = true;
-        }
-
-        // Fire request (world spawns the bullets).
-        if input.held(button::FIRE) && self.fire_cooldown <= 0.0 && self.ammo > 0 && self.reload_timer <= 0.0 {
-            out.fire = true;
-            self.fire_cooldown = self.gun.fire_interval;
-            self.ammo -= 1;
-            if self.ammo == 0 {
-                self.reload_timer = self.gun.reload_time;
-            }
-        }
-
         // Move + collide, axis separated.
         let fall_speed = -self.vel.y;
         let was_grounded = self.grounded;
-        self.move_axis(map, Vec2::new(self.vel.x * dt, 0.0));
-        self.move_axis(map, Vec2::new(0.0, self.vel.y * dt));
+        self.move_axis(map, props, Vec2::new(self.vel.x * dt, 0.0));
+        self.move_axis(map, props, Vec2::new(0.0, self.vel.y * dt));
+        self.update_contacts(map, props, &t, fall_speed, was_grounded, &mut out);
+        out
+    }
 
-        // Contact probes.
+    /// Start a Phase Dash toward `dir`.
+    pub fn start_dash(&mut self, dir: Vec2) {
+        self.dash_dir = ss_core::dmath::normalize_or(dir, self.aim);
+        self.dash_timer = DASH_TIME;
+        self.dash_start = self.pos;
+        self.intangible = DASH_INTANGIBLE;
+        self.grapple = None;
+    }
+
+    fn update_contacts(&mut self, map: &Map, props: &[Rect], t: &MoveTuning, fall_speed: f32, was_grounded: bool, out: &mut PlayerTickOut) {
         let probe = 0.04;
-        self.grounded = self.vel.y <= 0.0 && map.aabb_hits(self.pos - Vec2::new(0.0, probe), PLAYER_HALF - Vec2::new(0.02, 0.0));
-        self.wall = if map.aabb_hits(self.pos + Vec2::new(probe, 0.0), PLAYER_HALF - Vec2::new(0.0, 0.05)) {
+        let hits = |c: Vec2, h: Vec2| map.aabb_hits(c, h) || props.iter().any(|r| r.overlaps_aabb(c, h));
+        self.grounded = self.vel.y <= 0.0 && hits(self.pos - Vec2::new(0.0, probe), PLAYER_HALF - Vec2::new(0.02, 0.0));
+        self.wall = if hits(self.pos + Vec2::new(probe, 0.0), PLAYER_HALF - Vec2::new(0.0, 0.05)) {
             1
-        } else if map.aabb_hits(self.pos - Vec2::new(probe, 0.0), PLAYER_HALF - Vec2::new(0.0, 0.05)) {
+        } else if hits(self.pos - Vec2::new(probe, 0.0), PLAYER_HALF - Vec2::new(0.0, 0.05)) {
             -1
         } else {
             0
@@ -281,13 +524,50 @@ impl Player {
                 out.landed = Some(fall_speed.max(0.0));
             }
         }
-        out
     }
 
-    fn move_axis(&mut self, map: &Map, delta: Vec2) {
+    /// Dash movement: phases through walls no thicker than `DASH_MAX_WALL` along the
+    /// dash; anything thicker (the arena shell) stops the dash like a normal wall.
+    fn dash_move(&mut self, map: &Map, props: &[Rect], delta: Vec2) {
+        let next = self.pos + delta;
+        let horizontal = self.dash_dir.x.abs() >= self.dash_dir.y.abs();
+        let thick = map.rects.iter().chain(props.iter()).any(|r| {
+            r.overlaps_aabb(next, PLAYER_HALF) && {
+                let t = if horizontal { r.max.x - r.min.x } else { r.max.y - r.min.y };
+                t > DASH_MAX_WALL
+            }
+        });
+        if thick {
+            self.dash_timer = 0.0;
+            self.move_axis(map, props, Vec2::new(delta.x, 0.0));
+            self.move_axis(map, props, Vec2::new(0.0, delta.y));
+        } else {
+            self.pos = next;
+        }
+    }
+
+    /// If the dash ended inside geometry, continue along the dash until free
+    /// (up to 1.5 m); failing that, rewind to where the dash started.
+    fn finish_dash(&mut self, map: &Map, props: &[Rect]) {
+        let inside = |p: Vec2| map.aabb_hits(p, PLAYER_HALF) || props.iter().any(|r| r.overlaps_aabb(p, PLAYER_HALF));
+        if !inside(self.pos) {
+            return;
+        }
+        for k in 1..=15 {
+            let p = self.pos + self.dash_dir * (0.1 * k as f32);
+            if !inside(p) {
+                self.pos = p;
+                return;
+            }
+        }
+        self.pos = self.dash_start;
+        self.vel = Vec2::ZERO;
+    }
+
+    fn move_axis(&mut self, map: &Map, props: &[Rect], delta: Vec2) {
         self.pos += delta;
         let h = PLAYER_HALF;
-        for r in &map.rects {
+        for r in map.rects.iter().chain(props.iter()) {
             if !r.overlaps_aabb(self.pos, h) {
                 continue;
             }
@@ -321,7 +601,7 @@ mod tests {
 
     fn run(p: &mut Player, map: &Map, input: PlayerInput, ticks: usize) {
         for _ in 0..ticks {
-            p.step(input, map, 38.0);
+            p.step(input, map, &[], 38.0);
         }
     }
 
@@ -343,7 +623,7 @@ mod tests {
         let mut peak = y0;
         let jump = PlayerInput { buttons: button::JUMP, ..Default::default() };
         for _ in 0..120 {
-            p.step(jump, &map, 38.0);
+            p.step(jump, &map, &[], 38.0);
             peak = peak.max(p.pos.y);
         }
         let h = peak - y0;
@@ -359,7 +639,53 @@ mod tests {
         assert_eq!(p.wall, -1);
         assert!(p.vel.y >= -3.01, "should be sliding, vy={}", p.vel.y);
         let jump = PlayerInput { move_x: -1, buttons: button::JUMP, ..Default::default() };
-        p.step(jump, &map, 38.0);
+        p.step(jump, &map, &[], 38.0);
         assert!(p.vel.x > 0.0 && p.vel.y > 0.0, "wall jump pushes away: {:?}", p.vel);
+    }
+
+    #[test]
+    fn tap_is_parry_and_whiff_costs_more() {
+        let map = Map::foundry();
+        let mut p = Player::new(0, Vec2::new(14.0, 1.45));
+        let tap = PlayerInput { buttons: button::BLOCK, ..Default::default() };
+        p.step(tap, &map, &[], 38.0);
+        assert!(p.parrying());
+        run(&mut p, &map, PlayerInput::default(), 40);
+        assert!(!p.blocking());
+        assert!((p.block_cooldown - (PARRY_CD_WHIFF - 40.0 * DT + p.tuning.parry_window)).abs() < 0.05, "cd {}", p.block_cooldown);
+    }
+
+    #[test]
+    fn hold_becomes_block_and_drains_shield() {
+        let map = Map::foundry();
+        let mut p = Player::new(0, Vec2::new(14.0, 1.45));
+        let hold = PlayerInput { buttons: button::BLOCK, ..Default::default() };
+        run(&mut p, &map, hold, 60);
+        assert!(p.guarding && !p.parrying());
+        assert!(p.shield < 1.0);
+        // The meter runs out eventually even if held forever, then the cooldown starts.
+        let mut ticks = 0;
+        while p.guarding && ticks < 600 {
+            p.step(hold, &map, &[], 38.0);
+            ticks += 1;
+        }
+        assert!(!p.guarding, "meter never ran out");
+        assert!((ticks as f32 * DT) < SHIELD_SECONDS + 0.1);
+        assert!(p.block_cooldown > 0.0);
+    }
+
+    #[test]
+    fn dash_phases_through_platform_but_not_shell() {
+        let map = Map::foundry();
+        // Below the 0.6 m centre shelf (y 9.2..9.8): dash straight up through it.
+        let mut p = Player::new(0, Vec2::new(20.0, 8.5));
+        p.start_dash(Vec2::Y);
+        run(&mut p, &map, PlayerInput::default(), 30);
+        assert!(p.pos.y > 9.8, "should be above the shelf: {:?}", p.pos);
+        // Into the 1 m left shell wall: stopped.
+        let mut q = Player::new(0, Vec2::new(2.0, 18.0));
+        q.start_dash(Vec2::NEG_X);
+        run(&mut q, &map, PlayerInput::default(), 30);
+        assert!(q.pos.x >= 1.0 + PLAYER_HALF.x - 1e-3, "must not leave the arena: {:?}", q.pos);
     }
 }

@@ -6,8 +6,12 @@ use ss_sim::spatial::SpatialHash;
 use ss_sim::{SimConfig, StressConfig, World};
 
 fn warm_world(target: usize) -> World {
-    let mut w =
-        World::new(SimConfig { seed: 3, stress: Some(StressConfig { target, rate: 16_000, invulnerable: true }), ..Default::default() });
+    let mut w = World::new(SimConfig {
+        seed: 3,
+        stress: Some(StressConfig { target, rate: 16_000, invulnerable: true }),
+        budgets: ss_sim::world::Budgets { merge_above: 2.0, ..Default::default() },
+        ..Default::default()
+    });
     for _ in 0..240 {
         w.step(&[]);
         w.visuals.clear();

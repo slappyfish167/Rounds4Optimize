@@ -12,7 +12,7 @@
 //!   stackshot --vfx-off lights,decals,distortion,particles,shake   disable effect categories (A/B costs)
 //!   stackshot --legacy-flashes                      also feed wall-impact events to the CPU flash system
 //!
-//! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/Shift block, F3 overlay, T theme,
+//! Controls: A/D move, W/Space jump, mouse aim, LMB fire, RMB/S tap = parry / hold = block, Shift/E ability, F3 overlay, T theme,
 //! F4 quality preset, F5 reduced shake/flash mode, F6-F9 toggle decals/lights/distortion/particles, Esc quit.
 
 mod hud;
@@ -142,6 +142,7 @@ struct LocalInput {
     jump: bool,
     fire: bool,
     block: bool,
+    ability: bool,
     cursor: Vec2,
 }
 
@@ -160,7 +161,11 @@ impl LocalInput {
         if self.block {
             b |= button::BLOCK;
         }
-        PlayerInput { move_x: self.right as i8 - self.left as i8, buttons: b, aim: dmath::dir_to_aim(dir) }
+        if self.ability {
+            b |= button::ABILITY;
+        }
+        PlayerInput { move_x: self.right as i8 - self.left as i8, buttons: b, aim: dmath::dir_to_aim(dir), ..Default::default() }
+            .with_cursor(target, world.map.size)
     }
 }
 
@@ -353,7 +358,8 @@ impl ApplicationHandler for App {
                         KeyCode::KeyA | KeyCode::ArrowLeft => g.local.left = down,
                         KeyCode::KeyD | KeyCode::ArrowRight => g.local.right = down,
                         KeyCode::KeyW | KeyCode::Space | KeyCode::ArrowUp => g.local.jump = down,
-                        KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::KeyS => g.local.block = down,
+                        KeyCode::KeyS => g.local.block = down,
+                        KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::KeyE => g.local.ability = down,
                         KeyCode::F3 if down && !event.repeat => g.show_perf = !g.show_perf,
                         KeyCode::KeyT if down && !event.repeat => {
                             let next = g.renderer.theme.next();

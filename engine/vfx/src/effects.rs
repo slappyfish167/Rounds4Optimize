@@ -548,6 +548,88 @@ pub fn default_effects() -> Vec<EffectDef> {
     v.push(EffectDef { emits: vec![e(em::DUST, 2.0, 0.0, Sides)], ..EffectDef::empty() });
     // Fizzle: bullet ran out. Sampled under load.
     v.push(EffectDef { emits: vec![e(em::FIZZLE, 3.0, 0.0, Along)], priority: Priority::Low, ..EffectDef::empty() });
+    // Explode (card blasts, barrels): mag = radius (m).
+    v.push(EffectDef {
+        emits: vec![
+            EmitRef { speed_per_mag: 0.3, ..e(em::KILL_FIRE, 14.0, 8.0, Up) },
+            EmitRef { speed_per_mag: 0.3, ..e(em::KILL_SPARK, 10.0, 6.0, Up) },
+        ],
+        mag_ref: 2.5,
+        mag_clamp: [0.4, 2.8],
+        decals: vec![DecalDef { kind: DecalKind::Scorch, radius: 0.8, per_mag: 0.4, satellites: 0, scatter: 0.0, alpha: 0.75 }],
+        light: Some(LightDef { radius: 5.0, intensity: 2.2, life: 0.35, per_mag: 0.6, white: 0.4 }),
+        shock: Some(ShockDef { radius: 4.0, strength: 0.3, life: 0.4, per_mag: 0.1, min_mag: 0.0 }),
+        trauma: 0.35,
+        trauma_cap: 0.7,
+        hitstop: 0.03,
+        pulse: 0.4,
+        priority: Priority::High,
+        ..EffectDef::empty()
+    });
+    // Zap / laser: sparks at the source.
+    v.push(EffectDef {
+        emits: vec![e(em::HIT_SPARK, 6.0, 0.0, Along)],
+        light: Some(LightDef { radius: 2.5, intensity: 1.2, life: 0.12, per_mag: 0.0, white: 0.7 }),
+        priority: Priority::Normal,
+        ..EffectDef::empty()
+    });
+    // Heal.
+    v.push(EffectDef { emits: vec![e(em::BLOCK_BLOB, 5.0, 0.0, Up)], priority: Priority::Normal, ..EffectDef::empty() });
+    // Status (slow / burn / freeze / equalize).
+    v.push(EffectDef { emits: vec![e(em::DUST, 4.0, 0.0, Up)], priority: Priority::Low, ..EffectDef::empty() });
+    // Parry: a bright crack of sparks and a shockwave.
+    v.push(EffectDef {
+        emits: vec![e(em::BLOCK_SPARK, 16.0, 0.0, Along), e(em::HIT_SPARK, 6.0, 0.0, Along)],
+        light: Some(LightDef { radius: 4.0, intensity: 1.8, life: 0.2, per_mag: 0.0, white: 0.8 }),
+        shock: Some(ShockDef { radius: 3.0, strength: 0.25, life: 0.3, per_mag: 0.0, min_mag: 0.0 }),
+        trauma: 0.2,
+        trauma_cap: 0.4,
+        hitstop: 0.05,
+        hitstop_force: true,
+        pulse: 0.25,
+        priority: Priority::High,
+        ..EffectDef::empty()
+    });
+    // Dash: a smear of sparks behind the player.
+    v.push(EffectDef {
+        emits: vec![e(em::MUZZLE_SPARK, 8.0, 0.0, Against), e(em::DUST, 3.0, 0.0, Sides)],
+        priority: Priority::Normal,
+        ..EffectDef::empty()
+    });
+    // Pulse (gravity / nullify / shockwave clear): mag = radius.
+    v.push(EffectDef {
+        emits: vec![e(em::BLOCK_BLOB, 6.0, 2.0, Sides)],
+        mag_ref: 4.0,
+        mag_clamp: [0.3, 4.0],
+        shock: Some(ShockDef { radius: 4.5, strength: 0.35, life: 0.5, per_mag: 0.2, min_mag: 0.0 }),
+        trauma: 0.2,
+        trauma_cap: 0.4,
+        priority: Priority::High,
+        ..EffectDef::empty()
+    });
+    // Deploy (decoy, turret, anchor, field): mag = size; 0 = UI-only event, no particles.
+    v.push(EffectDef { emits: vec![e(em::DUST, 0.0, 4.0, Up)], mag_clamp: [0.0, 3.0], priority: Priority::Normal, ..EffectDef::empty() });
+    // Shatter (deployable / prop destroyed): mag 1 = small, 2 = barrel.
+    v.push(EffectDef {
+        emits: vec![e(em::KILL_EMBER, 6.0, 6.0, Up), e(em::INK_DROPS, 4.0, 2.0, Up)],
+        mag_clamp: [0.5, 2.0],
+        trauma: 0.15,
+        trauma_cap: 0.3,
+        priority: Priority::Normal,
+        ..EffectDef::empty()
+    });
+    // Rewind (Phase Anchor saves a life).
+    v.push(EffectDef {
+        emits: vec![e(em::BLOCK_BLOB, 10.0, 0.0, Up), e(em::BLOCK_SPARK, 10.0, 0.0, Up)],
+        light: Some(LightDef { radius: 4.0, intensity: 1.6, life: 0.4, per_mag: 0.0, white: 0.5 }),
+        shock: Some(ShockDef { radius: 3.5, strength: 0.3, life: 0.45, per_mag: 0.0, min_mag: 0.0 }),
+        trauma: 0.3,
+        trauma_cap: 0.5,
+        hitstop: 0.06,
+        hitstop_force: true,
+        priority: Priority::High,
+        ..EffectDef::empty()
+    });
     v
 }
 
@@ -566,7 +648,7 @@ mod tests {
         let em_t = default_emitters();
         assert!(em_t.len() <= MAX_EMITTERS);
         let fx = default_effects();
-        assert_eq!(fx.len(), VisualKind::Fizzle as usize + 1);
+        assert_eq!(fx.len(), VisualKind::Rewind as usize + 1);
         for f in &fx {
             for r in &f.emits {
                 assert!((r.emitter as usize) < em_t.len());

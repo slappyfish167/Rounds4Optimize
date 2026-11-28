@@ -1,0 +1,822 @@
+//! Cards: data-driven upgrades (RON) compiled into a per-player [`Loadout`].
+//!
+//! A card is pure data: a kind (generic / base ability / ability modifier),
+//! stat modifiers, triggers (event -> actions) and visual traits. No card needs
+//! code. Stacking is order-independent:
+//! `final = (base + sum(adds)) * product(muls)`, then clamped (and soft-capped
+//! for size/area) so no combination can produce NaN, infinities, a zero fire
+//! interval or a screen-filling bullet.
+
+use serde::Deserialize;
+
+use crate::abilities::{AbilityKind, AbilityTag};
+use crate::laws::LawMods;
+use crate::player::{Gun, MoveTuning};
+use crate::projectile::{FieldKind, ProjectileArchetype};
+
+/// Stats a card can modify. Units are noted per variant.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stat {
+    /// Damage per bullet.
+    Damage,
+    /// Muzzle speed (m/s).
+    BulletSpeed,
+    /// Bullet radius (m). Soft-capped.
+    BulletSize,
+    /// Wall bounces before a bullet fizzles.
+    Bounces,
+    BulletsPerShot,
+    /// Total fan angle in degrees.
+    Spread,
+    /// Shots per second.
+    FireRate,
+    Ammo,
+    /// Seconds.
+    ReloadTime,
+    /// Steering rate toward enemies (1/s).
+    Homing,
+    /// Multiplier of world gravity on bullets.
+    BulletGravity,
+    /// Seconds.
+    Lifetime,
+    Knockback,
+    /// Linear drag per second.
+    Drag,
+    MaxHp,
+    RunSpeed,
+    JumpPower,
+    AirJumps,
+    /// Seconds (hold-block / parry cooldown base).
+    BlockCooldown,
+    /// Cosmetic: trail length (seconds of travel).
+    Trail,
+    /// Cosmetic: bullet glow.
+    Glow,
+    /// Seconds between ability charges.
+    AbilityCooldown,
+    /// Stored ability uses.
+    AbilityCharges,
+    /// Ability area-of-effect size multiplier.
+    AbilityAoe,
+    /// Ability knockback multiplier.
+    AbilityKnockback,
+    /// Decoy / turret HP multiplier.
+    DeployableHp,
+    /// Extra decoy / turret lifetime (s).
+    DeployableDuration,
+    /// > 0: destroyed deployables explode.
+    DeployableExplode,
+    /// Parry window (s).
+    ParryWindow,
+    /// Speed multiplier on parried (reflected) projectiles.
+    ReflectSpeed,
+    /// Damage multiplier on parried projectiles.
+    ReflectDamage,
+    /// Largest single hit you can take, as a fraction of Max HP.
+    DamageCap,
+}
+
+pub const STAT_COUNT: usize = Stat::DamageCap as usize + 1;
+
+impl Stat {
+    /// Human label for card text.
+    pub fn label(self) -> &'static str {
+        match self {
+            Stat::Damage => "Damage",
+            Stat::BulletSpeed => "Bullet speed",
+            Stat::BulletSize => "Bullet size",
+            Stat::Bounces => "Bounces",
+            Stat::BulletsPerShot => "Bullets",
+            Stat::Spread => "Spread",
+            Stat::FireRate => "Fire rate",
+            Stat::Ammo => "Ammo",
+            Stat::ReloadTime => "Reload time",
+            Stat::Homing => "Homing",
+            Stat::BulletGravity => "Bullet gravity",
+            Stat::Lifetime => "Range",
+            Stat::Knockback => "Knockback",
+            Stat::Drag => "Drag",
+            Stat::MaxHp => "Max HP",
+            Stat::RunSpeed => "Move speed",
+            Stat::JumpPower => "Jump",
+            Stat::AirJumps => "Air jumps",
+            Stat::BlockCooldown => "Block cooldown",
+            Stat::Trail => "Trail",
+            Stat::Glow => "Glow",
+            Stat::AbilityCooldown => "Ability cooldown",
+            Stat::AbilityCharges => "Ability charge",
+            Stat::AbilityAoe => "Ability AoE size",
+            Stat::AbilityKnockback => "Ability knockback",
+            Stat::DeployableHp => "Decoy/Turret HP",
+            Stat::DeployableDuration => "s Decoy/Turret time",
+            Stat::DeployableExplode => "Deployables explode",
+            Stat::ParryWindow => "Parry window",
+            Stat::ReflectSpeed => "Reflect speed",
+            Stat::ReflectDamage => "Reflect damage",
+            Stat::DamageCap => "Max single hit",
+        }
+    }
+
+    /// +1 if a higher value helps the holder, -1 if it hurts, 0 if neutral.
+    pub fn polarity(self) -> i8 {
+        match self {
+            Stat::ReloadTime | Stat::BlockCooldown | Stat::Drag | Stat::AbilityCooldown | Stat::DamageCap => -1,
+            Stat::Spread | Stat::BulletGravity | Stat::Trail | Stat::Glow => 0,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum Modifier {
+    Add(Stat, f32),
+    Mul(Stat, f32),
+}
+
+/// Events a trigger can listen to. Same order as `events::EventKind`.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum On {
+    /// The holder fires a shot.
+    Fire,
+    /// A holder's bullet damages an enemy (effect damage does not re-trigger this).
+    Hit,
+    /// A holder's bullet bounces off the map.
+    Bounce,
+    /// The holder kills an enemy.
+    Kill,
+    /// The holder blocks something.
+    Block,
+    /// A holder's bullet runs out of range or bounces.
+    Expire,
+    /// The holder activates their ability.
+    Ability,
+    /// The holder parries a projectile.
+    Parry,
+    /// The holder starts a held block.
+    Guard,
+    /// A new round starts.
+    RoundStart,
+}
+
+impl On {
+    pub const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            On::Fire => "On fire",
+            On::Hit => "On hit",
+            On::Bounce => "On bounce",
+            On::Kill => "On kill",
+            On::Block => "On block",
+            On::Expire => "On fizzle",
+            On::Ability => "On ability",
+            On::Parry => "On parry",
+            On::Guard => "On guard",
+            On::RoundStart => "Round start",
+        }
+    }
+}
+
+/// Field shapes a card can place.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardField {
+    SlowBullets,
+    SlowPlayers,
+    Attract,
+    Erase,
+}
+
+impl CardField {
+    pub fn kind(self) -> FieldKind {
+        match self {
+            CardField::SlowBullets => FieldKind::SlowBullets,
+            CardField::SlowPlayers => FieldKind::SlowPlayers,
+            CardField::Attract => FieldKind::Attract,
+            CardField::Erase => FieldKind::Erase,
+        }
+    }
+}
+
+/// Effect primitives. Every action goes through the sim's budgets.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    /// Spawn `count` child bullets fanned over `spread_deg` around the source
+    /// bullet's direction. Children carry `damage_mul` x the source damage.
+    Split { count: u16, spread_deg: f32, damage_mul: f32, speed_mul: f32 },
+    /// Spawn `count` bullets in a full ring around the event position.
+    Ring { count: u16, damage_mul: f32, speed_mul: f32 },
+    /// Area damage to enemies within `radius` metres (soft-capped).
+    Explode { radius: f32, damage: f32, knockback: f32 },
+    /// Instant damage to the nearest enemy within `range` metres.
+    Zap { range: f32, damage: f32 },
+    /// Heal the holder: `fraction` of the event's damage + `flat` + `max_hp_frac` of Max HP.
+    Heal {
+        #[serde(default)]
+        fraction: f32,
+        #[serde(default)]
+        flat: f32,
+        #[serde(default)]
+        max_hp_frac: f32,
+    },
+    /// Slow the hit enemy's movement by `amount` (0..1) for `seconds`.
+    Slow { amount: f32, seconds: f32 },
+    /// Burn the hit enemy for `dps` damage per second for `seconds`.
+    Burn { dps: f32, seconds: f32 },
+    /// Fire a free bolt toward the cursor: `damage_frac` of base weapon damage.
+    Bolt { damage_frac: f32, speed: f32 },
+    /// Put bullets back in the magazine (0 = refill).
+    Reload { bullets: u16 },
+    /// Cut cooldowns: block/parry by a fraction (1 = reset), ability by a fraction and/or seconds.
+    ReduceCooldown {
+        #[serde(default)]
+        block_frac: f32,
+        #[serde(default)]
+        ability_frac: f32,
+        #[serde(default)]
+        ability_secs: f32,
+    },
+    /// Delayed explosion at the event position.
+    Fuse { delay: f32, radius: f32, damage: f32 },
+    /// Place an effect field at the event position.
+    Field { field: CardField, radius: f32, seconds: f32, strength: f32 },
+    /// Lock the shooter of the parried projectile in place.
+    Freeze { seconds: f32 },
+    /// Destroy every enemy projectile and field on screen.
+    ClearEnemyProjectiles,
+    /// Unblockable instant laser back along the parried bullet's path.
+    Laser { damage_frac: f32 },
+    /// Empower the holder's next shot.
+    ChargeShot { damage_mul: f32, size_mul: f32 },
+    /// Immunity to explosions and area hazards.
+    AoeImmunity { seconds: f32 },
+    /// Disable the strongest card of the leading opponent for `seconds`.
+    Equalize { seconds: f32 },
+}
+
+impl Action {
+    pub fn describe(&self) -> String {
+        match *self {
+            Action::Split { count, .. } => format!("split into {count}"),
+            Action::Ring { count, .. } => format!("burst of {count} bullets"),
+            Action::Explode { radius, damage, .. } => format!("explode {damage:.0} dmg, {radius:.1}m"),
+            Action::Zap { range, damage } => format!("zap {damage:.0} dmg, {range:.0}m"),
+            Action::Heal { fraction, flat, max_hp_frac } => {
+                let mut parts = Vec::new();
+                if fraction > 0.0 {
+                    parts.push(format!("{:.0}% of dmg", fraction * 100.0));
+                }
+                if flat > 0.0 {
+                    parts.push(format!("{flat:.0}"));
+                }
+                if max_hp_frac > 0.0 {
+                    parts.push(format!("{:.0}% Max HP", max_hp_frac * 100.0));
+                }
+                format!("heal {}", parts.join(" + "))
+            }
+            Action::Slow { amount, seconds } => format!("slow {:.0}% {seconds:.1}s", amount * 100.0),
+            Action::Burn { dps, seconds } => format!("burn {dps:.0}/s {seconds:.0}s"),
+            Action::Bolt { damage_frac, .. } => format!("free bolt ({:.0}% dmg)", damage_frac * 100.0),
+            Action::Reload { bullets: 0 } => "refill magazine".to_string(),
+            Action::Reload { bullets } => format!("reload {bullets}"),
+            Action::ReduceCooldown { block_frac, ability_frac, ability_secs } => {
+                let mut parts = Vec::new();
+                if block_frac >= 1.0 {
+                    parts.push("reset block".to_string());
+                } else if block_frac > 0.0 {
+                    parts.push(format!("-{:.0}% block CD", block_frac * 100.0));
+                }
+                if ability_frac > 0.0 {
+                    parts.push(format!("-{:.0}% ability CD", ability_frac * 100.0));
+                }
+                if ability_secs > 0.0 {
+                    parts.push(format!("-{ability_secs:.0}s ability CD"));
+                }
+                parts.join(", ")
+            }
+            Action::Fuse { delay, damage, .. } => format!("{delay:.1}s fuse, {damage:.0} dmg"),
+            Action::Field { field, seconds, .. } => {
+                let what = match field {
+                    CardField::SlowBullets => "bullet-slow field",
+                    CardField::SlowPlayers => "slow zone",
+                    CardField::Attract => "gravity well",
+                    CardField::Erase => "null field",
+                };
+                format!("{what} {seconds:.1}s")
+            }
+            Action::Freeze { seconds } => format!("freeze shooter {seconds:.1}s"),
+            Action::ClearEnemyProjectiles => "clear all enemy shots".to_string(),
+            Action::Laser { damage_frac } => format!("counter-laser {:.0}%", damage_frac * 100.0),
+            Action::ChargeShot { damage_mul, .. } => format!("next shot +{:.0}%", (damage_mul - 1.0) * 100.0),
+            Action::AoeImmunity { seconds } => format!("{seconds:.1}s blast immunity"),
+            Action::Equalize { seconds } => format!("disable leader's best card {seconds:.0}s"),
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Trigger {
+    pub on: On,
+    pub actions: Vec<Action>,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rarity {
+    #[default]
+    Common,
+    Uncommon,
+    Rare,
+}
+
+impl Rarity {
+    pub fn weight(self) -> u32 {
+        match self {
+            Rarity::Common => 6,
+            Rarity::Uncommon => 3,
+            Rarity::Rare => 1,
+        }
+    }
+}
+
+/// What a card is, for draft gating.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CardKind {
+    /// Always eligible.
+    #[default]
+    Generic,
+    /// Fills the empty Ability Slot. Eligible only while the slot is empty.
+    BaseAbility(AbilityKind),
+    /// Eligible only once the player holds an ability (with this tag, if given).
+    AbilityModifier(Option<AbilityTag>),
+}
+
+/// Procedural card icons (drawn by the renderer; no texture assets needed).
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Icon {
+    #[default]
+    Bullets,
+    Bounce,
+    Burst,
+    Bolt,
+    Heart,
+    Snow,
+    Flame,
+    Shield,
+    Arrow,
+    Clock,
+    Target,
+    Weight,
+    Ring,
+    Spray,
+    Dash,
+    Hook,
+    Ghost,
+    Drone,
+    Dome,
+    Anchor,
+    Mirror,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct CardVisuals {
+    /// Card art colour, "#RRGGBB".
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub icon: Icon,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Card {
+    /// Namespaced id, e.g. "core:rubber_rounds".
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: CardKind,
+    #[serde(default)]
+    pub rarity: Rarity,
+    /// Flavour line shown under the stats.
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub stats: Vec<Modifier>,
+    #[serde(default)]
+    pub triggers: Vec<Trigger>,
+    #[serde(default)]
+    pub visuals: CardVisuals,
+}
+
+impl Card {
+    /// One line per modifier / trigger, with a polarity for colouring:
+    /// +1 good, -1 bad, 0 neutral/info.
+    pub fn lines(&self) -> Vec<(String, i8)> {
+        let mut out = Vec::new();
+        match self.kind {
+            CardKind::BaseAbility(a) => out.push((format!("ABILITY: {:.0}s cooldown", a.cooldown()), 0)),
+            CardKind::AbilityModifier(Some(t)) => out.push((format!("Needs a {t:?} ability"), 0)),
+            CardKind::AbilityModifier(None) => out.push(("Ability upgrade".to_string(), 0)),
+            CardKind::Generic => {}
+        }
+        for m in &self.stats {
+            let (s, v, mul) = match *m {
+                Modifier::Add(s, v) => (s, v, false),
+                Modifier::Mul(s, v) => (s, v, true),
+            };
+            let txt = if s == Stat::DeployableExplode {
+                s.label().to_string()
+            } else if mul {
+                let pct = (v - 1.0) * 100.0;
+                format!("{}{:.0}% {}", if pct >= 0.0 { "+" } else { "" }, pct, s.label())
+            } else if s == Stat::Spread {
+                format!("{}{:.0} deg {}", if v >= 0.0 { "+" } else { "" }, v, s.label())
+            } else if v.fract() == 0.0 {
+                format!("{}{:.0} {}", if v >= 0.0 { "+" } else { "" }, v, s.label())
+            } else {
+                format!("{}{:.2} {}", if v >= 0.0 { "+" } else { "" }, v, s.label())
+            };
+            let up = if mul { v >= 1.0 } else { v >= 0.0 };
+            let pol = match s.polarity() {
+                0 => 0,
+                p => {
+                    if up == (p > 0) {
+                        1
+                    } else {
+                        -1
+                    }
+                }
+            };
+            out.push((txt, pol));
+        }
+        for t in &self.triggers {
+            let acts: Vec<String> = t.actions.iter().map(|a| a.describe()).collect();
+            out.push((format!("{}: {}", t.on.label(), acts.join(", ")), 0));
+        }
+        out
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, Default)]
+struct CardFile {
+    cards: Vec<Card>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CardError(pub String);
+
+impl std::fmt::Display for CardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CardError {}
+
+/// The set of cards a match draws from. Sorted by id so every peer that
+/// loads the same files ends up with identical indices (determinism).
+#[derive(Clone, Debug, Default)]
+pub struct CardPool {
+    pub cards: Vec<Card>,
+}
+
+pub const CORE_CARDS_RON: &str = include_str!("../../../assets/cards/core.ron");
+
+impl CardPool {
+    /// The built-in card set (`assets/cards/core.ron`, embedded at compile time).
+    pub fn builtin() -> Self {
+        Self::from_ron(CORE_CARDS_RON).expect("built-in cards are valid")
+    }
+
+    pub fn from_ron(src: &str) -> Result<Self, CardError> {
+        let file: CardFile = ron::from_str(src).map_err(|e| CardError(format!("card RON: {e}")))?;
+        let mut pool = Self { cards: Vec::new() };
+        pool.extend(file.cards)?;
+        Ok(pool)
+    }
+
+    /// Add cards (e.g. from mods). Ids must be unique.
+    pub fn extend(&mut self, cards: Vec<Card>) -> Result<(), CardError> {
+        for c in cards {
+            validate(&c)?;
+            if self.cards.iter().any(|o| o.id == c.id) {
+                return Err(CardError(format!("duplicate card id {}", c.id)));
+            }
+            self.cards.push(c);
+        }
+        self.cards.sort_by(|a, b| a.id.cmp(&b.id));
+        if self.cards.len() > u16::MAX as usize {
+            return Err(CardError("too many cards".into()));
+        }
+        Ok(())
+    }
+
+    pub fn index_of(&self, id: &str) -> Option<u16> {
+        self.cards.iter().position(|c| c.id == id).map(|i| i as u16)
+    }
+
+    pub fn get(&self, i: u16) -> Option<&Card> {
+        self.cards.get(i as usize)
+    }
+
+    pub fn len(&self) -> usize {
+        self.cards.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cards.is_empty()
+    }
+
+    /// Draft gating (see the design doc): may a player with `ability` be offered card `i`?
+    pub fn eligible(&self, i: u16, ability: Option<AbilityKind>) -> bool {
+        match self.cards[i as usize].kind {
+            CardKind::Generic => true,
+            CardKind::BaseAbility(_) => ability.is_none(),
+            CardKind::AbilityModifier(None) => ability.is_some(),
+            CardKind::AbilityModifier(Some(tag)) => ability.is_some_and(|a| a.tag() == tag),
+        }
+    }
+}
+
+fn validate(c: &Card) -> Result<(), CardError> {
+    let bad = |m: &str| Err(CardError(format!("card {}: {m}", c.id)));
+    if c.id.is_empty() || c.name.is_empty() {
+        return bad("empty id or name");
+    }
+    for m in &c.stats {
+        let v = match *m {
+            Modifier::Add(_, v) | Modifier::Mul(_, v) => v,
+        };
+        if !v.is_finite() {
+            return bad("non-finite modifier");
+        }
+        if let Modifier::Mul(_, v) = *m
+            && v < 0.0
+        {
+            return bad("negative multiplier");
+        }
+    }
+    for t in &c.triggers {
+        for a in &t.actions {
+            let nums: &[f32] = match a {
+                Action::Split { spread_deg, damage_mul, speed_mul, .. } => &[*spread_deg, *damage_mul, *speed_mul],
+                Action::Ring { damage_mul, speed_mul, .. } => &[*damage_mul, *speed_mul],
+                Action::Explode { radius, damage, knockback } => &[*radius, *damage, *knockback],
+                Action::Zap { range, damage } => &[*range, *damage],
+                Action::Heal { fraction, flat, max_hp_frac } => &[*fraction, *flat, *max_hp_frac],
+                Action::Slow { amount, seconds } => &[*amount, *seconds],
+                Action::Burn { dps, seconds } => &[*dps, *seconds],
+                Action::Bolt { damage_frac, speed } => &[*damage_frac, *speed],
+                Action::ReduceCooldown { block_frac, ability_frac, ability_secs } => &[*block_frac, *ability_frac, *ability_secs],
+                Action::Fuse { delay, radius, damage } => &[*delay, *radius, *damage],
+                Action::Field { radius, seconds, strength, .. } => &[*radius, *seconds, *strength],
+                Action::Freeze { seconds } | Action::AoeImmunity { seconds } | Action::Equalize { seconds } => {
+                    std::slice::from_ref(seconds)
+                }
+                Action::Laser { damage_frac } => std::slice::from_ref(damage_frac),
+                Action::ChargeShot { damage_mul, size_mul } => &[*damage_mul, *size_mul],
+                Action::Reload { .. } | Action::ClearEnemyProjectiles => &[],
+            };
+            if nums.iter().any(|v| !v.is_finite() || *v < 0.0) {
+                return bad("action parameters must be finite and non-negative");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Smooth diminishing returns above `knee`, approaching `max`: `x <= knee` is unchanged.
+pub fn soft_cap(x: f32, knee: f32, max: f32) -> f32 {
+    if x <= knee || max <= knee {
+        return x.min(max.max(knee));
+    }
+    let span = max - knee;
+    knee + span * (1.0 - (-(x - knee) / span).exp())
+}
+
+/// Bullet radius: shots can never cover the arena.
+pub const SIZE_KNEE: f32 = 0.5;
+pub const SIZE_MAX: f32 = 1.2;
+/// Explosion radius.
+pub const AOE_KNEE: f32 = 3.0;
+pub const AOE_MAX: f32 = 7.0;
+
+/// Max triggers per player (bounded so trigger dispatch is O(1)-ish per event).
+pub const MAX_TRIGGERS: usize = 64;
+
+/// A player's compiled card stack.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loadout {
+    pub gun: Gun,
+    pub tuning: MoveTuning,
+    pub max_hp: f32,
+    pub arch: ProjectileArchetype,
+    /// Flattened (event, action) pairs in pick order.
+    pub triggers: Vec<(On, Action)>,
+    /// Bit per `On` with at least one trigger: cheap early-out per event.
+    pub mask: u16,
+    pub ability: Option<AbilityKind>,
+    pub ability_cooldown: f32,
+    pub ability_charges: u8,
+    pub ability_aoe: f32,
+    pub ability_knockback: f32,
+    pub deploy_hp: f32,
+    pub deploy_extra_time: f32,
+    pub deploy_explode: bool,
+    pub parry_window: f32,
+    pub reflect_speed: f32,
+    pub reflect_damage: f32,
+    /// Largest single instance of damage, as a fraction of Max HP.
+    pub damage_cap: f32,
+    /// Incoming damage multiplier (Bounty on the Leader).
+    pub damage_taken: f32,
+}
+
+pub const BASE_PARRY_WINDOW: f32 = 0.18;
+
+impl Loadout {
+    /// Compile a stack of cards on top of the base stats, under the active law.
+    pub fn compile(
+        cards: &[&Card],
+        base_gun: &Gun,
+        base_tuning: &MoveTuning,
+        base_hp: f32,
+        base_arch: &ProjectileArchetype,
+        law: &LawMods,
+    ) -> Self {
+        let mut add = [0.0f32; STAT_COUNT];
+        let mut mul = [1.0f32; STAT_COUNT];
+        let mut triggers = Vec::new();
+        let mut ability = None;
+        for c in cards {
+            if let CardKind::BaseAbility(a) = c.kind
+                && ability.is_none()
+            {
+                ability = Some(a);
+            }
+            for m in &c.stats {
+                match *m {
+                    Modifier::Add(s, v) => add[s as usize] += v,
+                    Modifier::Mul(s, v) => mul[s as usize] *= v,
+                }
+            }
+            for t in &c.triggers {
+                for a in &t.actions {
+                    if triggers.len() < MAX_TRIGGERS {
+                        triggers.push((t.on, *a));
+                    }
+                }
+            }
+        }
+        let f = |s: Stat, base: f32, lo: f32, hi: f32| {
+            let v = (base + add[s as usize]) * mul[s as usize];
+            if v.is_finite() { v.clamp(lo, hi) } else { lo }
+        };
+
+        let mut arch = base_arch.clone();
+        arch.name = "player";
+        arch.damage = f(Stat::Damage, base_arch.damage, 0.5, 100_000.0);
+        arch.speed = f(Stat::BulletSpeed, base_arch.speed, 2.0, 200.0) * law.bullet_speed;
+        arch.radius = soft_cap(f(Stat::BulletSize, base_arch.radius, 0.04, 100.0), SIZE_KNEE, SIZE_MAX);
+        arch.bounces = (f(Stat::Bounces, base_arch.bounces as f32, 0.0, 1000.0) + law.extra_bounces).round() as u16;
+        arch.bounce_speed = law.bounce_speed;
+        arch.homing = f(Stat::Homing, base_arch.homing, 0.0, 30.0);
+        arch.gravity = f(Stat::BulletGravity, base_arch.gravity, -2.0, 10.0);
+        arch.lifetime = f(Stat::Lifetime, base_arch.lifetime, 0.2, 30.0);
+        arch.knockback = f(Stat::Knockback, base_arch.knockback, 0.0, 200.0);
+        arch.drag = f(Stat::Drag, base_arch.drag, 0.0, 20.0);
+        arch.trail = f(Stat::Trail, base_arch.trail, 0.0, 0.5);
+        arch.glow = f(Stat::Glow, base_arch.glow, 0.1, 5.0);
+
+        let mut gun = base_gun.clone();
+        gun.bullets_per_shot = f(Stat::BulletsPerShot, base_gun.bullets_per_shot as f32, 1.0, 10_000.0).round() as u16;
+        gun.spread = f(Stat::Spread, base_gun.spread.to_degrees(), 0.0, 360.0).to_radians();
+        let rate = f(Stat::FireRate, 1.0 / base_gun.fire_interval.max(1e-3), 0.1, 60.0);
+        gun.fire_interval = 1.0 / rate;
+        gun.ammo_max = f(Stat::Ammo, base_gun.ammo_max as f32, 1.0, 1000.0).round() as u16;
+        gun.reload_time = (f(Stat::ReloadTime, base_gun.reload_time, 0.05, 10.0) * law.reload_time).max(0.05);
+
+        let mut tuning = base_tuning.clone();
+        tuning.run_speed = f(Stat::RunSpeed, base_tuning.run_speed, 2.0, 30.0) * law.move_speed;
+        tuning.jump_speed = f(Stat::JumpPower, base_tuning.jump_speed, 4.0, 40.0);
+        tuning.air_jumps = f(Stat::AirJumps, base_tuning.air_jumps as f32, 0.0, 10.0).round() as u8;
+        tuning.block_cooldown = f(Stat::BlockCooldown, base_tuning.block_cooldown, 0.2, 20.0) * law.cooldowns;
+
+        let max_hp = (f(Stat::MaxHp, base_hp, 10.0, 5000.0) * law.max_hp).max(5.0);
+        let mask = triggers.iter().fold(0u16, |m, (on, _)| m | on.bit());
+        let base_cd = ability.map_or(8.0, |a| a.cooldown());
+        Self {
+            gun,
+            tuning,
+            max_hp,
+            arch,
+            triggers,
+            mask,
+            ability,
+            ability_cooldown: f(Stat::AbilityCooldown, base_cd, 0.5, 60.0) * law.cooldowns,
+            ability_charges: f(Stat::AbilityCharges, 1.0, 1.0, 5.0).round() as u8,
+            ability_aoe: soft_cap(f(Stat::AbilityAoe, 1.0, 0.25, 10.0), 1.6, 2.5),
+            ability_knockback: f(Stat::AbilityKnockback, 1.0, 0.0, 5.0),
+            deploy_hp: f(Stat::DeployableHp, 1.0, 0.25, 10.0),
+            deploy_extra_time: f(Stat::DeployableDuration, 0.0, 0.0, 20.0),
+            deploy_explode: f(Stat::DeployableExplode, 0.0, 0.0, 1.0) > 0.0,
+            parry_window: f(Stat::ParryWindow, BASE_PARRY_WINDOW, 0.05, 0.6),
+            reflect_speed: f(Stat::ReflectSpeed, 1.0, 0.2, 5.0),
+            reflect_damage: f(Stat::ReflectDamage, 1.0, 0.0, 10.0),
+            damage_cap: f(Stat::DamageCap, 1.0, 0.2, 1.0),
+            damage_taken: law.damage_taken,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile(cards: &[&Card]) -> Loadout {
+        Loadout::compile(cards, &Gun::default(), &MoveTuning::default(), 100.0, &ProjectileArchetype::basic(), &LawMods::default())
+    }
+
+    #[test]
+    fn builtin_pool_parses_and_is_sorted() {
+        let p = CardPool::builtin();
+        assert!(p.len() >= 20, "only {} cards", p.len());
+        assert!(p.cards.windows(2).all(|w| w[0].id < w[1].id));
+        for c in &p.cards {
+            assert!(!c.lines().is_empty() || !c.text.is_empty(), "{} has no description", c.id);
+        }
+    }
+
+    #[test]
+    fn stacking_is_order_independent() {
+        let p = CardPool::builtin();
+        let cards: Vec<&Card> = p.cards.iter().filter(|c| matches!(c.kind, CardKind::Generic)).collect();
+        let mut rev = cards.clone();
+        rev.reverse();
+        let x = compile(&cards);
+        let y = compile(&rev);
+        assert_eq!(x.gun, y.gun);
+        assert_eq!(x.arch, y.arch);
+        assert_eq!(x.max_hp, y.max_hp);
+    }
+
+    #[test]
+    fn absurd_stacks_stay_finite_and_clamped() {
+        let p = CardPool::builtin();
+        let mut cards = Vec::new();
+        for _ in 0..20 {
+            cards.extend(p.cards.iter());
+        }
+        let l = compile(&cards);
+        assert!(l.gun.fire_interval >= 1.0 / 60.0 - 1e-6);
+        assert!(l.arch.damage.is_finite() && l.arch.speed.is_finite());
+        assert!(l.arch.radius <= SIZE_MAX);
+        assert!(l.gun.bullets_per_shot <= 10_000);
+        assert!(l.triggers.len() <= MAX_TRIGGERS);
+        assert!(l.damage_cap >= 0.2);
+    }
+
+    #[test]
+    fn soft_cap_is_monotonic_and_bounded() {
+        let mut last = 0.0;
+        for i in 0..1000 {
+            let x = i as f32 * 0.05;
+            let y = soft_cap(x, SIZE_KNEE, SIZE_MAX);
+            assert!(y >= last - 1e-6 && y <= SIZE_MAX + 1e-6);
+            last = y;
+        }
+        assert_eq!(soft_cap(0.3, SIZE_KNEE, SIZE_MAX), 0.3);
+    }
+
+    #[test]
+    fn draft_gating() {
+        let p = CardPool::builtin();
+        let base = p.cards.iter().position(|c| matches!(c.kind, CardKind::BaseAbility(_))).unwrap() as u16;
+        let any_mod = p.cards.iter().position(|c| c.kind == CardKind::AbilityModifier(None)).unwrap() as u16;
+        let movement_mod = p.cards.iter().position(|c| c.kind == CardKind::AbilityModifier(Some(AbilityTag::Movement))).unwrap() as u16;
+        assert!(p.eligible(base, None));
+        assert!(!p.eligible(base, Some(AbilityKind::PhaseDash)));
+        assert!(!p.eligible(any_mod, None));
+        assert!(p.eligible(any_mod, Some(AbilityKind::MiniTurret)));
+        assert!(p.eligible(movement_mod, Some(AbilityKind::Grapple)));
+        assert!(!p.eligible(movement_mod, Some(AbilityKind::MiniTurret)));
+    }
+
+    #[test]
+    fn rejects_bad_cards() {
+        let bad = r#"(cards: [(id: "x:y", name: "Y", stats: [Mul(Damage, -2.0)])])"#;
+        assert!(CardPool::from_ron(bad).is_err());
+        let dup = r#"(cards: [(id: "x:y", name: "Y"), (id: "x:y", name: "Z")])"#;
+        assert!(CardPool::from_ron(dup).is_err());
+        let nan = r#"(cards: [(id: "x:y", name: "Y", stats: [Add(Damage, inf)])])"#;
+        assert!(CardPool::from_ron(nan).is_err());
+    }
+
+    #[test]
+    fn card_text_polarity() {
+        let c: Card = ron::from_str(r#"(id: "a:b", name: "B", stats: [Mul(Damage, 1.5), Add(ReloadTime, 0.5), Mul(MaxHp, 0.5)])"#).unwrap();
+        let l = c.lines();
+        assert_eq!(l[0], ("+50% Damage".to_string(), 1));
+        assert_eq!(l[1].1, -1);
+        assert_eq!(l[2].1, -1);
+    }
+}

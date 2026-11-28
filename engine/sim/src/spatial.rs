@@ -100,6 +100,11 @@ impl SpatialHash {
         }
     }
 
+    /// Number of cells in the grid.
+    pub fn cells(&self) -> usize {
+        (self.w * self.h) as usize
+    }
+
     pub fn cell_items(&self, c: usize) -> &[u32] {
         &self.sorted[self.start[c] as usize..self.start[c + 1] as usize]
     }

@@ -1,4 +1,11 @@
 //! The deterministic simulation world and its fixed tick.
+//!
+//! Tick order (Fighting / Ending phases):
+//! players (+ abilities, statuses) -> deployables, fields, fuses, hazards ->
+//! stress emitter -> parallel integrate -> flag scan -> apply flags (bounces,
+//! parries, blocks, hits) -> despawn -> trigger loop (bounded FIFO, depth
+//! limit, per-tick budget, deferred queue) -> L2 merge degradation -> sweep
+//! dead entities -> round flow. Pick / vote / match-over phases skip the fight.
 
 use glam::Vec2;
 use ss_core::checksum::Checksum;
@@ -6,10 +13,18 @@ use ss_core::dmath;
 use ss_core::rng::Pcg32;
 use ss_core::time::DT;
 
+use crate::abilities::*;
+use crate::cards::{AOE_KNEE, AOE_MAX, Action, Card, CardPool, Loadout, On, soft_cap};
+use crate::entities::*;
 use crate::events::{EventKind, EventQueue, SimEvent, VisualKind, VisualQueue};
-use crate::map::Map;
-use crate::player::{Player, PlayerInput};
-use crate::projectile::{MAX_TARGETS, ProjectileArchetype, ProjectilePool, Target, flag, meta_arch, meta_depth, meta_owner};
+use crate::laws::{Law, LawMods, RING_DPS, ring_radius};
+use crate::map::{Map, Rect};
+use crate::player::{Gun, MoveTuning, PLAYER_HIT_RADIUS, Player, PlayerInput, button};
+use crate::projectile::{
+    Field, FieldKind, MAX_SPEED, MAX_TARGETS, ProjectileArchetype, ProjectilePool, StepWorld, Target, flag, meta_arch, meta_depth,
+    meta_owner, pack_meta,
+};
+use crate::spatial::SpatialHash;
 
 /// Hard limits. Data-driven later (budgets.ron), see ARCHITECTURE.md §3.
 #[derive(Clone, Debug)]
@@ -18,11 +33,28 @@ pub struct Budgets {
     pub spawns_per_tick: u32,
     pub events_per_tick: usize,
     pub visual_events: usize,
+    /// Trigger actions executed per tick; the rest are deferred.
+    pub triggers_per_tick: u32,
+    /// Effect generations beyond this don't trigger anything.
+    pub max_depth: u8,
+    /// Events carried to the next tick when the trigger budget runs out.
+    pub deferred_events: usize,
+    /// L2 merging starts above this fraction of pool capacity (> 1 disables it).
+    pub merge_above: f32,
 }
 
 impl Default for Budgets {
     fn default() -> Self {
-        Self { max_projectiles: 262_144, spawns_per_tick: 16_384, events_per_tick: 65_536, visual_events: 65_536 }
+        Self {
+            max_projectiles: 262_144,
+            spawns_per_tick: 16_384,
+            events_per_tick: 65_536,
+            visual_events: 65_536,
+            triggers_per_tick: 4096,
+            max_depth: 8,
+            deferred_events: 8192,
+            merge_above: 0.5,
+        }
     }
 }
 
@@ -43,17 +75,82 @@ pub struct TickStats {
     pub bounces: u32,
     pub hits: u32,
     pub blocks: u32,
+    pub parries: u32,
     pub spawn_overflow: u32,
     pub events: u32,
+    /// Trigger actions executed.
+    pub triggers: u32,
+    /// Events pushed to the next tick (trigger budget exhausted).
+    pub deferred: u32,
+    /// Events dropped (deferred queue full).
+    pub event_overflow: u32,
+    /// Trigger chains stopped by the depth limit.
+    pub depth_capped: u32,
+    /// Projectiles merged away by L2 degradation.
+    pub merged: u32,
+}
+
+impl TickStats {
+    /// Any degradation active this tick (drives the HUD "CHAOS OVERFLOW" tag).
+    pub fn overflow(&self) -> u32 {
+        self.spawn_overflow + self.deferred + self.event_overflow + self.merged
+    }
+}
+
+pub const MAX_OFFERS: usize = 4;
+pub const PICK_LOCKOUT: u32 = 40;
+pub const PICK_TIMEOUT: u32 = 20 * 120;
+pub const PICK_REVEAL: u32 = 60;
+pub const VOTE_OPTIONS: usize = 3;
+pub const VOTE_TIME: u32 = 10 * 120;
+pub const VOTE_REVEAL: u32 = 150;
+pub const ROUNDS_TO_WIN: u32 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickState {
+    pub picker: u8,
+    /// Bitmask of players still to pick after this one.
+    pub queue: u8,
+    pub offers: [u16; MAX_OFFERS],
+    pub n_offers: u8,
+    pub cursor: u8,
+    pub ticks: u32,
+    pub chosen: Option<u8>,
+    pub chosen_ticks: u32,
+    prev_move: i8,
+    prev_buttons: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoteState {
+    /// Indices into `Law::ALL`.
+    pub options: [u8; VOTE_OPTIONS],
+    /// Per player: chosen option (u8::MAX = not yet).
+    pub votes: [u8; 4],
+    pub cursors: [u8; 4],
+    pub ticks: u32,
+    pub result: Option<u8>,
+    pub result_ticks: u32,
+    prev_move: [i8; 4],
+    prev_buttons: [u8; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundPhase {
     Fighting,
-    /// Round over; counting down to the next round. Winner index or None (draw).
+    /// Round over; counting down. Winner index or None (draw).
     Ending {
         timer_ticks: u32,
         winner: Option<u8>,
+    },
+    /// Losers draft cards one at a time.
+    Picking(PickState),
+    /// Everyone votes on the next Arena Law.
+    Voting(VoteState),
+    /// Someone reached `ROUNDS_TO_WIN`.
+    MatchOver {
+        timer_ticks: u32,
+        winner: u8,
     },
 }
 
@@ -62,11 +159,12 @@ pub struct SimConfig {
     pub players: u8,
     pub budgets: Budgets,
     pub stress: Option<StressConfig>,
+    pub cards: CardPool,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self { seed: 0x5eed, players: 2, budgets: Budgets::default(), stress: None }
+        Self { seed: 0x5eed, players: 2, budgets: Budgets::default(), stress: None, cards: CardPool::builtin() }
     }
 }
 
@@ -75,30 +173,6 @@ impl Default for SimConfig {
 pub struct PhaseTimes {
     pub names: [&'static str; 8],
     pub ns: [u64; 8],
-}
-
-pub struct World {
-    pub phases: PhaseTimes,
-    pub tick: u64,
-    pub map: Map,
-    pub gravity: f32,
-    pub players: Vec<Player>,
-    pub archetypes: Vec<ProjectileArchetype>,
-    pub projectiles: ProjectilePool,
-    pub events: EventQueue,
-    pub visuals: VisualQueue,
-    pub budgets: Budgets,
-    pub stress: Option<StressConfig>,
-    pub phase: RoundPhase,
-    pub round: u32,
-    pub stats: TickStats,
-    rng: Pcg32,
-    dead: Vec<u32>,
-    targets: Vec<Target>,
-    /// Indices of projectiles with any flag set this tick (ascending).
-    flagged: Vec<u32>,
-    /// Per player: enemy bullets within `THREAT_RADIUS` and heading at them (bot blocking).
-    pub threats: [u32; MAX_TARGETS],
 }
 
 #[cfg(feature = "profile")]
@@ -119,18 +193,93 @@ macro_rules! phase {
 
 pub const ARCH_BASIC: u16 = 0;
 pub const ARCH_CHAOS: u16 = 1;
+pub const ARCH_TURRET: u16 = 2;
+/// Archetype index of player `i`'s compiled bullets.
+#[inline]
+pub const fn player_arch(i: usize) -> u16 {
+    3 + i as u16
+}
+/// `SimEvent::source` for damage dealt by effects (explosions, zaps, lasers):
+/// such hits never re-trigger On-Hit cards.
+pub const EFFECT_SOURCE: u32 = u32::MAX - 1;
 const STRESS_OWNERS: [u8; 2] = [2, 3];
+const BASE_HP: f32 = 100.0;
+const NO_PLAYER: u8 = u8::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dmg {
+    /// A projectile hit (already past parry/block checks). Triggers On-Hit.
+    Bullet { arch: u16, source: u32 },
+    /// Explosions: blocked by block/parry and AoE immunity.
+    Area,
+    /// Zaps: blockable.
+    Direct,
+    /// Counter-lasers: ignore block.
+    Unblockable,
+    /// Ring / burn: no events; a held block absorbs it.
+    Hazard,
+}
+
+pub struct World {
+    pub phases: PhaseTimes,
+    pub tick: u64,
+    pub map: Map,
+    /// Base gravity; the active law scales it.
+    pub gravity: f32,
+    pub players: Vec<Player>,
+    pub archetypes: Vec<ProjectileArchetype>,
+    /// Bumped whenever archetypes change (renderer refreshes its palette).
+    pub archetype_version: u32,
+    pub projectiles: ProjectilePool,
+    pub events: EventQueue,
+    pub visuals: VisualQueue,
+    pub budgets: Budgets,
+    pub stress: Option<StressConfig>,
+    pub phase: RoundPhase,
+    pub round: u32,
+    /// Ticks since the current round started.
+    pub round_ticks: u32,
+    pub stats: TickStats,
+    pub cards: CardPool,
+    pub loadouts: Vec<Loadout>,
+    /// Equalizer: (card slot, seconds) disabled per player.
+    pub disabled: Vec<Option<(usize, f32)>>,
+    pub law: Option<Law>,
+    pub law_rounds_left: u8,
+    pub rounds_to_win: u32,
+    pub deployables: Vec<Deployable>,
+    pub fields: Vec<Field>,
+    pub fuses: Vec<Fuse>,
+    pub props: Vec<Prop>,
+    prop_rects: Vec<Rect>,
+    /// Per target (players then deployables): enemy bullets within `THREAT_RADIUS`
+    /// heading at it (bot blocking).
+    pub threats: [u32; MAX_TARGETS],
+    rng: Pcg32,
+    dead: Vec<u32>,
+    targets: Vec<Target>,
+    /// Indices of projectiles with any flag set this tick (ascending).
+    flagged: Vec<u32>,
+    deferred: Vec<SimEvent>,
+    carry: Vec<SimEvent>,
+    merge_hash: SpatialHash,
+    base_gun: Gun,
+    base_tuning: MoveTuning,
+    base_arch: ProjectileArchetype,
+}
 
 impl World {
     pub fn new(cfg: SimConfig) -> Self {
         let map = Map::foundry();
         let mut rng = Pcg32::new(cfg.seed, 1);
-        let players = (0..cfg.players.min(4)).map(|i| Player::new(i, map.spawns[i as usize])).collect::<Vec<_>>();
-        let archetypes = vec![ProjectileArchetype::basic(), ProjectileArchetype::chaos()];
+        let np = cfg.players.clamp(1, 4) as usize;
+        let players = (0..np).map(|i| Player::new(i as u8, map.spawns[i])).collect::<Vec<_>>();
+        let mut archetypes = vec![ProjectileArchetype::basic(), ProjectileArchetype::chaos(), ProjectileArchetype::turret()];
+        archetypes.extend((0..np).map(|_| ProjectileArchetype::basic()));
         let cap = cfg.budgets.max_projectiles;
-        Self {
+        let mut w = Self {
             phases: PhaseTimes {
-                names: ["players+spawn", "integrate", "flag scan", "apply flags", "despawn", "round", "-", "-"],
+                names: ["players+entities", "integrate", "flag scan", "apply flags", "despawn", "triggers", "merge", "-"],
                 ns: [0; 8],
             },
             tick: 0,
@@ -139,20 +288,73 @@ impl World {
             events: EventQueue::with_capacity(cfg.budgets.events_per_tick),
             visuals: VisualQueue::with_capacity(cfg.budgets.visual_events),
             dead: Vec::with_capacity(cap),
-            targets: Vec::with_capacity(4),
-            budgets: cfg.budgets,
+            targets: Vec::with_capacity(MAX_TARGETS),
+            flagged: Vec::with_capacity(cap),
+            deferred: Vec::with_capacity(cfg.budgets.deferred_events),
+            carry: Vec::with_capacity(cfg.budgets.deferred_events),
+            merge_hash: SpatialHash::new(map.size, 0.5, cap),
             stress: cfg.stress,
             phase: RoundPhase::Fighting,
             round: 1,
+            round_ticks: 0,
             stats: TickStats::default(),
+            cards: cfg.cards,
+            loadouts: Vec::with_capacity(np),
+            disabled: vec![None; np],
+            law: None,
+            law_rounds_left: 0,
+            rounds_to_win: ROUNDS_TO_WIN,
+            deployables: Vec::with_capacity(MAX_DEPLOYABLES),
+            fields: Vec::with_capacity(MAX_FIELDS),
+            fuses: Vec::with_capacity(MAX_FUSES),
+            props: Vec::with_capacity(MAX_PROPS),
+            prop_rects: Vec::with_capacity(MAX_PROPS),
+            threats: [0; MAX_TARGETS],
             rng: rng.split(2),
             players,
             archetypes,
+            archetype_version: 0,
             map,
-            flagged: Vec::with_capacity(cap),
-            threats: [0; MAX_TARGETS],
+            budgets: cfg.budgets,
+            base_gun: Gun::default(),
+            base_tuning: MoveTuning::default(),
+            base_arch: ProjectileArchetype::basic(),
+        };
+        for i in 0..np {
+            let l = w.compile_loadout(i);
+            w.loadouts.push(l);
+            w.apply_loadout(i);
+            let p = &mut w.players[i];
+            p.hp = p.max_hp;
+            p.ammo = p.gun.ammo_max;
+        }
+        w
+    }
+
+    #[inline]
+    fn invulnerable(&self) -> bool {
+        self.stress.as_ref().is_some_and(|s| s.invulnerable)
+    }
+
+    /// Gravity under the active law.
+    pub fn effective_gravity(&self) -> f32 {
+        self.gravity * LawMods::for_player(self.law, false, false).gravity
+    }
+
+    /// Ring radius right now (Closing Ring law), if any.
+    pub fn ring_radius(&self) -> Option<f32> {
+        if self.law == Some(Law::ClosingRing) && matches!(self.phase, RoundPhase::Fighting | RoundPhase::Ending { .. }) {
+            ring_radius(self.round_ticks as f32 * DT)
+        } else {
+            None
         }
     }
+
+    pub fn ring_center(&self) -> Vec2 {
+        self.map.size * 0.5
+    }
+
+    // ------------------------------------------------------------------ tick
 
     /// Advance one fixed tick. `inputs[i]` belongs to player `i`.
     pub fn step(&mut self, inputs: &[PlayerInput]) {
@@ -161,18 +363,41 @@ impl World {
         self.events.clear();
         let tick = self.tick;
 
-        // 1. Players.
+        match self.phase {
+            RoundPhase::Picking(ps) => {
+                self.step_pick(ps, inputs);
+                return;
+            }
+            RoundPhase::Voting(vs) => {
+                self.step_vote(vs, inputs);
+                return;
+            }
+            RoundPhase::MatchOver { timer_ticks, winner } => {
+                if timer_ticks > 1 {
+                    self.phase = RoundPhase::MatchOver { timer_ticks: timer_ticks - 1, winner };
+                } else {
+                    self.reset_match();
+                }
+                return;
+            }
+            RoundPhase::Fighting | RoundPhase::Ending { .. } => {}
+        }
+        self.round_ticks += 1;
+
+        // 1. Players, abilities, statuses, entities.
         phase!(self, 0, {
             let fighting = matches!(self.phase, RoundPhase::Fighting);
+            let gravity = self.effective_gravity();
             for i in 0..self.players.len() {
                 let input = if fighting { inputs.get(i).copied().unwrap_or_default() } else { PlayerInput::default() };
-                let p = &mut self.players[i];
-                p.prev = p.pos;
-                if !p.alive {
+                self.players[i].prev = self.players[i].pos;
+                if !self.players[i].alive {
+                    self.ghost(i, input);
                     continue;
                 }
-                let out = p.step(input, &self.map, self.gravity);
-                let (pos, owner) = (p.pos, p.index);
+                self.grapple_pull(i);
+                let out = self.players[i].step(input, &self.map, &self.prop_rects, gravity);
+                let (pos, owner) = (self.players[i].pos, i as u8);
                 if let Some(speed) = out.landed
                     && speed > 4.0
                 {
@@ -181,42 +406,64 @@ impl World {
                 if out.jumped || out.wall_jumped {
                     self.visuals.push(tick, VisualKind::Jump, owner, pos, Vec2::Y, 1.0);
                 }
+                if out.guard_started {
+                    self.push_player_event(EventKind::Guard, i, 0.0);
+                }
                 if out.fire {
                     self.fire(i);
                 }
+                if out.ability {
+                    self.use_ability(i, input);
+                }
+                self.statuses(i);
             }
-
-            // 2. Stress emitter.
+            self.update_deployables();
+            self.update_fields_and_fuses();
+            self.update_hazards();
             if let Some(stress) = self.stress.clone() {
                 self.stress_spawn(&stress);
             }
         });
 
-        // 3. Integrate + map collision + player hits + threat counts, one parallel pass.
+        // 2. Integrate + collide + fields + target hits: one parallel pass.
         phase!(self, 1, {
             self.targets.clear();
             for p in &self.players {
-                self.targets.push(Target { pos: p.pos, owner: p.index, alive: p.alive });
+                self.targets.push(Target { pos: p.pos, owner: p.index, alive: p.alive && p.intangible <= 0.0, radius: PLAYER_HIT_RADIUS });
             }
-            self.threats = self.projectiles.integrate(&self.archetypes, &self.map, &self.targets, self.gravity, tick as u32);
+            for d in &self.deployables {
+                if self.targets.len() < MAX_TARGETS {
+                    self.targets.push(Target { pos: d.pos, owner: d.owner, alive: d.alive, radius: d.radius() });
+                }
+            }
+            let sw = StepWorld {
+                archetypes: &self.archetypes,
+                map: &self.map,
+                targets: &self.targets,
+                fields: &self.fields,
+                props: &self.prop_rects,
+                gravity: self.gravity * LawMods::for_player(self.law, false, false).gravity,
+                tick: tick as u32,
+            };
+            self.threats = self.projectiles.integrate(&sw);
         });
 
-        // 4. Find flagged projectiles. Most bullets have no flag, so test 8 at a time.
+        // 3. Flagged projectiles (most have no flag: test 4 at a time).
         phase!(self, 2, {
             self.flagged.clear();
             let flags = &self.projectiles.flags;
-            let (words, rest) = flags.as_chunks::<8>();
+            let (words, rest) = flags.as_chunks::<4>();
             for (w, c) in words.iter().enumerate() {
-                if u64::from_ne_bytes(*c) == 0 {
+                if (c[0] | c[1] | c[2] | c[3]) == 0 {
                     continue;
                 }
                 for (k, &f) in c.iter().enumerate() {
                     if f != 0 {
-                        self.flagged.push((w * 8 + k) as u32);
+                        self.flagged.push((w * 4 + k) as u32);
                     }
                 }
             }
-            let tail = words.len() * 8;
+            let tail = words.len() * 4;
             for (k, &f) in rest.iter().enumerate() {
                 if f != 0 {
                     self.flagged.push((tail + k) as u32);
@@ -224,12 +471,12 @@ impl World {
             }
         });
 
-        // 5. Apply bounces, hits and despawns in ascending projectile order (deterministic).
+        // 4. Bounces, parries, blocks, hits, expiry, in ascending order (deterministic).
         phase!(self, 3, {
             self.apply_flags();
         });
 
-        // 6. Despawn: swap-remove in descending index order.
+        // 5. Despawn: swap-remove in descending index order.
         phase!(self, 4, {
             self.stats.despawned = self.dead.len() as u32;
             for k in (0..self.dead.len()).rev() {
@@ -237,10 +484,89 @@ impl World {
             }
         });
 
-        // 7. Round flow.
+        // 6. Card triggers (bounded FIFO, depth limit, budget, deferral).
+        phase!(self, 5, {
+            self.run_triggers();
+        });
+
+        // 7. L2 degradation + entity sweep.
+        phase!(self, 6, {
+            self.merge_pass();
+            self.sweep_entities();
+        });
+
         self.update_round();
         self.stats.events = self.events.len() as u32;
     }
+
+    // ------------------------------------------------------------------ players
+
+    fn push_player_event(&mut self, kind: EventKind, i: usize, value: f32) {
+        let p = &self.players[i];
+        self.events.push(SimEvent {
+            kind,
+            depth: 0,
+            source: i as u32,
+            target: u32::MAX,
+            pos: p.pos,
+            value,
+            actor: i as u8,
+            arch: player_arch(i),
+            dir: p.aim,
+        });
+    }
+
+    /// Eliminated players in 3+ player matches can drop a slow zone every 6 s.
+    fn ghost(&mut self, i: usize, input: PlayerInput) {
+        let np = self.players.len();
+        let p = &mut self.players[i];
+        let pressed = input.buttons & !p.prev_buttons;
+        p.prev_buttons = input.buttons;
+        p.ghost_cooldown = (p.ghost_cooldown - DT).max(0.0);
+        if np < 3 || pressed & button::FIRE == 0 || p.ghost_cooldown > 0.0 {
+            return;
+        }
+        p.ghost_cooldown = 6.0;
+        let pos = input.cursor(self.map.size);
+        self.add_field(Field { kind: FieldKind::SlowPlayers, owner: i as u8, pos, radius: 2.2, strength: 0.4, timer: 3.0, duration: 3.0 });
+        self.visuals.push(self.tick, VisualKind::Deploy, i as u8, pos, Vec2::Y, 2.2);
+    }
+
+    fn grapple_pull(&mut self, i: usize) {
+        let p = &mut self.players[i];
+        let Some(anchor) = p.grapple else { return };
+        p.grapple_timer -= DT;
+        let d = anchor - p.pos;
+        let dist = (d.x * d.x + d.y * d.y).sqrt();
+        if dist < 1.0 || p.grapple_timer <= 0.0 {
+            p.grapple = None;
+            return;
+        }
+        p.vel += d * (GRAPPLE_PULL * DT / dist);
+        let s2 = p.vel.x * p.vel.x + p.vel.y * p.vel.y;
+        if s2 > 30.0 * 30.0 {
+            p.vel *= 30.0 / s2.sqrt();
+        }
+    }
+
+    fn statuses(&mut self, i: usize) {
+        // Burn: damage over time, kill credit to whoever applied it.
+        if self.players[i].burn_timer > 0.0 {
+            let p = &mut self.players[i];
+            p.burn_timer = (p.burn_timer - DT).max(0.0);
+            let dmg = p.burn_dps * DT;
+            let by = p.burn_by;
+            if p.burn_timer == 0.0 {
+                p.burn_dps = 0.0;
+            }
+            if self.tick.is_multiple_of(20) {
+                self.visuals.push(self.tick, VisualKind::Status, by, self.players[i].pos, Vec2::Y, 1.0);
+            }
+            self.damage_player(i, dmg, by, Vec2::ZERO, 0, Dmg::Hazard);
+        }
+    }
+
+    // ------------------------------------------------------------------ weapons & spawning
 
     /// How many more projectiles may spawn this tick (pool room and spawn budget).
     #[inline]
@@ -250,45 +576,78 @@ impl World {
         pool_room.min(budget_room)
     }
 
+    /// Spawn a fan of `n` bullets. Degradation (L1/L3, damage-conserving): if the
+    /// fan doesn't fit, an evenly spread subset carries the total damage.
+    /// Work is O(spawned), never O(requested). Returns bullets spawned.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_fan(
+        &mut self,
+        origin: Vec2,
+        base: Vec2,
+        n: u32,
+        spread: f32,
+        jitter: f32,
+        damage_each: f32,
+        speed: f32,
+        size_mul: f32,
+        arch_i: u16,
+        owner: u8,
+        depth: u8,
+    ) -> u32 {
+        let n = n.max(1);
+        let m = n.min(self.spawn_room());
+        self.stats.spawn_overflow += n - m;
+        if m == 0 {
+            return 0;
+        }
+        let damage = damage_each * n as f32 / m as f32;
+        let merged = n.div_ceil(m).min(u16::MAX as u32) as u16;
+        let speed = speed.clamp(1.0, MAX_SPEED);
+        for j in 0..m {
+            let k = (j as u64 * n as u64 / m as u64) as u32;
+            let t = if n > 1 { k as f32 / (n - 1) as f32 - 0.5 } else { 0.0 };
+            let ang = spread * t + if jitter > 0.0 { jitter * self.rng.signed() } else { 0.0 };
+            let dir = dmath::rotate(base, ang);
+            let a = &self.archetypes[arch_i as usize];
+            if self.projectiles.spawn(a, arch_i, owner, depth, origin, dir * speed) {
+                let last = self.projectiles.len() - 1;
+                self.projectiles.damage[last] = damage;
+                self.projectiles.merged[last] = merged;
+                if size_mul != 1.0 {
+                    self.projectiles.radius[last] = soft_cap(a.radius * size_mul, crate::cards::SIZE_KNEE, crate::cards::SIZE_MAX);
+                }
+                self.stats.spawned += 1;
+            }
+        }
+        m
+    }
+
     fn fire(&mut self, pi: usize) {
         let p = &self.players[pi];
         let gun = p.gun.clone(); // plain data, no heap
         let arch_i = gun.archetype;
-        let n = gun.bullets_per_shot.max(1) as u32;
         let base = p.aim;
         let origin = p.pos + base * 0.75;
-        let owner = p.index;
-        // Degradation (L1/L3, damage-conserving): if the whole shot doesn't fit,
-        // spawn an evenly spread subset carrying the shot's total damage.
-        // Work is O(spawned), never O(requested).
-        let m = n.min(self.spawn_room());
-        self.stats.spawn_overflow += n - m;
-        if m > 0 {
-            let a = &self.archetypes[arch_i as usize];
-            let damage = a.damage * n as f32 / m as f32;
-            let merged = n.div_ceil(m).min(u16::MAX as u32) as u16;
-            for j in 0..m {
-                let k = (j as u64 * n as u64 / m as u64) as u32;
-                let t = if n > 1 { k as f32 / (n - 1) as f32 - 0.5 } else { 0.0 };
-                let ang = gun.spread * t + gun.jitter * self.rng.signed();
-                let dir = dmath::rotate(base, ang);
-                if self.projectiles.spawn(a, arch_i, owner, 0, origin, dir * a.speed) {
-                    let last = self.projectiles.len() - 1;
-                    self.projectiles.damage[last] = damage;
-                    self.projectiles.merged[last] = merged;
-                    self.stats.spawned += 1;
-                }
-            }
-        }
+        let (charge_dmg, charge_size) = (p.charge_damage, p.charge_size);
+        let a = &self.archetypes[arch_i as usize];
+        let (dmg, speed) = (a.damage * charge_dmg, a.speed);
+        let n = gun.bullets_per_shot.max(1) as u32;
+        self.spawn_fan(origin, base, n, gun.spread, gun.jitter, dmg, speed, charge_size, arch_i, pi as u8, 0);
+        let p = &mut self.players[pi];
+        p.charge_damage = 1.0;
+        p.charge_size = 1.0;
         self.events.push(SimEvent {
             kind: EventKind::Fire,
             depth: 0,
-            source: owner as u32,
+            source: pi as u32,
             target: u32::MAX,
             pos: origin,
-            value: n as f32,
+            value: dmg,
+            actor: pi as u8,
+            arch: arch_i,
+            dir: base * speed,
         });
-        self.visuals.push(self.tick, VisualKind::Muzzle, owner, origin, base, n as f32);
+        self.visuals.push(self.tick, VisualKind::Muzzle, pi as u8, origin, base, n as f32);
     }
 
     fn stress_spawn(&mut self, s: &StressConfig) {
@@ -312,91 +671,973 @@ impl World {
         }
     }
 
-    fn apply_flags(&mut self) {
-        let invulnerable = self.stress.as_ref().is_some_and(|s| s.invulnerable);
+    // ------------------------------------------------------------------ abilities
+
+    fn use_ability(&mut self, i: usize, input: PlayerInput) {
+        let Some(kind) = self.loadouts[i].ability else { return };
+        let l = &self.loadouts[i];
+        let (aoe, knock_mul, deploy_hp, extra_time, explode) =
+            (l.ability_aoe, l.ability_knockback, l.deploy_hp, l.deploy_extra_time, l.deploy_explode);
+        let start = self.players[i].pos;
+        let aim = self.players[i].aim;
         let tick = self.tick;
-        let np = self.players.len().min(MAX_TARGETS);
-        let mut damage = [0.0f32; MAX_TARGETS];
-        let mut knock = [Vec2::ZERO; MAX_TARGETS];
-        let blocking: [bool; MAX_TARGETS] = std::array::from_fn(|i| i < np && self.players[i].blocking());
-        self.dead.clear();
-        let pool = &self.projectiles;
-        for &iu in &self.flagged {
-            let i = iu as usize;
-            let f = pool.flags[i];
-            let m = pool.meta[i];
-            let owner = meta_owner(m);
-            if f & flag::BOUNCED != 0 {
-                self.stats.bounces += 1;
-                self.events.push(SimEvent {
-                    kind: EventKind::Bounce,
-                    depth: meta_depth(m),
-                    source: pool.id[i],
-                    target: u32::MAX,
-                    pos: pool.pos[i],
-                    value: 0.0,
+        match kind {
+            AbilityKind::PhaseDash => {
+                let dir = if input.move_x != 0 { Vec2::new(input.move_x.signum() as f32, 0.0) } else { aim };
+                self.players[i].start_dash(dir);
+                self.visuals.push(tick, VisualKind::Dash, i as u8, start, dir, 1.0);
+            }
+            AbilityKind::Grapple => {
+                match self.raycast(start, aim, GRAPPLE_RANGE, i) {
+                    RayHit::Terrain(point) => {
+                        let p = &mut self.players[i];
+                        p.grapple = Some(point);
+                        p.grapple_timer = GRAPPLE_TIME;
+                    }
+                    RayHit::Player(j) => {
+                        let d = dmath::normalize_or(self.players[j].pos - start, aim);
+                        self.players[i].vel += d * GRAPPLE_YANK;
+                        self.players[j].vel -= d * GRAPPLE_YANK;
+                        self.players[j].last_hit_by = i as u8;
+                    }
+                    RayHit::None => {}
+                }
+                self.visuals.push(tick, VisualKind::Deploy, i as u8, start, aim * GRAPPLE_RANGE, 0.0);
+            }
+            AbilityKind::HoloDecoy => {
+                let hp = (DECOY_HITS * deploy_hp).round().max(1.0);
+                self.add_deployable(Deployable {
+                    kind: DeployKind::Decoy,
+                    owner: i as u8,
+                    pos: start,
+                    hp,
+                    max_hp: hp,
+                    timer: DECOY_TIME + extra_time,
+                    fire_cd: 0.0,
+                    aim,
+                    explode,
+                    alive: true,
                 });
-                self.visuals.push(tick, VisualKind::Impact, owner, pool.anchor[i], pool.vel[i], pool.radius[i]);
             }
-            if f & flag::HIT_MASK != 0 {
-                let pi = ((f & flag::HIT_MASK) >> flag::HIT_SHIFT).trailing_zeros() as usize;
-                let a = &self.archetypes[meta_arch(m) as usize];
-                let dir = dmath::normalize_or(pool.vel[i], Vec2::X);
-                if blocking[pi] {
-                    self.stats.blocks += 1;
-                    self.events.push(SimEvent {
-                        kind: EventKind::Block,
-                        depth: meta_depth(m),
-                        source: pool.id[i],
-                        target: pi as u32,
-                        pos: pool.pos[i],
-                        value: 0.0,
-                    });
-                    self.visuals.push(tick, VisualKind::Block, pi as u8, pool.pos[i], -dir, pool.damage[i]);
-                } else {
-                    self.stats.hits += 1;
-                    damage[pi] += pool.damage[i];
-                    knock[pi] += dir * a.knockback;
-                    self.events.push(SimEvent {
-                        kind: EventKind::Hit,
-                        depth: meta_depth(m),
-                        source: pool.id[i],
-                        target: pi as u32,
-                        pos: pool.pos[i],
-                        value: pool.damage[i],
-                    });
-                    self.visuals.push(tick, VisualKind::Hit, owner, pool.pos[i], dir, pool.damage[i]);
+            AbilityKind::GravityPulse => {
+                let r = PULSE_RADIUS * aoe;
+                self.add_field(Field {
+                    kind: FieldKind::Attract,
+                    owner: i as u8,
+                    pos: start,
+                    radius: r,
+                    strength: PULSE_STRENGTH,
+                    timer: PULSE_TIME,
+                    duration: PULSE_TIME,
+                });
+                for j in 0..self.players.len() {
+                    let q = &mut self.players[j];
+                    if j == i || !q.alive {
+                        continue;
+                    }
+                    let d = q.pos - start;
+                    if d.length_squared() < r * r {
+                        q.vel += dmath::normalize_or(d, Vec2::Y) * PULSE_SHOVE * knock_mul;
+                        q.last_hit_by = i as u8;
+                    }
                 }
+                self.visuals.push(tick, VisualKind::Pulse, i as u8, start, Vec2::Y, r);
             }
-            if f & flag::DEAD != 0 {
-                if f & (flag::FIZZLED | flag::EXPIRED) != 0 {
-                    self.visuals.push(tick, VisualKind::Fizzle, owner, pool.pos[i], pool.vel[i], pool.radius[i]);
+            AbilityKind::MiniTurret => {
+                let hp = TURRET_HP * deploy_hp;
+                self.add_deployable(Deployable {
+                    kind: DeployKind::Turret,
+                    owner: i as u8,
+                    pos: start + Vec2::new(0.0, 1.3),
+                    hp,
+                    max_hp: hp,
+                    timer: TURRET_TIME + extra_time,
+                    fire_cd: 0.3,
+                    aim,
+                    explode,
+                    alive: true,
+                });
+            }
+            AbilityKind::NullifyPulse => {
+                let r = NULLIFY_RADIUS * aoe;
+                // Erase enemy fields and pending explosions already inside the dome.
+                let owner = i as u8;
+                self.fields.retain(|f| f.owner == owner || f.pos.distance_squared(start) > r * r);
+                self.fuses.retain(|f| f.owner == owner || f.pos.distance_squared(start) > r * r);
+                self.add_field(Field {
+                    kind: FieldKind::Erase,
+                    owner,
+                    pos: start,
+                    radius: r,
+                    strength: 0.0,
+                    timer: NULLIFY_TIME,
+                    duration: NULLIFY_TIME,
+                });
+                self.visuals.push(tick, VisualKind::Pulse, owner, start, Vec2::ZERO, r);
+            }
+            AbilityKind::PhaseAnchor => {
+                let p = &mut self.players[i];
+                if !p.anchor_used {
+                    p.anchor = Some(start);
+                    p.anchor_timer = ANCHOR_WINDOW;
                 }
-                self.dead.push(iu);
+                self.visuals.push(tick, VisualKind::Deploy, i as u8, start, Vec2::ZERO, 1.0);
             }
         }
-        for pi in 0..np {
-            let p = &mut self.players[pi];
-            p.vel += knock[pi];
-            if !invulnerable && damage[pi] > 0.0 {
-                p.hp -= damage[pi];
-                if p.hp <= 0.0 {
-                    p.hp = 0.0;
-                    p.alive = false;
-                    let pidx = p.index;
-                    self.events.push(SimEvent {
-                        kind: EventKind::Kill,
-                        depth: 0,
-                        source: u32::MAX,
-                        target: pidx as u32,
-                        pos: p.pos,
-                        value: damage[pi],
-                    });
-                    self.visuals.push(tick, VisualKind::Kill, pidx, p.pos, knock[pi], damage[pi]);
+        let value = self.loadouts[i].arch.damage;
+        let speed = self.loadouts[i].arch.speed;
+        self.events.push(SimEvent {
+            kind: EventKind::Ability,
+            depth: 0,
+            source: i as u32,
+            target: u32::MAX,
+            pos: start,
+            value,
+            actor: i as u8,
+            arch: player_arch(i),
+            dir: aim * speed,
+        });
+    }
+
+    fn add_deployable(&mut self, d: Deployable) {
+        let alive = self.deployables.iter().filter(|x| x.alive).count();
+        if alive >= MAX_DEPLOYABLES {
+            // Replace this owner's oldest deployable, if any; otherwise the cap holds.
+            if let Some(k) = self.deployables.iter().position(|x| x.alive && x.owner == d.owner) {
+                self.deployables[k].alive = false;
+            } else {
+                return;
+            }
+        }
+        if self.deployables.len() >= MAX_DEPLOYABLES * 2 {
+            self.deployables.retain(|x| x.alive);
+        }
+        if self.deployables.len() < MAX_DEPLOYABLES * 2 {
+            self.visuals.push(self.tick, VisualKind::Deploy, d.owner, d.pos, Vec2::ZERO, 1.0);
+            self.deployables.push(d);
+        }
+    }
+
+    fn add_field(&mut self, f: Field) {
+        if self.fields.len() < MAX_FIELDS {
+            self.fields.push(f);
+        }
+    }
+
+    fn raycast(&self, from: Vec2, dir: Vec2, range: f32, me: usize) -> RayHit {
+        let step = 0.1;
+        let n = (range / step) as u32;
+        for k in 1..=n {
+            let p = from + dir * (k as f32 * step);
+            for (j, q) in self.players.iter().enumerate() {
+                if j != me && q.alive && q.pos.distance_squared(p) < 0.6 * 0.6 {
+                    return RayHit::Player(j);
+                }
+            }
+            let solid = self
+                .map
+                .rects
+                .iter()
+                .chain(self.prop_rects.iter())
+                .any(|r| p.x > r.min.x && p.x < r.max.x && p.y > r.min.y && p.y < r.max.y);
+            if solid {
+                return RayHit::Terrain(from + dir * ((k as f32 - 1.0) * step));
+            }
+        }
+        RayHit::None
+    }
+
+    fn update_deployables(&mut self) {
+        let tick = self.tick;
+        for k in 0..self.deployables.len() {
+            if !self.deployables[k].alive {
+                continue;
+            }
+            let d = &mut self.deployables[k];
+            d.timer -= DT;
+            if d.timer <= 0.0 {
+                self.destroy_deployable(k);
+                continue;
+            }
+            match d.kind {
+                DeployKind::Decoy => {
+                    let owner = d.owner as usize;
+                    if owner < self.players.len() {
+                        let aim = self.players[owner].aim;
+                        self.deployables[k].aim = aim;
+                    }
+                }
+                DeployKind::Turret => {
+                    d.fire_cd -= DT;
+                    if d.fire_cd > 0.0 {
+                        continue;
+                    }
+                    let (pos, owner) = (d.pos, d.owner);
+                    let mut best = (f32::INFINITY, Vec2::ZERO);
+                    for (j, q) in self.players.iter().enumerate() {
+                        if j as u8 != owner && q.alive && q.intangible <= 0.0 {
+                            let d2 = q.pos.distance_squared(pos);
+                            if d2 < best.0 && d2 < TURRET_RANGE * TURRET_RANGE {
+                                best = (d2, q.pos);
+                            }
+                        }
+                    }
+                    if best.0.is_finite() {
+                        let dir = dmath::normalize_or(best.1 - pos, Vec2::X);
+                        let a = &self.archetypes[ARCH_TURRET as usize];
+                        let (dmg, speed) = (a.damage, a.speed);
+                        self.spawn_fan(pos + dir * 0.5, dir, 1, 0.0, 0.02, dmg, speed, 1.0, ARCH_TURRET, owner, 0);
+                        self.visuals.push(tick, VisualKind::Muzzle, owner, pos + dir * 0.5, dir, 0.5);
+                        self.deployables[k].aim = dir;
+                    }
+                    self.deployables[k].fire_cd = TURRET_FIRE;
                 }
             }
         }
     }
+
+    fn destroy_deployable(&mut self, k: usize) {
+        let d = self.deployables[k];
+        if !d.alive {
+            return;
+        }
+        self.deployables[k].alive = false;
+        self.visuals.push(self.tick, VisualKind::Shatter, d.owner, d.pos, Vec2::Y, 1.0);
+        if d.explode {
+            self.explode(d.owner, d.pos, 2.5, 25.0, 8.0, 1);
+        }
+    }
+
+    fn update_fields_and_fuses(&mut self) {
+        for f in &mut self.fields {
+            f.timer -= DT;
+        }
+        self.fields.retain(|f| f.timer > 0.0);
+        // Slow zones act on enemy players.
+        for f in &self.fields {
+            if f.kind != FieldKind::SlowPlayers {
+                continue;
+            }
+            for (j, p) in self.players.iter_mut().enumerate() {
+                if j as u8 != f.owner && p.alive && p.pos.distance_squared(f.pos) < f.radius * f.radius {
+                    p.slow = p.slow.max(f.strength);
+                    p.slow_timer = p.slow_timer.max(0.15);
+                }
+            }
+        }
+        let mut k = 0;
+        while k < self.fuses.len() {
+            self.fuses[k].timer -= DT;
+            if self.fuses[k].timer <= 0.0 {
+                let f = self.fuses.swap_remove(k);
+                self.explode(f.owner, f.pos, f.radius, f.damage, 6.0, f.depth);
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    fn update_hazards(&mut self) {
+        // Closing Ring.
+        if let Some(r) = self.ring_radius() {
+            let c = self.ring_center();
+            for i in 0..self.players.len() {
+                let p = &self.players[i];
+                if p.alive && p.pos.distance_squared(c) > r * r {
+                    self.damage_player(i, RING_DPS * DT, NO_PLAYER, Vec2::ZERO, 0, Dmg::Hazard);
+                }
+            }
+        }
+        // Equalizer timers.
+        for i in 0..self.disabled.len() {
+            if let Some((slot, t)) = self.disabled[i] {
+                let t = t - DT;
+                if t <= 0.0 {
+                    self.disabled[i] = None;
+                    self.recompile(i);
+                } else {
+                    self.disabled[i] = Some((slot, t));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ damage
+
+    /// All damage to players goes through here: block/parry/immunity, damage cap,
+    /// Phase Anchor rewinds, kill credit, events.
+    fn damage_player(&mut self, pi: usize, dmg: f32, by: u8, knock: Vec2, depth: u8, kind: Dmg) {
+        let tick = self.tick;
+        let invulnerable = self.invulnerable();
+        let p = &mut self.players[pi];
+        if !p.alive || (p.intangible > 0.0 && kind != Dmg::Hazard) || dmg <= 0.0 {
+            return;
+        }
+        let blocked = match kind {
+            Dmg::Area => p.aoe_immune > 0.0 || p.blocking(),
+            Dmg::Direct => p.blocking(),
+            Dmg::Hazard => p.guarding,
+            Dmg::Bullet { .. } | Dmg::Unblockable => false,
+        };
+        if blocked {
+            if kind == Dmg::Hazard {
+                p.shield = (p.shield - DT * 0.5).max(0.0);
+                return;
+            }
+            p.shield = (p.shield - (dmg / 200.0).max(0.05)).max(0.0);
+            self.stats.blocks += 1;
+            let pos = p.pos;
+            self.visuals.push(tick, VisualKind::Block, pi as u8, pos, -dmath::normalize_or(knock, Vec2::Y), dmg);
+            self.events.push(SimEvent {
+                kind: EventKind::Block,
+                depth,
+                source: EFFECT_SOURCE,
+                target: by as u32,
+                pos,
+                value: dmg,
+                actor: pi as u8,
+                arch: player_arch(pi),
+                dir: knock,
+            });
+            return;
+        }
+        let l = &self.loadouts[pi];
+        let dmg = (dmg * l.damage_taken).min(l.damage_cap * p.max_hp);
+        p.vel += knock;
+        if by != NO_PLAYER && by as usize != pi {
+            p.last_hit_by = by;
+        }
+        if !invulnerable {
+            p.hp -= dmg;
+        }
+        let pos = p.pos;
+        let lethal = p.hp <= 0.0;
+        if kind != Dmg::Hazard {
+            self.stats.hits += 1;
+            if by != NO_PLAYER {
+                let (arch, source) = match kind {
+                    Dmg::Bullet { arch, source } => (arch, source),
+                    _ => (player_arch(by as usize), EFFECT_SOURCE),
+                };
+                self.events.push(SimEvent {
+                    kind: EventKind::Hit,
+                    depth,
+                    source,
+                    target: pi as u32,
+                    pos,
+                    value: dmg,
+                    actor: by,
+                    arch,
+                    dir: knock,
+                });
+            }
+        }
+        if lethal {
+            self.lethal(pi, by, depth, knock, dmg);
+        }
+    }
+
+    fn lethal(&mut self, pi: usize, by: u8, depth: u8, knock: Vec2, dmg: f32) {
+        let tick = self.tick;
+        let p = &mut self.players[pi];
+        if let Some(anchor) = p.anchor
+            && p.anchor_timer > 0.0
+            && !p.anchor_used
+        {
+            // Phase Anchor: rewind instead of dying (once per round).
+            let from = p.pos;
+            p.pos = anchor;
+            p.prev = anchor;
+            p.vel = Vec2::ZERO;
+            p.hp = ANCHOR_HP * p.max_hp;
+            p.anchor_used = true;
+            p.anchor = None;
+            p.anchor_timer = 0.0;
+            p.grapple = None;
+            p.burn_timer = 0.0;
+            p.burn_dps = 0.0;
+            self.visuals.push(tick, VisualKind::Rewind, pi as u8, anchor, from - anchor, 1.0);
+            return;
+        }
+        p.hp = 0.0;
+        p.alive = false;
+        p.grapple = None;
+        let pos = p.pos;
+        let killer = if by != NO_PLAYER && by as usize != pi {
+            by
+        } else if p.last_hit_by != NO_PLAYER && p.last_hit_by as usize != pi {
+            p.last_hit_by
+        } else {
+            NO_PLAYER
+        };
+        self.events.push(SimEvent {
+            kind: EventKind::Kill,
+            depth,
+            source: u32::MAX,
+            target: pi as u32,
+            pos,
+            value: dmg,
+            actor: killer,
+            arch: if killer == NO_PLAYER { u16::MAX } else { player_arch(killer as usize) },
+            dir: knock,
+        });
+        self.visuals.push(tick, VisualKind::Kill, pi as u8, pos, knock, dmg);
+    }
+
+    /// Area damage. Radius is soft-capped; enemy Nullify domes swallow it;
+    /// very large blasts hurt their owner point-blank.
+    fn explode(&mut self, actor: u8, pos: Vec2, radius: f32, damage: f32, knockback: f32, depth: u8) {
+        let r = soft_cap(radius, AOE_KNEE, AOE_MAX);
+        let nullified =
+            self.fields.iter().any(|f| f.kind == FieldKind::Erase && f.owner != actor && f.pos.distance_squared(pos) < f.radius * f.radius);
+        if nullified {
+            self.visuals.push(self.tick, VisualKind::Fizzle, actor, pos, Vec2::Y, r * 0.2);
+            return;
+        }
+        self.visuals.push(self.tick, VisualKind::Explode, actor, pos, Vec2::Y, r);
+        for j in 0..self.players.len() {
+            let q = &self.players[j];
+            if j as u8 == actor || !q.alive {
+                continue;
+            }
+            let d = q.pos - pos;
+            let reach = r + PLAYER_HIT_RADIUS;
+            if d.length_squared() < reach * reach {
+                let knock = dmath::normalize_or(d, Vec2::Y) * knockback;
+                self.damage_player(j, damage, actor, knock, depth, Dmg::Area);
+            }
+        }
+        // Point-blank self-damage for extreme blasts.
+        if r >= AOE_KNEE && (actor as usize) < self.players.len() {
+            let q = &self.players[actor as usize];
+            if q.alive && q.pos.distance_squared(pos) < (r * 0.4) * (r * 0.4) {
+                let knock = dmath::normalize_or(q.pos - pos, Vec2::Y) * knockback;
+                self.damage_player(actor as usize, damage * 0.5, NO_PLAYER, knock, depth, Dmg::Area);
+            }
+        }
+        // Enemy deployables and any props in range.
+        for k in 0..self.deployables.len() {
+            let d = self.deployables[k];
+            if d.alive && d.owner != actor && d.pos.distance_squared(pos) < (r + d.radius()) * (r + d.radius()) {
+                self.hurt_deployable(k, damage);
+            }
+        }
+        for k in 0..self.props.len() {
+            let pr = self.props[k];
+            if pr.alive && pr.rect.center().distance_squared(pos) < (r + 0.6) * (r + 0.6) {
+                self.hurt_prop(k, damage, actor, depth);
+            }
+        }
+    }
+
+    fn hurt_deployable(&mut self, k: usize, dmg: f32) {
+        let d = &mut self.deployables[k];
+        if !d.alive {
+            return;
+        }
+        d.hp -= match d.kind {
+            DeployKind::Decoy => 1.0,
+            DeployKind::Turret => dmg,
+        };
+        if d.hp <= 0.0 {
+            self.destroy_deployable(k);
+        }
+    }
+
+    fn hurt_prop(&mut self, k: usize, dmg: f32, by: u8, depth: u8) {
+        let p = &mut self.props[k];
+        if !p.alive {
+            return;
+        }
+        p.hp -= dmg;
+        if p.hp > 0.0 {
+            return;
+        }
+        p.alive = false;
+        let (center, barrel) = (p.rect.center(), p.barrel);
+        self.visuals.push(self.tick, VisualKind::Shatter, by.min(7), center, Vec2::Y, if barrel { 2.0 } else { 1.0 });
+        self.rebuild_prop_rects();
+        if barrel {
+            // Chains through other barrels; bounded by the prop count.
+            self.explode(by, center, BARREL_RADIUS, BARREL_DAMAGE, 12.0, depth.saturating_add(1));
+        }
+    }
+
+    fn rebuild_prop_rects(&mut self) {
+        self.prop_rects.clear();
+        for p in &self.props {
+            if p.alive {
+                self.prop_rects.push(p.rect);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ flags
+
+    fn apply_flags(&mut self) {
+        let tick = self.tick;
+        let np = self.players.len();
+        self.dead.clear();
+        for fi in 0..self.flagged.len() {
+            let iu = self.flagged[fi];
+            let i = iu as usize;
+            let pool = &self.projectiles;
+            let f = pool.flags[i];
+            let m = pool.meta[i];
+            let (owner, arch, depth) = (meta_owner(m), meta_arch(m), meta_depth(m));
+            let (pos, vel, dmg, r, id) = (pool.pos[i], pool.vel[i], pool.damage[i], pool.radius[i], pool.id[i]);
+            if f & flag::BOUNCED != 0 {
+                self.stats.bounces += 1;
+                self.events.push(SimEvent {
+                    kind: EventKind::Bounce,
+                    depth,
+                    source: id,
+                    target: u32::MAX,
+                    pos,
+                    value: dmg,
+                    actor: owner,
+                    arch,
+                    dir: vel,
+                });
+                self.visuals.push(tick, VisualKind::Impact, owner, self.projectiles.anchor[i], vel, r);
+            }
+            if f & flag::PROP != 0 {
+                for k in 0..self.props.len() {
+                    let pr = self.props[k];
+                    let mut probe = pos;
+                    if pr.alive && crate::map::push_circle_out(&pr.rect, &mut probe, r + 0.05).is_some() {
+                        self.hurt_prop(k, dmg, owner, depth);
+                        break;
+                    }
+                }
+            }
+            let mut reflected = false;
+            if f & flag::HIT_MASK != 0 {
+                let ti = ((f & flag::HIT_MASK) >> flag::HIT_SHIFT).trailing_zeros() as usize;
+                let a = &self.archetypes[arch as usize];
+                let dir = dmath::normalize_or(vel, Vec2::X);
+                let knock = dir * a.knockback;
+                if ti < np {
+                    if self.players[ti].parrying() {
+                        self.reflect(i, ti, owner);
+                        reflected = true;
+                    } else if self.players[ti].guarding {
+                        self.damage_player(ti, dmg, owner, knock, depth, Dmg::Direct);
+                    } else {
+                        self.damage_player(ti, dmg, owner, knock, depth, Dmg::Bullet { arch, source: id });
+                        self.visuals.push(tick, VisualKind::Hit, owner, pos, dir, dmg);
+                    }
+                } else {
+                    // Deployable targets follow players in the target list, in storage
+                    // order (entities are only swept at the end of the tick).
+                    let k = ti - np;
+                    if k < self.deployables.len() {
+                        self.hurt_deployable(k, dmg);
+                        self.visuals.push(tick, VisualKind::Hit, owner, pos, dir, dmg * 0.5);
+                    }
+                }
+            }
+            if !reflected && f & flag::DEAD != 0 {
+                if f & (flag::FIZZLED | flag::EXPIRED) != 0 {
+                    self.events.push(SimEvent {
+                        kind: EventKind::Expire,
+                        depth,
+                        source: id,
+                        target: u32::MAX,
+                        pos,
+                        value: dmg,
+                        actor: owner,
+                        arch,
+                        dir: vel,
+                    });
+                    self.visuals.push(tick, VisualKind::Fizzle, owner, pos, vel, r);
+                } else if f & flag::ERASED != 0 {
+                    self.visuals.push(tick, VisualKind::Fizzle, owner, pos, vel, r * 0.5);
+                }
+                self.dead.push(iu);
+            }
+        }
+    }
+
+    /// Parry: send projectile `i` back at its shooter, owned by the parrier.
+    fn reflect(&mut self, i: usize, parrier: usize, shooter: u8) {
+        let tick = self.tick;
+        let (rs, rd) = (self.loadouts[parrier].reflect_speed, self.loadouts[parrier].reflect_damage);
+        let pp = self.players[parrier].pos;
+        let pool = &mut self.projectiles;
+        let v = pool.vel[i];
+        let speed = ((v.x * v.x + v.y * v.y).sqrt() * rs).clamp(8.0, MAX_SPEED);
+        let dir = if (shooter as usize) < self.players.len() && self.players[shooter as usize].alive {
+            dmath::normalize_or(self.players[shooter as usize].pos - pp, -v)
+        } else {
+            dmath::normalize_or(-v, Vec2::X)
+        };
+        let m = pool.meta[i];
+        let depth = meta_depth(m).saturating_add(1);
+        pool.meta[i] = pack_meta(meta_arch(m), parrier as u8, depth);
+        pool.vel[i] = dir * speed;
+        pool.pos[i] = pp + dir * (PLAYER_HIT_RADIUS + pool.radius[i] + 0.1);
+        pool.prev[i] = pool.pos[i];
+        pool.anchor[i] = pool.pos[i];
+        pool.damage[i] *= rd;
+        pool.life[i] = pool.life[i].max(1.5);
+        let (pos, dmg, id) = (pool.pos[i], pool.damage[i], pool.id[i]);
+        self.players[parrier].parry_success = true;
+        self.stats.parries += 1;
+        self.events.push(SimEvent {
+            kind: EventKind::Parry,
+            depth,
+            source: id,
+            target: shooter as u32,
+            pos,
+            value: dmg,
+            actor: parrier as u8,
+            arch: player_arch(parrier),
+            dir: dir * speed,
+        });
+        self.visuals.push(tick, VisualKind::Parry, parrier as u8, pos, dir, dmg);
+    }
+
+    // ------------------------------------------------------------------ triggers
+
+    /// Iterative FIFO over this tick's events (plus last tick's deferred ones).
+    /// Actions may append events; depth and the per-tick budget bound the work.
+    fn run_triggers(&mut self) {
+        std::mem::swap(&mut self.carry, &mut self.deferred); // no allocation: both preallocated
+        let mut budget = self.budgets.triggers_per_tick;
+        let carry_len = self.carry.len();
+        let mut k = 0;
+        while k < carry_len + self.events.len() {
+            let e = if k < carry_len { self.carry[k] } else { self.events.get(k - carry_len) };
+            k += 1;
+            self.process_event(e, &mut budget);
+        }
+        self.carry.clear();
+    }
+
+    fn process_event(&mut self, e: SimEvent, budget: &mut u32) {
+        let a = e.actor as usize;
+        if a >= self.loadouts.len() || self.loadouts[a].mask & e.bit() == 0 {
+            return;
+        }
+        // Projectile events only trigger the holder's own bullets; effect damage never re-triggers On-Hit.
+        let projectile_event = matches!(e.kind, EventKind::Hit | EventKind::Bounce | EventKind::Expire | EventKind::Fire);
+        if projectile_event && (e.arch != player_arch(a) || e.source == EFFECT_SOURCE) {
+            return;
+        }
+        if e.depth >= self.budgets.max_depth {
+            self.stats.depth_capped += 1;
+            return;
+        }
+        let kind_bit = e.bit();
+        let n = self.loadouts[a].triggers.iter().filter(|(on, _)| on.bit() == kind_bit).count() as u32;
+        if n > *budget {
+            if self.deferred.len() < self.deferred.capacity() {
+                self.deferred.push(e);
+                self.stats.deferred += 1;
+            } else {
+                self.stats.event_overflow += 1;
+            }
+            return;
+        }
+        *budget -= n;
+        for t in 0..self.loadouts[a].triggers.len() {
+            let (on, act) = self.loadouts[a].triggers[t];
+            if on.bit() == kind_bit {
+                self.stats.triggers += 1;
+                self.execute(a, act, &e);
+            }
+        }
+    }
+
+    fn execute(&mut self, a: usize, act: Action, e: &SimEvent) {
+        let d = e.depth.saturating_add(1);
+        let tick = self.tick;
+        let arch_i = player_arch(a);
+        let owner = a as u8;
+        match act {
+            Action::Split { count, spread_deg, damage_mul, speed_mul } => {
+                let dir = dmath::normalize_or(e.dir, self.players[a].aim);
+                let speed = e.dir.length().max(8.0) * speed_mul;
+                let base_dmg = if e.value > 0.0 { e.value } else { self.archetypes[arch_i as usize].damage };
+                self.spawn_fan(e.pos, dir, count as u32, spread_deg.to_radians(), 0.0, base_dmg * damage_mul, speed, 1.0, arch_i, owner, d);
+            }
+            Action::Ring { count, damage_mul, speed_mul } => {
+                let n = (count as u32).max(1);
+                let a_ = &self.archetypes[arch_i as usize];
+                let (dmg, speed) = (a_.damage * damage_mul, a_.speed * speed_mul);
+                let spread = core::f32::consts::TAU * (n - 1) as f32 / n as f32;
+                self.spawn_fan(e.pos, Vec2::X, n, spread, 0.0, dmg, speed, 1.0, arch_i, owner, d);
+            }
+            Action::Explode { radius, damage, knockback } => self.explode(owner, e.pos, radius, damage, knockback, d),
+            Action::Zap { range, damage } => {
+                let mut best = (f32::INFINITY, usize::MAX);
+                for (j, q) in self.players.iter().enumerate() {
+                    if j != a && q.alive && q.intangible <= 0.0 {
+                        let d2 = q.pos.distance_squared(e.pos);
+                        if d2 < range * range && d2 < best.0 {
+                            best = (d2, j);
+                        }
+                    }
+                }
+                if best.1 != usize::MAX {
+                    let j = best.1;
+                    let to = self.players[j].pos - e.pos;
+                    self.visuals.push(tick, VisualKind::Zap, owner, e.pos, to, damage);
+                    self.damage_player(j, damage, owner, dmath::normalize_or(to, Vec2::Y) * 2.0, d, Dmg::Direct);
+                }
+            }
+            Action::Heal { fraction, flat, max_hp_frac } => {
+                let p = &mut self.players[a];
+                if p.alive {
+                    p.hp = (p.hp + e.value.max(0.0) * fraction + flat + max_hp_frac * p.max_hp).min(p.max_hp);
+                    let pos = p.pos;
+                    self.visuals.push(tick, VisualKind::Heal, owner, pos, Vec2::Y, 1.0);
+                }
+            }
+            Action::Slow { amount, seconds } => {
+                let t = e.target as usize;
+                if t < self.players.len() && t != a && self.players[t].alive {
+                    let q = &mut self.players[t];
+                    q.slow = q.slow.max(amount.clamp(0.0, 0.9));
+                    q.slow_timer = q.slow_timer.max(seconds);
+                    let pos = q.pos;
+                    self.visuals.push(tick, VisualKind::Status, owner, pos, Vec2::Y, 0.0);
+                }
+            }
+            Action::Burn { dps, seconds } => {
+                let t = e.target as usize;
+                if t < self.players.len() && t != a && self.players[t].alive {
+                    let q = &mut self.players[t];
+                    q.burn_dps = q.burn_dps.max(dps);
+                    q.burn_timer = q.burn_timer.max(seconds);
+                    q.burn_by = owner;
+                }
+            }
+            Action::Bolt { damage_frac, speed } => {
+                let p = &self.players[a];
+                if p.alive {
+                    let (pos, aim) = (p.pos, p.aim);
+                    let dmg = self.loadouts[a].arch.damage * damage_frac;
+                    self.spawn_fan(pos + aim * 0.75, aim, 1, 0.0, 0.0, dmg, speed, 1.0, arch_i, owner, d);
+                    self.visuals.push(tick, VisualKind::Muzzle, owner, pos + aim * 0.75, aim, 1.0);
+                }
+            }
+            Action::Reload { bullets } => {
+                let p = &mut self.players[a];
+                let max = p.gun.ammo_max;
+                p.ammo = if bullets == 0 { max } else { (p.ammo + bullets).min(max) };
+                if p.ammo > 0 {
+                    p.reload_timer = 0.0;
+                }
+            }
+            Action::ReduceCooldown { block_frac, ability_frac, ability_secs } => {
+                let p = &mut self.players[a];
+                p.block_cooldown *= (1.0 - block_frac).max(0.0);
+                if p.ability_recharge > 0.0 {
+                    p.ability_recharge = (p.ability_recharge * (1.0 - ability_frac).max(0.0) - ability_secs).max(0.0);
+                }
+            }
+            Action::Fuse { delay, radius, damage } => {
+                if self.fuses.len() < MAX_FUSES {
+                    self.fuses.push(Fuse { pos: e.pos, owner, timer: delay, radius, damage, depth: d });
+                }
+            }
+            Action::Field { field, radius, seconds, strength } => {
+                self.add_field(Field { kind: field.kind(), owner, pos: e.pos, radius, strength, timer: seconds, duration: seconds });
+                self.visuals.push(tick, VisualKind::Deploy, owner, e.pos, Vec2::ZERO, radius);
+            }
+            Action::Freeze { seconds } => {
+                let t = e.target as usize;
+                if t < self.players.len() && t != a && self.players[t].alive {
+                    let q = &mut self.players[t];
+                    q.freeze_timer = q.freeze_timer.max(seconds);
+                    let pos = q.pos;
+                    self.visuals.push(tick, VisualKind::Status, owner, pos, Vec2::Y, 2.0);
+                }
+            }
+            Action::ClearEnemyProjectiles => {
+                self.dead.clear();
+                for i in 0..self.projectiles.len() {
+                    if meta_owner(self.projectiles.meta[i]) != owner {
+                        self.dead.push(i as u32);
+                    }
+                }
+                for k in (0..self.dead.len()).rev() {
+                    self.projectiles.swap_remove(self.dead[k] as usize);
+                }
+                self.fields.retain(|f| f.owner == owner);
+                self.fuses.retain(|f| f.owner == owner);
+                self.visuals.push(tick, VisualKind::Pulse, owner, e.pos, Vec2::X, 60.0);
+            }
+            Action::Laser { damage_frac } => {
+                let dir = dmath::normalize_or(e.dir, Vec2::X);
+                let t = e.target as usize;
+                let mut len = 45.0;
+                if t < self.players.len() && t != a && self.players[t].alive {
+                    // Distance from the shooter to the ray.
+                    let rel = self.players[t].pos - e.pos;
+                    let along = rel.dot(dir);
+                    let perp = (rel - dir * along).length();
+                    if along > 0.0 && perp < PLAYER_HIT_RADIUS + 0.35 {
+                        len = along;
+                        self.damage_player(t, e.value * damage_frac, owner, dir * 6.0, d, Dmg::Unblockable);
+                    }
+                }
+                self.visuals.push(tick, VisualKind::Zap, owner, e.pos, dir * len, e.value);
+            }
+            Action::ChargeShot { damage_mul, size_mul } => {
+                let p = &mut self.players[a];
+                p.charge_damage = (p.charge_damage * damage_mul).min(5.0);
+                p.charge_size = (p.charge_size * size_mul).min(2.0);
+            }
+            Action::AoeImmunity { seconds } => {
+                let p = &mut self.players[a];
+                p.aoe_immune = p.aoe_immune.max(seconds);
+            }
+            Action::Equalize { seconds } => self.equalize(a, seconds),
+        }
+    }
+
+    /// Disable the highest-rarity card (latest on ties) of the opponent with the
+    /// most round wins (lowest index on ties).
+    fn equalize(&mut self, a: usize, seconds: f32) {
+        let mut leader: Option<usize> = None;
+        for (j, p) in self.players.iter().enumerate() {
+            if j != a && !p.cards.is_empty() && leader.is_none_or(|l| p.score > self.players[l].score) {
+                leader = Some(j);
+            }
+        }
+        let Some(j) = leader else { return };
+        let mut best: Option<(usize, crate::cards::Rarity)> = None;
+        for (slot, &ci) in self.players[j].cards.iter().enumerate() {
+            let r = self.cards.cards[ci as usize].rarity;
+            if best.is_none_or(|(_, br)| r >= br) {
+                best = Some((slot, r));
+            }
+        }
+        if let Some((slot, _)) = best {
+            self.disabled[j] = Some((slot, seconds));
+            self.recompile(j);
+            let pos = self.players[j].pos;
+            self.visuals.push(self.tick, VisualKind::Status, a as u8, pos, Vec2::Y, 3.0);
+        }
+    }
+
+    // ------------------------------------------------------------------ degradation
+
+    /// L2 (damage-conserving): above `merge_above` of capacity, merge bullets that
+    /// share a 0.5 m cell, owner, archetype and heading octant. Runs every 4th tick.
+    fn merge_pass(&mut self) {
+        let n = self.projectiles.len();
+        let cap = self.projectiles.capacity();
+        if (n as f32) <= self.budgets.merge_above * cap as f32 || !self.tick.is_multiple_of(4) {
+            return;
+        }
+        let pool = &mut self.projectiles;
+        let hash = &mut self.merge_hash;
+        let dead = &mut self.dead;
+        let archs = &self.archetypes;
+        hash.build(&pool.pos, |_| false);
+        dead.clear();
+        for c in 0..hash.cells() {
+            let items = hash.cell_items(c);
+            if items.len() < 2 {
+                continue;
+            }
+            let mut keys = [(0u32, 0u32); 16];
+            let mut nk = 0usize;
+            for &iu in items {
+                let i = iu as usize;
+                let v = pool.vel[i];
+                let oct = ((v.x < 0.0) as u32) << 2 | ((v.y < 0.0) as u32) << 1 | (v.x.abs() < v.y.abs()) as u32;
+                let key = (pool.meta[i] & 0x00FF_FFFF) | oct << 24;
+                if let Some(&(_, l)) = keys[..nk].iter().find(|(k, _)| *k == key) {
+                    let l = l as usize;
+                    let (ml, mi) = (pool.merged[l] as f32, pool.merged[i] as f32);
+                    let t = mi / (ml + mi);
+                    pool.pos[l] = pool.pos[l].lerp(pool.pos[i], t);
+                    pool.prev[l] = pool.prev[l].lerp(pool.prev[i], t);
+                    pool.vel[l] = pool.vel[l].lerp(pool.vel[i], t);
+                    pool.damage[l] += pool.damage[i];
+                    pool.merged[l] = pool.merged[l].saturating_add(pool.merged[i]);
+                    pool.life[l] = pool.life[l].max(pool.life[i]);
+                    pool.bounces[l] = pool.bounces[l].max(pool.bounces[i]);
+                    let base_r = archs[meta_arch(pool.meta[l]) as usize].radius;
+                    pool.radius[l] = (base_r * (pool.merged[l] as f32).sqrt()).min(0.5).max(base_r);
+                    dead.push(iu);
+                } else if nk < keys.len() {
+                    keys[nk] = (key, iu);
+                    nk += 1;
+                }
+            }
+        }
+        dead.sort_unstable();
+        self.stats.merged = dead.len() as u32;
+        for k in (0..self.dead.len()).rev() {
+            self.projectiles.swap_remove(self.dead[k] as usize);
+        }
+    }
+
+    fn sweep_entities(&mut self) {
+        if self.deployables.iter().any(|d| !d.alive) {
+            self.deployables.retain(|d| d.alive);
+        }
+        if self.props.iter().any(|p| !p.alive) {
+            self.props.retain(|p| p.alive);
+            self.rebuild_prop_rects();
+        }
+    }
+
+    // ------------------------------------------------------------------ loadouts
+
+    fn compile_loadout(&self, i: usize) -> Loadout {
+        let p = &self.players[i];
+        let disabled = self.disabled.get(i).copied().flatten().map(|(slot, _)| slot);
+        let cards: Vec<&Card> =
+            p.cards.iter().enumerate().filter(|(slot, _)| Some(*slot) != disabled).map(|(_, &c)| &self.cards.cards[c as usize]).collect();
+        let max_score = self.players.iter().map(|q| q.score).max().unwrap_or(0);
+        let leaders = self.players.iter().filter(|q| q.score == max_score).count();
+        let leader = max_score > 0 && leaders == 1 && p.score == max_score;
+        let trailing = p.score < max_score;
+        let law = LawMods::for_player(self.law, leader, trailing);
+        Loadout::compile(&cards, &self.base_gun, &self.base_tuning, BASE_HP, &self.base_arch, &law)
+    }
+
+    fn apply_loadout(&mut self, i: usize) {
+        let l = &self.loadouts[i];
+        let p = &mut self.players[i];
+        p.gun = l.gun.clone();
+        p.gun.archetype = player_arch(i);
+        p.tuning = l.tuning.clone();
+        p.tuning.parry_window = l.parry_window;
+        p.max_hp = l.max_hp;
+        p.hp = p.hp.min(p.max_hp);
+        p.ammo = p.ammo.min(p.gun.ammo_max);
+        let had = p.ability_max;
+        p.ability_max = if l.ability.is_some() { l.ability_charges } else { 0 };
+        p.ability_cooldown = l.ability_cooldown;
+        if p.ability_max > had {
+            p.ability_charges += p.ability_max - had;
+        }
+        p.ability_charges = p.ability_charges.min(p.ability_max);
+        self.archetypes[player_arch(i) as usize] = l.arch.clone();
+        self.archetype_version = self.archetype_version.wrapping_add(1);
+    }
+
+    /// Recompile player `i`'s card stack (after a pick, law change or Equalizer).
+    pub fn recompile(&mut self, i: usize) {
+        self.loadouts[i] = self.compile_loadout(i);
+        self.apply_loadout(i);
+    }
+
+    /// Give a card directly (tests, debug, mods).
+    pub fn give_card(&mut self, i: usize, card: u16) {
+        self.players[i].cards.push(card);
+        self.recompile(i);
+    }
+
+    // ------------------------------------------------------------------ round flow
 
     fn update_round(&mut self) {
         match self.phase {
@@ -413,26 +1654,317 @@ impl World {
             RoundPhase::Ending { timer_ticks, winner } => {
                 if timer_ticks > 1 {
                     self.phase = RoundPhase::Ending { timer_ticks: timer_ticks - 1, winner };
-                } else {
-                    if let Some(w) = winner {
-                        self.players[w as usize].score += 1;
-                    }
-                    self.new_round();
+                    return;
                 }
+                if let Some(w) = winner {
+                    self.players[w as usize].score += 1;
+                }
+                // A law lasts for two completed rounds.
+                if self.law_rounds_left > 0 {
+                    self.law_rounds_left -= 1;
+                    if self.law_rounds_left == 0 {
+                        self.law = None;
+                    }
+                }
+                if let Some(w) = winner
+                    && self.players[w as usize].score >= self.rounds_to_win
+                {
+                    self.phase = RoundPhase::MatchOver { timer_ticks: 420, winner: w };
+                    return;
+                }
+                self.begin_drafts(winner);
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_arena(&mut self) {
+        self.projectiles.clear();
+        self.fields.clear();
+        self.fuses.clear();
+        self.deployables.clear();
+        self.deferred.clear();
+    }
+
+    fn begin_drafts(&mut self, winner: Option<u8>) {
+        self.clear_arena();
+        let mut queue = 0u8;
+        for p in &self.players {
+            if Some(p.index) != winner {
+                queue |= 1 << p.index;
+            }
+        }
+        if self.cards.is_empty() || queue == 0 {
+            self.after_picks();
+        } else {
+            self.start_pick(queue);
+        }
+    }
+
+    fn start_pick(&mut self, queue: u8) {
+        let picker = queue.trailing_zeros() as usize;
+        let queue = queue & !(1 << picker);
+        let max_score = self.players.iter().map(|p| p.score).max().unwrap_or(0);
+        // Underdog: trailing by 2+ rounds sees 4 cards instead of 3.
+        let n = if max_score >= self.players[picker].score + 2 { 4 } else { 3 };
+        let ability = self.loadouts[picker].ability;
+        let mut offers = [u16::MAX; MAX_OFFERS];
+        let mut count = 0usize;
+        for _ in 0..n {
+            let mut total = 0u32;
+            for i in 0..self.cards.len() as u16 {
+                if self.cards.eligible(i, ability) && !offers[..count].contains(&i) {
+                    total += self.cards.cards[i as usize].rarity.weight();
+                }
+            }
+            if total == 0 {
+                break;
+            }
+            let mut r = self.rng.next_u32() % total;
+            for i in 0..self.cards.len() as u16 {
+                if !self.cards.eligible(i, ability) || offers[..count].contains(&i) {
+                    continue;
+                }
+                let w = self.cards.cards[i as usize].rarity.weight();
+                if r < w {
+                    offers[count] = i;
+                    count += 1;
+                    break;
+                }
+                r -= w;
+            }
+        }
+        if count == 0 {
+            if queue != 0 {
+                self.start_pick(queue)
+            } else {
+                self.after_picks()
+            }
+            return;
+        }
+        let prev_buttons = 0xFF; // swallow held buttons from the fight
+        self.phase = RoundPhase::Picking(PickState {
+            picker: picker as u8,
+            queue,
+            offers,
+            n_offers: count as u8,
+            cursor: 0,
+            ticks: 0,
+            chosen: None,
+            chosen_ticks: 0,
+            prev_move: 0,
+            prev_buttons,
+        });
+    }
+
+    fn step_pick(&mut self, mut ps: PickState, inputs: &[PlayerInput]) {
+        ps.ticks += 1;
+        if let Some(c) = ps.chosen {
+            ps.chosen_ticks += 1;
+            if ps.chosen_ticks >= PICK_REVEAL {
+                let picker = ps.picker as usize;
+                self.give_card(picker, ps.offers[c as usize]);
+                if ps.queue != 0 {
+                    self.start_pick(ps.queue);
+                } else {
+                    self.after_picks();
+                }
+                return;
+            }
+        } else {
+            let input = inputs.get(ps.picker as usize).copied().unwrap_or_default();
+            let mv = input.move_x.clamp(-1, 1);
+            if mv != 0 && mv != ps.prev_move {
+                let n = ps.n_offers as i32;
+                ps.cursor = (ps.cursor as i32 + mv as i32).rem_euclid(n) as u8;
+            }
+            let pressed = input.buttons & !ps.prev_buttons;
+            if (pressed & (button::FIRE | button::JUMP) != 0 && ps.ticks >= PICK_LOCKOUT) || ps.ticks >= PICK_TIMEOUT {
+                ps.chosen = Some(ps.cursor);
+                self.visuals.push(self.tick, VisualKind::Deploy, ps.picker, Vec2::ZERO, Vec2::ZERO, 0.0);
+            }
+            ps.prev_move = mv;
+            ps.prev_buttons = input.buttons;
+        }
+        self.phase = RoundPhase::Picking(ps);
+    }
+
+    fn after_picks(&mut self) {
+        let match_point = self.players.iter().any(|p| p.score + 1 == self.rounds_to_win);
+        if self.round.is_multiple_of(2) || match_point {
+            self.start_vote();
+        } else {
+            self.new_round();
+        }
+    }
+
+    fn start_vote(&mut self) {
+        let mut options = [0u8; VOTE_OPTIONS];
+        let mut pool: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let mut n = Law::ALL.len();
+        // Don't re-offer the law that is still active.
+        if let Some(cur) = self.law {
+            let ci = cur.index();
+            if let Some(k) = pool[..n].iter().position(|&x| x == ci) {
+                pool.swap(k, n - 1);
+                n -= 1;
+            }
+        }
+        for o in options.iter_mut() {
+            let k = (self.rng.next_u32() as usize) % n;
+            *o = pool[k];
+            pool.swap(k, n - 1);
+            n -= 1;
+        }
+        self.phase = RoundPhase::Voting(VoteState {
+            options,
+            votes: [u8::MAX; 4],
+            cursors: [0; 4],
+            ticks: 0,
+            result: None,
+            result_ticks: 0,
+            prev_move: [0; 4],
+            prev_buttons: [0xFF; 4],
+        });
+    }
+
+    fn step_vote(&mut self, mut vs: VoteState, inputs: &[PlayerInput]) {
+        vs.ticks += 1;
+        if vs.result.is_some() {
+            vs.result_ticks += 1;
+            if vs.result_ticks >= VOTE_REVEAL {
+                self.new_round();
+                return;
+            }
+            self.phase = RoundPhase::Voting(vs);
+            return;
+        }
+        let np = self.players.len().min(4);
+        for i in 0..np {
+            let input = inputs.get(i).copied().unwrap_or_default();
+            if vs.votes[i] == u8::MAX {
+                let mv = input.move_x.clamp(-1, 1);
+                if mv != 0 && mv != vs.prev_move[i] {
+                    vs.cursors[i] = (vs.cursors[i] as i32 + mv as i32).rem_euclid(VOTE_OPTIONS as i32) as u8;
+                }
+                let pressed = input.buttons & !vs.prev_buttons[i];
+                if pressed & (button::FIRE | button::JUMP) != 0 && vs.ticks >= PICK_LOCKOUT {
+                    vs.votes[i] = vs.cursors[i];
+                }
+                vs.prev_move[i] = mv;
+            }
+            vs.prev_buttons[i] = input.buttons;
+        }
+        let all = vs.votes[..np].iter().all(|&v| v != u8::MAX);
+        if all || vs.ticks >= VOTE_TIME {
+            let mut counts = [0u32; VOTE_OPTIONS];
+            for &v in &vs.votes[..np] {
+                if (v as usize) < VOTE_OPTIONS {
+                    counts[v as usize] += 1;
+                }
+            }
+            let best = *counts.iter().max().unwrap_or(&0);
+            let tied: Vec<usize> = (0..VOTE_OPTIONS).filter(|&k| counts[k] == best).collect();
+            let pick = if tied.len() == 1 {
+                tied[0]
+            } else {
+                // Tie: the trailing player's vote wins; otherwise random among the tied.
+                let min_score = self.players.iter().map(|p| p.score).min().unwrap_or(0);
+                let trailing_vote = (0..np).find(|&i| self.players[i].score == min_score && tied.contains(&(vs.votes[i] as usize)));
+                match trailing_vote {
+                    Some(i) => vs.votes[i] as usize,
+                    None => tied[(self.rng.next_u32() as usize) % tied.len()],
+                }
+            };
+            vs.result = Some(pick as u8);
+            self.law = Some(Law::ALL[vs.options[pick] as usize]);
+            self.law_rounds_left = 2;
+        }
+        self.phase = RoundPhase::Voting(vs);
+    }
+
+    /// Start the next round: reset positions, recompile under the current law,
+    /// spawn Volatile Map props, fire Round Start triggers.
+    pub fn new_round(&mut self) {
+        self.round += 1;
+        self.round_ticks = 0;
+        self.clear_arena();
+        let spawns = self.map.spawns.clone();
+        for i in 0..self.players.len() {
+            self.recompile(i);
+            let p = &mut self.players[i];
+            p.respawn(spawns[p.index as usize]);
+        }
+        self.props.clear();
+        if self.law == Some(Law::VolatileMap) {
+            self.spawn_props();
+        }
+        self.rebuild_prop_rects();
+        self.phase = RoundPhase::Fighting;
+        for i in 0..self.players.len() {
+            if self.loadouts[i].mask & On::RoundStart.bit() != 0 && self.deferred.len() < self.deferred.capacity() {
+                let p = &self.players[i];
+                self.deferred.push(SimEvent {
+                    kind: EventKind::RoundStart,
+                    depth: 0,
+                    source: i as u32,
+                    target: u32::MAX,
+                    pos: p.pos,
+                    value: 0.0,
+                    actor: i as u8,
+                    arch: player_arch(i),
+                    dir: p.aim,
+                });
             }
         }
     }
 
-    /// Reset positions and clear projectiles (card pick goes here in M4).
-    pub fn new_round(&mut self) {
-        self.round += 1;
-        self.projectiles.clear();
-        let spawns = self.map.spawns.clone();
-        for p in &mut self.players {
-            p.respawn(spawns[p.index as usize]);
+    fn spawn_props(&mut self) {
+        let size = self.map.size;
+        let platforms: Vec<Rect> = self
+            .map
+            .rects
+            .iter()
+            .filter(|r| r.max.x - r.min.x >= 2.0 && r.min.y > 0.5 && r.max.y < size.y - 1.5 && r.min.x > 0.5 && r.max.x < size.x - 0.5)
+            .copied()
+            .collect();
+        let floor = Rect::new(1.0, 0.0, size.x - 1.0, 1.0);
+        let mut tries = 0;
+        let mut placed = 0;
+        while placed < 8 && tries < 200 {
+            tries += 1;
+            let barrel = placed % 2 == 1;
+            let k = (self.rng.next_u32() as usize) % (platforms.len() + 2);
+            let base = if k >= platforms.len() { floor } else { platforms[k] };
+            let (w, h) = if barrel { (0.7, 0.9) } else { (1.0, 1.0) };
+            let x = self.rng.range(base.min.x + 0.2, (base.max.x - w - 0.2).max(base.min.x + 0.21));
+            let rect = Rect::new(x, base.max.y, x + w, base.max.y + h);
+            let c = rect.center();
+            let near_spawn = self.map.spawns.iter().any(|s| s.distance_squared(c) < 3.0 * 3.0);
+            let blocked = self.map.rects.iter().any(|r| r.overlaps_aabb(c, (rect.max - rect.min) * 0.5))
+                || self.props.iter().any(|p| p.rect.overlaps_aabb(c, (rect.max - rect.min) * 0.5 + Vec2::splat(0.3)));
+            if near_spawn || blocked {
+                continue;
+            }
+            let hp = if barrel { BARREL_HP } else { CRATE_HP };
+            self.props.push(Prop { rect, hp, max_hp: hp, barrel, alive: true });
+            placed += 1;
         }
-        self.phase = RoundPhase::Fighting;
     }
+
+    fn reset_match(&mut self) {
+        for i in 0..self.players.len() {
+            self.players[i].score = 0;
+            self.players[i].cards.clear();
+            self.disabled[i] = None;
+        }
+        self.law = None;
+        self.law_rounds_left = 0;
+        self.round = 0;
+        self.new_round();
+    }
+
+    // ------------------------------------------------------------------ checksum
 
     /// Hash of all gameplay state. Equal checksums == identical simulations.
     pub fn checksum(&self) -> u64 {
@@ -441,10 +1973,41 @@ impl World {
         let (s, inc) = self.rng.state();
         h.u64(s);
         h.u64(inc);
+        h.u32(self.round | (self.round_ticks << 8));
+        h.u32(self.law.map_or(255, |l| l.index() as u32) | (self.law_rounds_left as u32) << 8);
+        h.u32(match self.phase {
+            RoundPhase::Fighting => 0,
+            RoundPhase::Ending { timer_ticks, .. } => 1 | timer_ticks << 4,
+            RoundPhase::Picking(ps) => 2 | (ps.cursor as u32) << 4 | ps.ticks << 8,
+            RoundPhase::Voting(vs) => 3 | vs.ticks << 4,
+            RoundPhase::MatchOver { timer_ticks, .. } => 4 | timer_ticks << 4,
+        });
         for p in &self.players {
-            h.f32s(&[p.pos.x, p.pos.y, p.vel.x, p.vel.y, p.hp, p.block_timer, p.fire_cooldown, p.reload_timer]);
-            h.u32(p.ammo as u32 | (p.alive as u32) << 16 | (p.grounded as u32) << 17);
+            h.f32s(&[p.pos.x, p.pos.y, p.vel.x, p.vel.y, p.hp, p.max_hp, p.parry_timer, p.shield, p.block_cooldown]);
+            h.f32s(&[p.fire_cooldown, p.reload_timer, p.ability_recharge, p.slow, p.burn_timer, p.freeze_timer, p.dash_timer]);
+            h.u32(
+                p.ammo as u32
+                    | (p.alive as u32) << 16
+                    | (p.grounded as u32) << 17
+                    | (p.guarding as u32) << 18
+                    | (p.ability_charges as u32) << 20,
+            );
             h.u32(p.score);
+            for &c in &p.cards {
+                h.u32(c as u32);
+            }
+        }
+        for d in &self.deployables {
+            h.f32s(&[d.pos.x, d.pos.y, d.hp, d.timer]);
+        }
+        for f in &self.fields {
+            h.f32s(&[f.pos.x, f.pos.y, f.timer]);
+        }
+        for f in &self.fuses {
+            h.f32s(&[f.pos.x, f.pos.y, f.timer]);
+        }
+        for p in &self.props {
+            h.f32s(&[p.rect.min.x, p.rect.min.y, p.hp]);
         }
         let pp = &self.projectiles;
         h.u32(pp.len() as u32);
@@ -460,4 +2023,10 @@ impl World {
     pub fn dt(&self) -> f32 {
         DT
     }
+}
+
+enum RayHit {
+    Terrain(Vec2),
+    Player(usize),
+    None,
 }
