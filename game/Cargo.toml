@@ -24,3 +24,4 @@ ss_script.workspace = true
 ron.workspace = true
 ss_net.workspace = true
 ss_platform.workspace = true
+ss_audio.workspace = true

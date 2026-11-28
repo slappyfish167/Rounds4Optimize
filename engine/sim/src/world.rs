@@ -1118,9 +1118,11 @@ impl World {
         p.alive = false;
         p.grapple = None;
         let pos = p.pos;
-        let killer = if by != NO_PLAYER && by as usize != pi {
+        // Only real players get credit (stress-scene bullets use owner ids past the roster).
+        let n = self.career.len();
+        let killer = if by != NO_PLAYER && by as usize != pi && (by as usize) < n {
             by
-        } else if p.last_hit_by != NO_PLAYER && p.last_hit_by as usize != pi {
+        } else if p.last_hit_by != NO_PLAYER && p.last_hit_by as usize != pi && (p.last_hit_by as usize) < n {
             p.last_hit_by
         } else {
             NO_PLAYER

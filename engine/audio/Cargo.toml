@@ -1,0 +1,15 @@
+[package]
+name = "ss_audio"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["device"]
+# Real output through cpal (ALSA on Linux, WASAPI, CoreAudio). Without it the
+# mixer still works offline (tests, `--audio-dump`).
+device = ["dep:cpal"]
+
+[dependencies]
+ss_core.workspace = true
+ss_sim.workspace = true
+cpal = { version = "0.18", optional = true }

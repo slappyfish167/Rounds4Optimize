@@ -110,3 +110,25 @@ fn merge_degradation_conserves_damage() {
     }
     assert!(merged > 0);
 }
+
+/// Regression (found by the M7 audio flood test): stress bullets belong to owner
+/// ids past the roster; with vulnerable players a stress kill used to index the
+/// killer's career stats out of bounds.
+#[test]
+fn vulnerable_stress_scene_never_panics() {
+    let mut w = World::new(SimConfig {
+        seed: 5,
+        players: 2,
+        stress: Some(StressConfig { target: 20_000, rate: 4_000, invulnerable: false }),
+        ..Default::default()
+    });
+    let mut bots = [ss_sim::bot::Bot::new(1), ss_sim::bot::Bot::new(2)];
+    let mut deaths = 0;
+    for _ in 0..3_000 {
+        let inputs = [bots[0].think(&w, 0), bots[1].think(&w, 1)];
+        w.step(&inputs);
+        w.visuals.clear();
+        deaths = w.career.iter().map(|c| c.deaths).sum::<u32>();
+    }
+    assert!(deaths > 0, "stress bullets did kill someone");
+}

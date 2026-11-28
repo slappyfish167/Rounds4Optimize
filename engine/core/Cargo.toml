@@ -6,3 +6,9 @@ edition.workspace = true
 [dependencies]
 glam.workspace = true
 libm.workspace = true
+tracy-client = { version = "0.19", optional = true }
+
+[features]
+default = []
+# Tracy profiler zones/plots (`zone!`, `plot!`). Off by default: the macros are no-ops.
+tracy = ["dep:tracy-client"]

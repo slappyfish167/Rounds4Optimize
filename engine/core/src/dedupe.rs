@@ -1,6 +1,6 @@
 //! Bounded visual-event dedupe.
 //!
-//! Rollback netcode (M6) re-simulates ticks, which re-emits `VisualEvent`s with
+//! Rollback netcode (M6) re-simulates ticks, which re-emits visual events with
 //! ids that were already turned into effects. [`EventDedupe`] remembers the
 //! last `capacity` ids in a FIFO ring and answers membership in O(1) through an
 //! open-addressing hash set kept at <= 50% load (linear probing with

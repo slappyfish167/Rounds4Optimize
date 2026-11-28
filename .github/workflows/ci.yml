@@ -16,6 +16,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # cpal (ALSA) and gilrs (udev) need their system headers on Linux.
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --release -- -D warnings
       - run: cargo clippy -p ss_platform -p stackshot --features stackshot/steam --all-targets --release -- -D warnings
@@ -32,7 +34,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
       - run: cargo test --release -p ss_sim --test golden -- --nocapture
-      - run: cargo test --release -p ss_core -p ss_sim -p ss_net -p ss_mods -p ss_script -p ss_platform -p ss_mod_api
+      - run: cargo test --release -p ss_core -p ss_sim -p ss_net -p ss_mods -p ss_script -p ss_platform -p ss_mod_api -p ss_audio
       - name: Steam build (links the Steamworks redistributable)
         run: cargo build --release -p stackshot --features steam

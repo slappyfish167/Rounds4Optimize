@@ -13,7 +13,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod budget;
-pub mod dedupe;
+/// Moved to `ss_core` (audio shares it); re-exported so existing paths keep working.
+pub mod dedupe {
+    pub use ss_core::dedupe::*;
+}
 pub mod effects;
 pub mod gpu;
 pub mod juice;

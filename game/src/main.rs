@@ -28,6 +28,7 @@ mod hud;
 mod mods;
 mod netplay;
 mod platform_glue;
+mod sound;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -91,6 +92,10 @@ struct Args {
     fullscreen: bool,
     workshop_upload: Option<std::path::PathBuf>,
     change_note: String,
+    /// No audio device (silent).
+    mute: bool,
+    /// Headless: also mix the match's audio offline and write it as a WAV.
+    audio_dump: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -129,6 +134,8 @@ fn parse_args() -> Args {
         fullscreen: false,
         workshop_upload: None,
         change_note: String::from("Update"),
+        mute: false,
+        audio_dump: None,
     };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
@@ -202,6 +209,8 @@ fn parse_args() -> Args {
             "--steam-join" | "+connect_lobby" => a.steam_join = it.next().and_then(|v| v.parse().ok()),
             "--workshop-upload" => a.workshop_upload = it.next().map(std::path::PathBuf::from),
             "--change-note" => a.change_note = it.next().unwrap_or_default(),
+            "--mute" => a.mute = true,
+            "--audio-dump" => a.audio_dump = it.next(),
             "--host" => {
                 let port = it.next_if(|v| v.parse::<u16>().is_ok()).and_then(|v| v.parse().ok()).unwrap_or(7777);
                 a.net = Some(netplay::NetMode::Host { port, players: 2 });
@@ -400,6 +409,8 @@ struct Game {
     glue: platform_glue::Glue,
     requests: Vec<platform_glue::Request>,
     args: Args,
+    audio: ss_audio::Audio,
+    cues: sound::Cues,
 }
 
 /// Feed one tick's visual events to the cosmetic systems.
@@ -409,14 +420,27 @@ struct Game {
 ///   jump, but not wall impacts / fizzles: those are the highest-volume events and
 ///   are now covered by spark particles + lights + decals, so flashes would double
 ///   them. `--legacy-flashes` restores the old behaviour.
-fn feed_visuals(visuals: &mut Visuals, renderer: &mut Renderer, scratch: &mut Vec<VisualEvent>, legacy: bool, events: &[VisualEvent]) {
-    renderer.vfx.consume(events);
-    if legacy {
-        visuals.consume(events);
+///
+/// Audio hears the same events (sounds and effects fire from one event). In
+/// netplay the events have already been through the rollback dedupe; `present`
+/// is the newest simulated tick so audio can skip events re-emitted too late.
+struct Sinks<'a> {
+    visuals: &'a mut Visuals,
+    renderer: &'a mut Renderer,
+    audio: &'a mut ss_audio::Audio,
+    scratch: &'a mut Vec<VisualEvent>,
+    legacy: bool,
+}
+
+fn feed_visuals(k: &mut Sinks, present: u64, events: &[VisualEvent]) {
+    k.audio.consume(events, present);
+    k.renderer.vfx.consume(events);
+    if k.legacy {
+        k.visuals.consume(events);
     } else {
-        scratch.clear();
-        scratch.extend(events.iter().copied().filter(|e| !matches!(e.kind, VisualKind::Impact | VisualKind::Fizzle)));
-        visuals.consume(scratch);
+        k.scratch.clear();
+        k.scratch.extend(events.iter().copied().filter(|e| !matches!(e.kind, VisualKind::Impact | VisualKind::Fizzle)));
+        k.visuals.consume(k.scratch);
     }
 }
 
@@ -459,10 +483,17 @@ impl Game {
                 } else {
                     self.bots[self.me].think(&self.world, self.me)
                 };
-                let (visuals, renderer, scratch, legacy, glue) =
-                    (&mut self.visuals, &mut self.renderer, &mut self.flash_events, self.legacy_flashes, &mut self.glue);
+                let present = self.world.tick + 1;
+                let glue = &mut self.glue;
+                let mut sinks = Sinks {
+                    visuals: &mut self.visuals,
+                    renderer: &mut self.renderer,
+                    audio: &mut self.audio,
+                    scratch: &mut self.flash_events,
+                    legacy: self.legacy_flashes,
+                };
                 net.tick(&mut self.world, input, &mut |w, ev| {
-                    feed_visuals(visuals, renderer, scratch, legacy, ev);
+                    feed_visuals(&mut sinks, present, ev);
                     glue.observe(w);
                 });
                 // Achievements only count frames whose inputs everyone has confirmed.
@@ -478,12 +509,21 @@ impl Game {
             };
             let p1 = if editing { idle } else { self.bots[1].think(&self.world, 1) };
             self.world.step(&[p0, p1]);
-            feed_visuals(&mut self.visuals, &mut self.renderer, &mut self.flash_events, self.legacy_flashes, self.world.visuals.as_slice());
+            let mut sinks = Sinks {
+                visuals: &mut self.visuals,
+                renderer: &mut self.renderer,
+                audio: &mut self.audio,
+                scratch: &mut self.flash_events,
+                legacy: self.legacy_flashes,
+            };
+            feed_visuals(&mut sinks, self.world.tick, self.world.visuals.as_slice());
             self.world.visuals.clear();
             self.glue.observe(&self.world);
             self.glue.commit(self.world.tick);
         }
         let sim_ms = t0.elapsed().as_secs_f32() * 1e3;
+        self.cues.observe(&self.world, &mut self.audio);
+        self.audio.update(dt as f32);
         self.visuals.update(dt as f32, &self.world);
         // VFX budget scaler: GPU time when timestamp queries exist, else CPU frame time.
         let sample_ms = self.perf.gpu_ms.unwrap_or(dt as f32 * 1e3);
@@ -499,6 +539,7 @@ impl Game {
         }
         let alpha = self.timestep.alpha();
         let mut lines = self.mod_lines.clone();
+        lines.push(self.audio.line());
         lines.extend(self.glue.lines());
         if let Some(n) = &self.net {
             lines.extend(n.lines());
@@ -654,6 +695,10 @@ impl ApplicationHandler for App {
         }
         let adapter = gpu.adapter_name();
         println!("adapter: {adapter}, surface {:?} {:?}", surface.config.format, surface.config.present_mode);
+        let mut audio = if self.args.mute { ss_audio::Audio::null() } else { ss_audio::Audio::open() };
+        audio.set_arena(world.map.size.x);
+        audio.set_volumes(ss_audio::Volumes::default());
+        println!("audio: {}", audio.description);
         self.game = Some(Game {
             window,
             gpu,
@@ -685,6 +730,8 @@ impl ApplicationHandler for App {
             glue: platform_glue::Glue::new(platform),
             requests: Vec::new(),
             args: self.args.clone(),
+            audio,
+            cues: sound::Cues::default(),
         });
         if let Some(g) = self.game.as_mut() {
             // Achievements: only for a human playing a normal match.
@@ -847,6 +894,13 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     }
     let mut visuals = Visuals::new();
     let mut flash_events = Vec::with_capacity(4096);
+    // `--audio-dump`: mix the match offline, in sim time (one 120 Hz tick = 400 frames at 48 kHz).
+    let mut audio = if args.audio_dump.is_some() { ss_audio::Audio::offline(48_000) } else { ss_audio::Audio::null() };
+    audio.set_arena(world.map.size.x);
+    audio.set_volumes(ss_audio::Volumes::default());
+    let mut cues = sound::Cues::default();
+    let mut pcm: Vec<f32> = Vec::new();
+    let mut tick_buf = vec![0.0f32; 800];
     let mut bots = [Bot::new(args.seed ^ 1), Bot::new(args.seed ^ 2)];
     let mut vclock = 0u64;
     let net_lines: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
@@ -869,16 +923,24 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
             vclock += 1;
             let now = vclock * 1000 / 120;
             let input = bots[me].think(world, me);
-            let legacy = args.legacy_flashes;
-            n.tick_at(now, world, input, &mut |_, ev| feed_visuals(visuals, renderer, &mut flash_events, legacy, ev));
+            let present = world.tick + 1;
+            let mut sinks = Sinks { visuals, renderer, audio: &mut audio, scratch: &mut flash_events, legacy: args.legacy_flashes };
+            n.tick_at(now, world, input, &mut |_, ev| feed_visuals(&mut sinks, present, ev));
             *net_lines.borrow_mut() = n.lines();
         } else {
             let inputs = [bots[0].think(world, 0), bots[1].think(world, 1)];
             world.step(&inputs);
-            feed_visuals(visuals, renderer, &mut flash_events, args.legacy_flashes, world.visuals.as_slice());
+            let mut sinks = Sinks { visuals, renderer, audio: &mut audio, scratch: &mut flash_events, legacy: args.legacy_flashes };
+            feed_visuals(&mut sinks, world.tick, world.visuals.as_slice());
             world.visuals.clear();
         }
         *sim_s += ts.elapsed().as_secs_f64();
+        if audio.offline_rate().is_some() {
+            cues.observe(world, &mut audio);
+            audio.update(ss_core::time::DT);
+            audio.render_offline(&mut tick_buf);
+            pcm.extend_from_slice(&tick_buf);
+        }
         visuals.update(ss_core::time::DT, world);
     };
 
@@ -953,6 +1015,13 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         }
         perf.sim_ms = (sim_s * 1e3 / ticks_done.max(1) as f64) as f32;
         gpu_ms = frame(&mut renderer, &world, &visuals, &mut perf, 1.0, f + 1 == frames)?;
+    }
+    if let Some(path) = &args.audio_dump {
+        ss_audio::write_wav(std::path::Path::new(path), 48_000, &pcm)?;
+        let peak = pcm.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len().max(1) as f32).sqrt();
+        println!("wrote {path}: {:.1} s, peak {peak:.3}, rms {rms:.4}", pcm.len() as f32 / 96_000.0);
+        println!("{}", audio.line());
     }
     let px = capture.read_rgba(&gpu);
     let file = std::fs::File::create(path)?;

@@ -7,7 +7,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod checksum;
+pub mod dedupe;
 pub mod dmath;
+pub mod profile;
 pub mod rng;
 pub mod time;
 
