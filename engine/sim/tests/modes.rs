@@ -311,3 +311,386 @@ fn votes_offer_only_allowed_laws_and_follow_the_schedule() {
     });
     assert!(votes >= 3, "a vote after every round ({votes})");
 }
+
+// ---------------------------------------------------------------- teams
+
+use ss_sim::entities::Fuse;
+use ss_sim::ruleset::{TeamAssign, TimeoutRule};
+use ss_sim::world::Winner;
+
+/// 4 players, 2 alternating teams (P0+P2 vs P1+P3), parked on the floor apart.
+fn teams_world(ruleset: Ruleset) -> World {
+    let mut w = world_with(4, Ruleset { mode: Mode::Teams, team_count: 2, ..ruleset });
+    for (i, x) in [5.0f32, 15.0, 25.0, 35.0].into_iter().enumerate() {
+        w.players[i].pos = Vec2::new(x, 1.45);
+        w.players[i].prev = w.players[i].pos;
+    }
+    w
+}
+
+fn shoot(w: &mut World, owner: usize, from: Vec2, vel: Vec2, dmg: f32) {
+    let arch = player_arch(owner);
+    let a = w.archetypes[arch as usize].clone();
+    assert!(w.projectiles.spawn(&a, arch, owner as u8, 0, from, vel));
+    let last = w.projectiles.len() - 1;
+    w.projectiles.damage[last] = dmg;
+}
+
+fn hurt(w: &World, i: usize) -> bool {
+    w.players[i].hp < w.players[i].max_hp
+}
+
+#[test]
+fn teams_are_assigned_from_the_ruleset() {
+    let w = teams_world(Ruleset::default());
+    assert_eq!(w.players.iter().map(|p| p.team).collect::<Vec<_>>(), [0, 1, 0, 1]);
+    let w = world_with(4, Ruleset { mode: Mode::Teams, team_assign: TeamAssign::Blocks, ..Default::default() });
+    assert_eq!(w.players.iter().map(|p| p.team).collect::<Vec<_>>(), [0, 0, 1, 1]);
+    let w = world_with(3, Ruleset::default());
+    assert_eq!(w.players.iter().map(|p| p.team).collect::<Vec<_>>(), [0, 1, 2], "free-for-all: own team");
+    assert!(w.enemies(0, 1) && !w.enemies(0, 0));
+}
+
+#[test]
+fn friendly_fire_matrix() {
+    for (ff_bullets, ff_blasts) in [(false, false), (false, true), (true, false), (true, true)] {
+        let tag = format!("bullets {ff_bullets}, explosions {ff_blasts}");
+        let rs = Ruleset { friendly_fire_bullets: ff_bullets, friendly_fire_explosions: ff_blasts, ..Default::default() };
+        // Bullets: P0 shoots its teammate P2 (from just beside them) and the enemy P1.
+        let mut w = teams_world(rs);
+        shoot(&mut w, 0, Vec2::new(23.5, 1.45), Vec2::new(40.0, 0.0), 20.0);
+        shoot(&mut w, 0, Vec2::new(13.5, 1.45), Vec2::new(40.0, 0.0), 20.0);
+        idle(&mut w, 20);
+        assert_eq!(hurt(&w, 2), ff_bullets, "{tag}: teammate hit by a bullet");
+        assert!(hurt(&w, 1), "{tag}: enemies are always hit");
+        assert!(!hurt(&w, 0), "{tag}: shooter untouched");
+        // Explosions: a P0 blast between P2 and P3 (teammate and enemy).
+        let mut w = teams_world(rs);
+        w.players[3].pos = Vec2::new(27.0, 1.45);
+        w.fuses.push(Fuse { pos: Vec2::new(26.0, 1.45), owner: 0, timer: 0.01, radius: 2.5, damage: 30.0, depth: 0 });
+        idle(&mut w, 3);
+        assert_eq!(hurt(&w, 2), ff_blasts, "{tag}: teammate hit by an explosion");
+        assert!(hurt(&w, 3), "{tag}: enemy hit by the explosion");
+        // Hazards: a burn applied by a teammate follows the explosion rule; the ring hurts everyone.
+        let mut w = teams_world(rs);
+        for (i, by) in [(2usize, 0u8), (1, 0)] {
+            let p = &mut w.players[i];
+            p.burn_dps = 30.0;
+            p.burn_timer = 1.0;
+            p.burn_by = by;
+        }
+        idle(&mut w, 30);
+        assert_eq!(hurt(&w, 2), ff_blasts, "{tag}: burn from a teammate");
+        assert!(hurt(&w, 1), "{tag}: burn on an enemy");
+    }
+}
+
+#[test]
+fn bullets_pass_through_teammates_and_home_on_enemies() {
+    // P0's bullet flies through teammate P2 (no friendly fire) and hits enemy P3 behind.
+    let mut w = teams_world(Ruleset::default());
+    shoot(&mut w, 0, Vec2::new(23.0, 1.45), Vec2::new(40.0, 0.0), 20.0);
+    idle(&mut w, 40);
+    assert!(!hurt(&w, 2));
+    assert!(hurt(&w, 3), "the bullet continued to the enemy");
+    // Kill credit: friendly fire never counts as a kill.
+    let mut w = teams_world(Ruleset { friendly_fire_bullets: true, ..Default::default() });
+    w.players[2].hp = 1.0;
+    shoot(&mut w, 0, Vec2::new(23.5, 1.45), Vec2::new(40.0, 0.0), 20.0);
+    idle(&mut w, 20);
+    assert!(!w.players[2].alive);
+    assert_eq!(w.career[0].kills, 0, "team kill gives no credit");
+}
+
+#[test]
+fn bots_only_target_the_other_team() {
+    let mut w = teams_world(Ruleset::default());
+    let mut bots: Vec<Bot> = (0..4).map(|i| Bot::new(9 + i)).collect();
+    let mut team_hits = 0;
+    for _ in 0..120 * 40 {
+        let inputs: Vec<PlayerInput> = (0..4).map(|i| bots[i].think(&w, i)).collect();
+        w.step(&inputs);
+        w.visuals.clear();
+        if !matches!(w.phase, RoundPhase::Fighting) {
+            break;
+        }
+        for e in w.events.as_slice() {
+            if e.kind == ss_sim::events::EventKind::Hit
+                && (e.actor as usize) < 4
+                && (e.target as usize) < 4
+                && w.players[e.actor as usize].team == w.players[e.target as usize].team
+            {
+                team_hits += 1;
+            }
+        }
+    }
+    assert_eq!(team_hits, 0, "no friendly hits without friendly fire");
+}
+
+#[test]
+fn last_team_standing_wins_and_scores_for_every_member() {
+    let mut w = teams_world(Ruleset { rounds_to_win: 2, ..Default::default() });
+    w.players[1].alive = false;
+    idle(&mut w, 1);
+    assert!(matches!(w.phase, RoundPhase::Fighting), "team 1 still has P3");
+    w.players[3].alive = false;
+    w.players[0].alive = false; // a dead winner still scores with its team
+    idle(&mut w, 1);
+    assert_eq!(w.round_winner(), Some(Winner::Team(0)));
+    let RoundPhase::Ending { winner, .. } = w.phase else { panic!("{:?}", w.phase) };
+    assert_eq!(winner, Winner::Team(0));
+    until(&mut w, 400, "scoring", |w| !matches!(w.phase, RoundPhase::Ending { .. }));
+    assert_eq!(w.team_scores[..2], [1, 0]);
+    assert_eq!(w.players.iter().map(|p| p.score).collect::<Vec<_>>(), [1, 0, 1, 0]);
+    assert_eq!((w.career[0].rounds_won, w.career[2].rounds_won, w.career[1].rounds_won), (1, 1, 0));
+    // Team 1 lost: its members draft (Teams preset default: trailing team picks).
+    let ps = picking(&w).expect("losing team drafts");
+    assert_eq!(ps.picker, 1);
+    // Second round win ends the match for the team.
+    until(&mut w, 20_000, "round 2", |w| matches!(w.phase, RoundPhase::Fighting));
+    w.players[1].alive = false;
+    w.players[3].alive = false;
+    until(&mut w, 400, "match over", |w| matches!(w.phase, RoundPhase::MatchOver { .. }));
+    let RoundPhase::MatchOver { winner, .. } = w.phase else { unreachable!() };
+    assert_eq!(winner, Winner::Team(0));
+    assert_eq!((w.career[0].matches_won, w.career[2].matches_won, w.career[1].matches_won), (1, 1, 0));
+    assert_eq!(w.career[0].flawless_wins, 1);
+    // The next match starts from zero.
+    until(&mut w, 1000, "reset", |w| matches!(w.phase, RoundPhase::Fighting));
+    assert_eq!(w.team_scores, [0; 8]);
+}
+
+#[test]
+fn simultaneous_wipe_is_a_draw_and_uneven_teams_work() {
+    let mut w = teams_world(Ruleset::default());
+    for p in &mut w.players {
+        p.alive = false;
+    }
+    idle(&mut w, 1);
+    assert!(matches!(w.phase, RoundPhase::Ending { winner: Winner::Draw, .. }));
+    // 3 players, 2 teams in blocks: P0 + P1 vs P2 alone.
+    let mut w = world_with(3, Ruleset { mode: Mode::Teams, team_assign: TeamAssign::Blocks, ..Default::default() });
+    assert_eq!(w.players.iter().map(|p| p.team).collect::<Vec<_>>(), [0, 0, 1]);
+    w.players[2].alive = false;
+    idle(&mut w, 1);
+    assert!(matches!(w.phase, RoundPhase::Ending { winner: Winner::Team(0), .. }));
+    // 3 teams of one.
+    let mut w = world_with(3, Ruleset { mode: Mode::Teams, team_count: 3, ..Default::default() });
+    w.players[0].alive = false;
+    idle(&mut w, 1);
+    assert!(matches!(w.phase, RoundPhase::Fighting), "two teams left");
+    w.players[2].alive = false;
+    idle(&mut w, 1);
+    assert!(matches!(w.phase, RoundPhase::Ending { winner: Winner::Team(1), .. }));
+}
+
+#[test]
+fn respawn_while_a_teammate_lives() {
+    let mut w = teams_world(Ruleset { respawn_secs: 2, ..Default::default() });
+    w.players[2].hp = 1.0;
+    shoot(&mut w, 1, Vec2::new(23.5, 1.45), Vec2::new(40.0, 0.0), 20.0);
+    idle(&mut w, 20);
+    assert!(!w.players[2].alive);
+    assert!(w.players[2].respawn_timer > 1.5);
+    idle(&mut w, 2 * 120);
+    assert!(w.players[2].alive, "respawned after 2 s");
+    assert_eq!(w.players[2].hp, w.players[2].max_hp);
+    assert!(w.players[2].intangible > 0.0, "spawn protection");
+    // A wiped team doesn't come back: the round ends.
+    w.players[1].alive = false;
+    w.players[1].respawn_timer = 2.0;
+    w.players[3].alive = false;
+    w.players[3].respawn_timer = 2.0;
+    idle(&mut w, 1);
+    assert!(matches!(w.phase, RoundPhase::Ending { winner: Winner::Team(0), .. }));
+    // Free-for-all never respawns (nobody is on your team).
+    let mut w = world_with(3, Ruleset { respawn_secs: 2, ..Default::default() });
+    w.players[0].hp = 1.0;
+    let at = w.players[0].pos;
+    shoot(&mut w, 1, at + Vec2::new(1.5, 0.0), Vec2::new(-40.0, 0.0), 20.0);
+    idle(&mut w, 400);
+    assert!(!w.players[0].alive);
+}
+
+#[test]
+fn bounty_on_the_leader_uses_the_leading_team() {
+    let mut w = teams_world(Ruleset { law_mode: LawMode::Fixed(Law::BountyOnLeader), ..Default::default() });
+    w.players[0].score = 1;
+    w.players[2].score = 1; // team 0 leads 1-0
+    w.new_round();
+    let taken: Vec<f32> = w.loadouts.iter().map(|l| l.damage_taken).collect();
+    assert_eq!(taken, [1.15, 1.0, 1.15, 1.0]);
+    assert_eq!(w.leading_team(), Some(0));
+    // Tied teams: no leader.
+    w.players[1].score = 1;
+    w.players[3].score = 1;
+    w.new_round();
+    assert!(w.loadouts.iter().all(|l| l.damage_taken == 1.0));
+}
+
+// ---------------------------------------------------------------- timers
+
+#[test]
+fn round_timer_most_hp_and_draw() {
+    // Free-for-all, Most HP: the healthier player takes it at the buzzer.
+    let mut w = world_with(2, Ruleset { round_time_secs: 15, ..Default::default() });
+    assert_eq!(w.round_ticks_left(), Some(15 * 120));
+    w.players[1].hp -= 10.0;
+    until(&mut w, 15 * 120 + 5, "timeout", |w| !matches!(w.phase, RoundPhase::Fighting));
+    assert_eq!(w.round_ticks, 15 * 120);
+    assert!(matches!(w.phase, RoundPhase::Ending { winner: Winner::Player(0), .. }));
+    // Equal HP: draw.
+    let mut w = world_with(2, Ruleset { round_time_secs: 15, ..Default::default() });
+    until(&mut w, 15 * 120 + 5, "timeout", |w| !matches!(w.phase, RoundPhase::Fighting));
+    assert!(matches!(w.phase, RoundPhase::Ending { winner: Winner::Draw, .. }));
+    // Draw rule: nobody scores even with an HP lead.
+    let mut w = world_with(2, Ruleset { round_time_secs: 15, timeout_rule: TimeoutRule::Draw, ..Default::default() });
+    w.players[1].hp -= 50.0;
+    until(&mut w, 15 * 120 + 5, "timeout", |w| !matches!(w.phase, RoundPhase::Fighting));
+    assert!(matches!(w.phase, RoundPhase::Ending { winner: Winner::Draw, .. }));
+    // Teams, Most HP: totals per team (two hurt players beat one badly hurt).
+    let mut w = teams_world(Ruleset { round_time_secs: 15, ..Default::default() });
+    w.players[0].hp -= 30.0;
+    w.players[2].hp -= 30.0; // team 0: 140
+    w.players[1].hp -= 70.0; // team 1: 130
+    until(&mut w, 15 * 120 + 5, "timeout", |w| !matches!(w.phase, RoundPhase::Fighting));
+    assert!(matches!(w.phase, RoundPhase::Ending { winner: Winner::Team(0), .. }), "{:?}", w.phase);
+}
+
+#[test]
+fn sudden_death_ring_forces_a_finish() {
+    let mut w = world_with(2, Ruleset { round_time_secs: 15, timeout_rule: TimeoutRule::ForceRing, ..Default::default() });
+    assert_eq!(w.ring_radius(), None);
+    idle(&mut w, 15 * 120);
+    assert!(matches!(w.phase, RoundPhase::Fighting), "the timer doesn't end a ForceRing round");
+    assert_eq!(w.ring_radius(), Some(ss_sim::laws::RING_START), "the ring appears at once, with no law");
+    assert_eq!(w.law, None);
+    idle(&mut w, 120 * 10);
+    assert!(w.ring_radius().unwrap() < ss_sim::laws::RING_START, "and shrinks");
+    // Idle players get caught by the ring eventually: the round always ends.
+    until(&mut w, 120 * 120, "a finish", |w| !matches!(w.phase, RoundPhase::Fighting));
+    // With the ring law already active, the smaller ring wins.
+    let mut w = world_with(2, Ruleset { round_time_secs: 15, timeout_rule: TimeoutRule::ForceRing, ..Default::default() });
+    w.law = Some(Law::ClosingRing);
+    idle(&mut w, 15 * 120 + 120 * 5);
+    let law_only = ss_sim::laws::ring_radius(w.round_ticks as f32 / 120.0).unwrap();
+    assert!(w.ring_radius().unwrap() <= law_only);
+}
+
+// ---------------------------------------------------------------- rollback
+
+fn teams_rules() -> Ruleset {
+    Ruleset {
+        mode: Mode::Teams,
+        team_count: 2,
+        respawn_secs: 3,
+        round_time_secs: 30,
+        timeout_rule: TimeoutRule::ForceRing,
+        friendly_fire_bullets: true,
+        draft_style: DraftStyle::SharedPool,
+        rounds_to_win: 2,
+        ..Default::default()
+    }
+}
+
+fn teams_inputs(ticks: usize, seed: u64) -> Vec<Vec<PlayerInput>> {
+    let mut w = World::new(SimConfig { seed, players: 4, ruleset: teams_rules(), ..Default::default() });
+    let mut bots: Vec<Bot> = (0..4).map(|i| Bot::new(seed + i)).collect();
+    let mut out = Vec::with_capacity(ticks);
+    for _ in 0..ticks {
+        let inputs: Vec<PlayerInput> = (0..4).map(|i| bots[i].think(&w, i)).collect();
+        w.step(&inputs);
+        w.visuals.clear();
+        out.push(inputs);
+    }
+    out
+}
+
+#[test]
+fn rollback_over_a_teams_match() {
+    let seed = 4040;
+    let inputs = teams_inputs(120 * 150, seed);
+    let new = || World::new(SimConfig { seed, players: 4, ruleset: teams_rules(), ..Default::default() });
+    let mut w = new();
+    let mut reference = Vec::with_capacity(inputs.len());
+    let (mut respawned, mut team_rounds, mut sudden) = (false, 0, false);
+    let mut was_dead = [false; 4];
+    for inp in &inputs {
+        w.step(inp);
+        w.visuals.clear();
+        reference.push(w.checksum());
+        for (i, p) in w.players.iter().enumerate() {
+            respawned |= was_dead[i] && p.alive && matches!(w.phase, RoundPhase::Fighting) && w.round_ticks > 1;
+            was_dead[i] = !p.alive;
+        }
+        sudden |= w.sudden_death_secs().is_some();
+        if let RoundPhase::Ending { winner: Winner::Team(_), timer_ticks } = w.phase
+            && timer_ticks == 1
+        {
+            team_rounds += 1;
+        }
+    }
+    assert!(respawned, "someone respawned mid-round");
+    assert!(team_rounds >= 1, "a team won a round");
+    assert!(sudden, "sudden death happened");
+    // Roll back every ~50 ticks by up to 15 ticks, simulating garbage first, then the truth.
+    const RING: usize = 16;
+    let mut w = new();
+    let mut ring: Vec<Snapshot> = (0..RING).map(|_| Snapshot::new()).collect();
+    w.save(&mut ring[0]);
+    let mut t = 0usize;
+    let mut k = 1u64;
+    while t < inputs.len() {
+        w.step(&inputs[t]);
+        w.visuals.clear();
+        t += 1;
+        assert_eq!(w.checksum(), reference[t - 1], "diverged at tick {t}");
+        w.save(&mut ring[t % RING]);
+        k = k.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        if t > RING && (k >> 33).is_multiple_of(50) {
+            let back = 1 + ((k >> 40) % (RING as u64 - 2)) as usize;
+            let to = t - back;
+            w.load(&ring[to % RING]);
+            for inp in &inputs[to..t] {
+                let bad: Vec<PlayerInput> =
+                    inp.iter().map(|i| PlayerInput { move_x: -i.move_x, buttons: !i.buttons, aim: i.aim ^ 0x5555, ..*i }).collect();
+                w.step(&bad);
+                w.visuals.clear();
+            }
+            w.load(&ring[to % RING]);
+            for j in to..t {
+                w.step(&inputs[j]);
+                w.visuals.clear();
+                assert_eq!(w.checksum(), reference[j], "resim diverged at tick {}", j + 1);
+                w.save(&mut ring[(j + 1) % RING]);
+            }
+        }
+    }
+}
+
+#[test]
+fn teams_match_is_deterministic_and_finishes() {
+    let run = |threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            let mut w = World::new(SimConfig { seed: 77, players: 4, ruleset: teams_rules(), ..Default::default() });
+            let mut bots: Vec<Bot> = (0..4).map(|i| Bot::new(77 + i)).collect();
+            let mut sums = Vec::new();
+            for _ in 0..120 * 60 * 15 {
+                let inputs: Vec<PlayerInput> = (0..4).map(|i| bots[i].think(&w, i)).collect();
+                w.step(&inputs);
+                w.visuals.clear();
+                sums.push(w.checksum());
+                if matches!(w.phase, RoundPhase::MatchOver { .. }) {
+                    break;
+                }
+            }
+            (w, sums)
+        })
+    };
+    let (a, sa) = run(1);
+    let (_, sb) = run(4);
+    let RoundPhase::MatchOver { winner: Winner::Team(t), .. } = a.phase else { panic!("teams match finished: {:?}", a.phase) };
+    assert_eq!(a.team_scores[t as usize], 2);
+    assert_eq!(sa, sb, "deterministic across thread counts");
+}

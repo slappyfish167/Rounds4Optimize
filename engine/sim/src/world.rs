@@ -17,14 +17,14 @@ use crate::abilities::*;
 use crate::cards::{AOE_KNEE, AOE_MAX, Action, Card, CardPool, Loadout, On, soft_cap};
 use crate::entities::*;
 use crate::events::{EventKind, EventQueue, SimEvent, VisualKind, VisualQueue};
-use crate::laws::{Law, LawMods, RING_DPS, ring_radius};
+use crate::laws::{Law, LawMods, RING_DELAY, RING_DPS, ring_radius};
 use crate::map::{Map, Rect};
 use crate::player::{Gun, MoveTuning, PLAYER_HIT_RADIUS, Player, PlayerInput, button};
 use crate::projectile::{
     Field, FieldKind, MAX_SPEED, MAX_TARGETS, ProjectileArchetype, ProjectilePool, StepWorld, Target, flag, meta_arch, meta_depth,
     meta_owner, pack_meta,
 };
-use crate::ruleset::{DraftStyle, LawMode, Ruleset, StartAbility};
+use crate::ruleset::{DraftStyle, LawMode, MAX_TEAMS, Ruleset, StartAbility, TimeoutRule};
 use crate::spatial::SpatialHash;
 
 /// Hard limits. Data-driven later (budgets.ron), see ARCHITECTURE.md §3.
@@ -141,22 +141,58 @@ pub struct VoteState {
     prev_buttons: [u8; 4],
 }
 
+/// Who won a round or match (mode-dispatched, see [`World::round_winner`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Winner {
+    /// Free-for-all: a player index.
+    Player(u8),
+    /// Teams: a team id.
+    Team(u8),
+    /// Nobody (everyone died at once, or the round timed out as a draw).
+    Draw,
+}
+
+impl Winner {
+    pub fn player(self) -> Option<u8> {
+        match self {
+            Winner::Player(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn team(self) -> Option<u8> {
+        match self {
+            Winner::Team(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Checksum encoding (free-for-all values match the pre-teams layout).
+    fn code(self) -> u32 {
+        match self {
+            Winner::Player(p) => p as u32,
+            Winner::Team(t) => 0x100 | t as u32,
+            Winner::Draw => 255,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoundPhase {
     Fighting,
-    /// Round over; counting down. Winner index or None (draw).
+    /// Round over; counting down.
     Ending {
         timer_ticks: u32,
-        winner: Option<u8>,
+        winner: Winner,
     },
     /// Losers draft cards one at a time.
     Picking(PickState),
     /// Everyone votes on the next Arena Law.
     Voting(VoteState),
-    /// Someone reached `ruleset.rounds_to_win`.
+    /// A player or team reached `ruleset.rounds_to_win` (never `Winner::Draw`).
     MatchOver {
         timer_ticks: u32,
-        winner: u8,
+        winner: Winner,
     },
 }
 
@@ -225,6 +261,8 @@ pub const EFFECT_SOURCE: u32 = u32::MAX - 1;
 const STRESS_OWNERS: [u8; 2] = [2, 3];
 const BASE_HP: f32 = 100.0;
 const NO_PLAYER: u8 = u8::MAX;
+/// Seconds of bullet immunity after a mid-round respawn.
+pub const RESPAWN_PROTECTION: f32 = 1.0;
 
 /// A ruleset percentage as a multiplier.
 #[inline]
@@ -302,6 +340,8 @@ pub struct World {
     pub law_rounds_left: u8,
     /// The match rules. Constant during a match, but still snapshotted and checksummed.
     pub ruleset: Ruleset,
+    /// Rounds won per team (Teams; members' `score` mirrors it).
+    pub team_scores: [u32; MAX_TEAMS],
     pub deployables: Vec<Deployable>,
     pub fields: Vec<Field>,
     pub fuses: Vec<Fuse>,
@@ -369,6 +409,7 @@ impl World {
             law: None,
             law_rounds_left: 0,
             ruleset: cfg.ruleset.validated(),
+            team_scores: [0; MAX_TEAMS],
             deployables: Vec::with_capacity(MAX_DEPLOYABLES),
             fields: Vec::with_capacity(MAX_FIELDS),
             fuses: Vec::with_capacity(MAX_FUSES),
@@ -388,6 +429,9 @@ impl World {
             base_arch: ProjectileArchetype::basic(),
         };
         w.law = w.fixed_law();
+        for i in 0..np {
+            w.players[i].team = w.ruleset.team_of_slot(i, np);
+        }
         for i in 0..np {
             let l = w.compile_loadout(i);
             w.loadouts.push(l);
@@ -447,6 +491,140 @@ impl World {
         self.stress.as_ref().is_some_and(|s| s.invulnerable)
     }
 
+    // ------------------------------------------------------------------ teams
+
+    /// Team of an owner id. Ids past the roster (stress emitters, `NO_PLAYER`) are a
+    /// team of their own. Free-for-all: a player's team is their index.
+    #[inline]
+    pub fn team_of(&self, owner: u8) -> u8 {
+        self.players.get(owner as usize).map_or(0x80 | owner, |p| p.team)
+    }
+
+    /// `a` and `b` are opponents (different players on different teams).
+    #[inline]
+    pub fn enemies(&self, a: usize, b: usize) -> bool {
+        a != b && self.team_of(a as u8) != self.team_of(b as u8)
+    }
+
+    /// Effects from `a` may land on player `b`: opponents, or teammates when
+    /// bullet friendly fire is on (statuses ride on hits).
+    #[inline]
+    fn can_affect(&self, a: usize, b: usize) -> bool {
+        a != b && (self.enemies(a, b) || self.ruleset.friendly_fire_bullets)
+    }
+
+    /// Team per owner id, for closures that can't borrow `self`.
+    fn owner_teams(&self) -> [u8; 256] {
+        core::array::from_fn(|o| self.team_of(o as u8))
+    }
+
+    /// The single team with the most round wins (None while tied or at zero).
+    /// Free-for-all: the single leading player.
+    pub fn leading_team(&self) -> Option<u8> {
+        let max = self.players.iter().map(|p| p.score).max().unwrap_or(0);
+        let mut teams = 0u32;
+        let mut team = 0u8;
+        for p in self.players.iter().filter(|p| p.score == max) {
+            teams |= 1 << (p.team as u32 & 31);
+            team = p.team;
+        }
+        (max > 0 && teams.count_ones() == 1).then_some(team)
+    }
+
+    /// Players on team `t`, ascending.
+    fn members(&self, t: u8) -> impl Iterator<Item = usize> + '_ {
+        self.players.iter().filter(move |p| p.team == t).map(|p| p.index as usize)
+    }
+
+    /// Round-timer length in ticks (None = no timer).
+    pub fn round_limit_ticks(&self) -> Option<u32> {
+        (self.ruleset.round_time_secs > 0).then(|| self.ruleset.round_time_secs as u32 * 120)
+    }
+
+    /// Ticks left on the round timer (HUD), if there is one.
+    pub fn round_ticks_left(&self) -> Option<u32> {
+        self.round_limit_ticks().map(|l| l.saturating_sub(self.round_ticks))
+    }
+
+    /// Seconds into sudden death (`TimeoutRule::ForceRing` after the timer), if active.
+    pub fn sudden_death_secs(&self) -> Option<f32> {
+        let limit = self.round_limit_ticks()?;
+        (self.ruleset.timeout_rule == TimeoutRule::ForceRing && self.round_ticks >= limit).then(|| (self.round_ticks - limit) as f32 * DT)
+    }
+
+    /// The round's winner if it is over now (mode-dispatched), else None.
+    ///
+    /// Classic: last player standing. Teams: last team with a living member
+    /// (dead players only respawn while a teammate lives, so a wiped team is out).
+    /// Then the round timer: `MostHp` / `Draw` end the round, `ForceRing` starts
+    /// sudden death instead.
+    pub fn round_winner(&self) -> Option<Winner> {
+        if self.players.len() < 2 {
+            return None;
+        }
+        let teams = self.ruleset.teams();
+        let side = |p: &Player| if teams { p.team } else { p.index } as u32 & 31;
+        let mut standing = 0u32;
+        let mut last = None;
+        for p in self.players.iter().filter(|p| p.alive) {
+            standing |= 1 << side(p);
+            last = Some(p);
+        }
+        if standing.count_ones() <= 1 {
+            return Some(match last {
+                None => Winner::Draw,
+                Some(p) if teams => Winner::Team(p.team),
+                Some(p) => Winner::Player(p.index),
+            });
+        }
+        let limit = self.round_limit_ticks()?;
+        if self.round_ticks < limit {
+            return None;
+        }
+        match self.ruleset.timeout_rule {
+            TimeoutRule::Draw => Some(Winner::Draw),
+            TimeoutRule::ForceRing => None,
+            TimeoutRule::MostHp => {
+                // Total HP of the living members per side, summed in index order.
+                let mut hp = [0.0f32; 32];
+                for p in self.players.iter().filter(|p| p.alive) {
+                    hp[side(p) as usize] += p.hp.max(0.0);
+                }
+                let best = hp.iter().copied().fold(0.0f32, f32::max);
+                let mut top = (0..32).filter(|&k| hp[k] == best && best > 0.0);
+                match (top.next(), top.next()) {
+                    (Some(k), None) if teams => Some(Winner::Team(k as u8)),
+                    (Some(k), None) => Some(Winner::Player(k as u8)),
+                    _ => Some(Winner::Draw),
+                }
+            }
+        }
+    }
+
+    /// Dead players count down and respawn at their spawn point while a teammate
+    /// is alive (Teams with `respawn_secs`). Brief spawn protection.
+    fn update_respawns(&mut self) {
+        if self.ruleset.respawn_secs == 0 {
+            return;
+        }
+        for i in 0..self.players.len() {
+            let p = &self.players[i];
+            if p.alive || p.respawn_timer <= 0.0 {
+                continue;
+            }
+            let (left, team) = ((p.respawn_timer - DT).max(0.0), p.team);
+            self.players[i].respawn_timer = left;
+            if left > 0.0 || !self.players.iter().any(|q| q.alive && q.team == team) {
+                continue;
+            }
+            let spawn = self.map.spawns[self.players[i].index as usize];
+            let p = &mut self.players[i];
+            p.respawn(spawn);
+            p.intangible = RESPAWN_PROTECTION;
+            self.visuals.push(self.tick, VisualKind::Rewind, i as u8, spawn, Vec2::Y, 1.0);
+        }
+    }
+
     /// Gravity under the active law.
     pub fn effective_gravity(&self) -> f32 {
         let g = self.gravity * LawMods::for_player(self.law, false, false).gravity;
@@ -454,11 +632,18 @@ impl World {
     }
 
     /// Ring radius right now (Closing Ring law), if any.
+    /// Ring radius right now: the Closing Ring law, or sudden death (`ForceRing`
+    /// after the round timer, which shrinks right away whatever the law). Both: the
+    /// smaller one.
     pub fn ring_radius(&self) -> Option<f32> {
-        if self.law == Some(Law::ClosingRing) && matches!(self.phase, RoundPhase::Fighting | RoundPhase::Ending { .. }) {
-            ring_radius(self.round_ticks as f32 * DT)
-        } else {
-            None
+        if !matches!(self.phase, RoundPhase::Fighting | RoundPhase::Ending { .. }) {
+            return None;
+        }
+        let law = if self.law == Some(Law::ClosingRing) { ring_radius(self.round_ticks as f32 * DT) } else { None };
+        let forced = self.sudden_death_secs().and_then(|t| ring_radius(RING_DELAY + t));
+        match (law, forced) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -500,6 +685,9 @@ impl World {
         // 1. Players, abilities, statuses, entities.
         phase!(self, 0, "sim: players+entities", {
             let fighting = matches!(self.phase, RoundPhase::Fighting);
+            if fighting {
+                self.update_respawns();
+            }
             let gravity = self.effective_gravity();
             for i in 0..self.players.len() {
                 let input = if fighting { inputs.get(i).copied().unwrap_or_default() } else { PlayerInput::default() };
@@ -542,17 +730,21 @@ impl World {
         phase!(self, 1, "sim: integrate", {
             self.targets.clear();
             for p in &self.players {
-                self.targets.push(Target { pos: p.pos, owner: p.index, alive: p.alive && p.intangible <= 0.0, radius: PLAYER_HIT_RADIUS });
+                let alive = p.alive && p.intangible <= 0.0;
+                self.targets.push(Target { pos: p.pos, owner: p.index, team: p.team, alive, radius: PLAYER_HIT_RADIUS });
             }
             for d in &self.deployables {
                 if self.targets.len() < MAX_TARGETS {
-                    self.targets.push(Target { pos: d.pos, owner: d.owner, alive: d.alive, radius: d.radius() });
+                    let team = self.players.get(d.owner as usize).map_or(0x80 | d.owner, |p| p.team);
+                    self.targets.push(Target { pos: d.pos, owner: d.owner, team, alive: d.alive, radius: d.radius() });
                 }
             }
             let sw = StepWorld {
                 archetypes: &self.archetypes,
                 map: &self.map,
                 targets: &self.targets,
+                owner_team: core::array::from_fn(|o| self.team_of(o as u8)),
+                friendly_fire: self.ruleset.friendly_fire_bullets,
                 fields: &self.fields,
                 props: &self.prop_rects,
                 gravity: self.effective_gravity(),
@@ -852,8 +1044,11 @@ impl World {
                     duration: PULSE_TIME,
                 });
                 for j in 0..self.players.len() {
+                    if !self.enemies(i, j) {
+                        continue;
+                    }
                     let q = &mut self.players[j];
-                    if j == i || !q.alive {
+                    if !q.alive {
                         continue;
                     }
                     let d = q.pos - start;
@@ -883,8 +1078,10 @@ impl World {
                 let r = NULLIFY_RADIUS * aoe;
                 // Erase enemy fields and pending explosions already inside the dome.
                 let owner = i as u8;
-                self.fields.retain(|f| f.owner == owner || f.pos.distance_squared(start) > r * r);
-                self.fuses.retain(|f| f.owner == owner || f.pos.distance_squared(start) > r * r);
+                let (teams, mine) = (self.owner_teams(), self.team_of(owner));
+                let ally = move |o: u8| teams[o as usize] == mine;
+                self.fields.retain(|f| ally(f.owner) || f.pos.distance_squared(start) > r * r);
+                self.fuses.retain(|f| ally(f.owner) || f.pos.distance_squared(start) > r * r);
                 self.add_field(Field {
                     kind: FieldKind::Erase,
                     owner,
@@ -996,7 +1193,7 @@ impl World {
                     let (pos, owner) = (d.pos, d.owner);
                     let mut best = (f32::INFINITY, Vec2::ZERO);
                     for (j, q) in self.players.iter().enumerate() {
-                        if j as u8 != owner && q.alive && q.intangible <= 0.0 {
+                        if self.enemies(owner as usize, j) && q.alive && q.intangible <= 0.0 {
                             let d2 = q.pos.distance_squared(pos);
                             if d2 < best.0 && d2 < TURRET_RANGE * TURRET_RANGE {
                                 best = (d2, q.pos);
@@ -1035,12 +1232,14 @@ impl World {
         }
         self.fields.retain(|f| f.timer > 0.0);
         // Slow zones act on enemy players.
+        let teams = self.owner_teams();
         for f in &self.fields {
             if f.kind != FieldKind::SlowPlayers {
                 continue;
             }
+            let team = teams[f.owner as usize];
             for (j, p) in self.players.iter_mut().enumerate() {
-                if j as u8 != f.owner && p.alive && p.pos.distance_squared(f.pos) < f.radius * f.radius {
+                if j as u8 != f.owner && p.team != team && p.alive && p.pos.distance_squared(f.pos) < f.radius * f.radius {
                     p.slow = p.slow.max(f.strength);
                     p.slow_timer = p.slow_timer.max(0.15);
                 }
@@ -1088,6 +1287,16 @@ impl World {
     /// All damage to players goes through here: block/parry/immunity, damage cap,
     /// Phase Anchor rewinds, kill credit, events.
     fn damage_player(&mut self, pi: usize, dmg: f32, by: u8, knock: Vec2, depth: u8, kind: Dmg) {
+        // Friendly fire: teammates are only hurt when the ruleset allows that kind.
+        if (by as usize) < self.players.len() && by as usize != pi && !self.enemies(by as usize, pi) {
+            let allowed = match kind {
+                Dmg::Bullet { .. } | Dmg::Direct | Dmg::Unblockable => self.ruleset.friendly_fire_bullets,
+                Dmg::Area | Dmg::Hazard => self.ruleset.friendly_fire_explosions,
+            };
+            if !allowed {
+                return;
+            }
+        }
         let tick = self.tick;
         let invulnerable = self.invulnerable();
         let p = &mut self.players[pi];
@@ -1184,13 +1393,18 @@ impl World {
         p.hp = 0.0;
         p.alive = false;
         p.grapple = None;
-        let pos = p.pos;
-        // Only real players get credit (stress-scene bullets use owner ids past the roster).
+        if self.ruleset.respawn_secs > 0 && self.ruleset.teams() {
+            p.respawn_timer = self.ruleset.respawn_secs as f32;
+        }
+        let (pos, last_hit_by) = (p.pos, p.last_hit_by);
+        // Only real opponents get credit (stress-scene bullets use owner ids past the
+        // roster; friendly fire doesn't count as a kill).
         let n = self.career.len();
-        let killer = if by != NO_PLAYER && by as usize != pi && (by as usize) < n {
+        let credit = |k: u8| k != NO_PLAYER && (k as usize) < n && self.enemies(k as usize, pi);
+        let killer = if credit(by) {
             by
-        } else if p.last_hit_by != NO_PLAYER && p.last_hit_by as usize != pi && (p.last_hit_by as usize) < n {
-            p.last_hit_by
+        } else if credit(last_hit_by) {
+            last_hit_by
         } else {
             NO_PLAYER
         };
@@ -1216,8 +1430,11 @@ impl World {
     /// very large blasts hurt their owner point-blank.
     fn explode(&mut self, actor: u8, pos: Vec2, radius: f32, damage: f32, knockback: f32, depth: u8) {
         let r = soft_cap(radius, AOE_KNEE, AOE_MAX);
-        let nullified =
-            self.fields.iter().any(|f| f.kind == FieldKind::Erase && f.owner != actor && f.pos.distance_squared(pos) < f.radius * f.radius);
+        let team = self.team_of(actor);
+        let nullified = self
+            .fields
+            .iter()
+            .any(|f| f.kind == FieldKind::Erase && self.team_of(f.owner) != team && f.pos.distance_squared(pos) < f.radius * f.radius);
         if nullified {
             self.visuals.push(self.tick, VisualKind::Fizzle, actor, pos, Vec2::Y, r * 0.2);
             return;
@@ -1243,10 +1460,12 @@ impl World {
                 self.damage_player(actor as usize, damage * 0.5, NO_PLAYER, knock, depth, Dmg::Area);
             }
         }
-        // Enemy deployables and any props in range.
+        // Enemy deployables (teammates' too under explosive friendly fire) and any props in range.
+        let ff = self.ruleset.friendly_fire_explosions;
         for k in 0..self.deployables.len() {
             let d = self.deployables[k];
-            if d.alive && d.owner != actor && d.pos.distance_squared(pos) < (r + d.radius()) * (r + d.radius()) {
+            let hostile = d.owner != actor && (ff || self.team_of(d.owner) != team);
+            if d.alive && hostile && d.pos.distance_squared(pos) < (r + d.radius()) * (r + d.radius()) {
                 self.hurt_deployable(k, damage);
             }
         }
@@ -1675,7 +1894,7 @@ impl World {
             Action::Zap { range, damage } => {
                 let mut best = (f32::INFINITY, usize::MAX);
                 for (j, q) in self.players.iter().enumerate() {
-                    if j != a && q.alive && q.intangible <= 0.0 {
+                    if self.enemies(a, j) && q.alive && q.intangible <= 0.0 {
                         let d2 = q.pos.distance_squared(e.pos);
                         if d2 < range * range && d2 < best.0 {
                             best = (d2, j);
@@ -1699,7 +1918,7 @@ impl World {
             }
             Action::Slow { amount, seconds } => {
                 let t = e.target as usize;
-                if t < self.players.len() && t != a && self.players[t].alive {
+                if t < self.players.len() && self.can_affect(a, t) && self.players[t].alive {
                     let q = &mut self.players[t];
                     q.slow = q.slow.max(amount.clamp(0.0, 0.9));
                     q.slow_timer = q.slow_timer.max(seconds);
@@ -1709,7 +1928,7 @@ impl World {
             }
             Action::Burn { dps, seconds } => {
                 let t = e.target as usize;
-                if t < self.players.len() && t != a && self.players[t].alive {
+                if t < self.players.len() && self.can_affect(a, t) && self.players[t].alive {
                     let q = &mut self.players[t];
                     q.burn_dps = q.burn_dps.max(dps);
                     q.burn_timer = q.burn_timer.max(seconds);
@@ -1751,7 +1970,7 @@ impl World {
             }
             Action::Freeze { seconds } => {
                 let t = e.target as usize;
-                if t < self.players.len() && t != a && self.players[t].alive {
+                if t < self.players.len() && self.can_affect(a, t) && self.players[t].alive {
                     let q = &mut self.players[t];
                     q.freeze_timer = q.freeze_timer.max(seconds);
                     let pos = q.pos;
@@ -1759,24 +1978,26 @@ impl World {
                 }
             }
             Action::ClearEnemyProjectiles => {
+                let (teams, mine) = (self.owner_teams(), self.team_of(owner));
+                let ally = move |o: u8| o == owner || teams[o as usize] == mine;
                 self.dead.clear();
                 for i in 0..self.projectiles.len() {
-                    if meta_owner(self.projectiles.meta[i]) != owner {
+                    if !ally(meta_owner(self.projectiles.meta[i])) {
                         self.dead.push(i as u32);
                     }
                 }
                 for k in (0..self.dead.len()).rev() {
                     self.projectiles.swap_remove(self.dead[k] as usize);
                 }
-                self.fields.retain(|f| f.owner == owner);
-                self.fuses.retain(|f| f.owner == owner);
+                self.fields.retain(|f| ally(f.owner));
+                self.fuses.retain(|f| ally(f.owner));
                 self.visuals.push(tick, VisualKind::Pulse, owner, e.pos, Vec2::X, 60.0);
             }
             Action::Laser { damage_frac } => {
                 let dir = dmath::normalize_or(e.dir, Vec2::X);
                 let t = e.target as usize;
                 let mut len = 45.0;
-                if t < self.players.len() && t != a && self.players[t].alive {
+                if t < self.players.len() && self.can_affect(a, t) && self.players[t].alive {
                     // Distance from the shooter to the ray.
                     let rel = self.players[t].pos - e.pos;
                     let along = rel.dot(dir);
@@ -1830,7 +2051,7 @@ impl World {
     fn equalize(&mut self, a: usize, seconds: f32) {
         let mut leader: Option<usize> = None;
         for (j, p) in self.players.iter().enumerate() {
-            if j != a && !p.cards.is_empty() && leader.is_none_or(|l| p.score > self.players[l].score) {
+            if self.enemies(a, j) && !p.cards.is_empty() && leader.is_none_or(|l| p.score > self.players[l].score) {
                 leader = Some(j);
             }
         }
@@ -1923,8 +2144,8 @@ impl World {
         let cards: Vec<&Card> =
             p.cards.iter().enumerate().filter(|(slot, _)| Some(*slot) != disabled).map(|(_, &c)| &self.cards.cards[c as usize]).collect();
         let max_score = self.players.iter().map(|q| q.score).max().unwrap_or(0);
-        let leaders = self.players.iter().filter(|q| q.score == max_score).count();
-        let leader = max_score > 0 && leaders == 1 && p.score == max_score;
+        // Bounty on the Leader / leader handicap: the leading *team* (free-for-all: player).
+        let leader = self.leading_team() == Some(p.team);
         let trailing = p.score < max_score;
         let mut law = LawMods::for_player(self.law, leader, trailing);
         // Ruleset tuning and handicaps stack on the law (skipped at 100% so the
@@ -2019,12 +2240,7 @@ impl World {
     fn update_round(&mut self) {
         match self.phase {
             RoundPhase::Fighting => {
-                if self.players.len() < 2 {
-                    return;
-                }
-                let alive = self.players.iter().filter(|p| p.alive).count();
-                if alive <= 1 {
-                    let winner = self.players.iter().find(|p| p.alive).map(|p| p.index);
+                if let Some(winner) = self.round_winner() {
                     self.phase = RoundPhase::Ending { timer_ticks: self.ruleset.ending_ticks as u32, winner };
                 }
             }
@@ -2033,9 +2249,21 @@ impl World {
                     self.phase = RoundPhase::Ending { timer_ticks: timer_ticks - 1, winner };
                     return;
                 }
-                if let Some(w) = winner {
-                    self.players[w as usize].score += 1;
-                    self.career[w as usize].rounds_won += 1;
+                match winner {
+                    Winner::Player(w) => {
+                        self.players[w as usize].score += 1;
+                        self.career[w as usize].rounds_won += 1;
+                    }
+                    Winner::Team(t) => {
+                        self.team_scores[t as usize] += 1;
+                        for i in 0..self.players.len() {
+                            if self.players[i].team == t {
+                                self.players[i].score += 1;
+                                self.career[i].rounds_won += 1;
+                            }
+                        }
+                    }
+                    Winner::Draw => {}
                 }
                 // A voted law lasts `law_duration_rounds` completed rounds.
                 if self.law_rounds_left > 0 {
@@ -2044,15 +2272,29 @@ impl World {
                         self.law = None;
                     }
                 }
-                if let Some(w) = winner
-                    && self.players[w as usize].score >= self.ruleset.rounds_to_win as u32
-                {
-                    let c = &mut self.career[w as usize];
-                    c.matches_won += 1;
-                    if self.players.iter().all(|p| p.index == w || p.score == 0) {
-                        c.flawless_wins += 1;
+                let target = self.ruleset.rounds_to_win as u32;
+                let won = match winner {
+                    Winner::Player(w) => self.players[w as usize].score >= target,
+                    Winner::Team(t) => self.team_scores[t as usize] >= target,
+                    Winner::Draw => false,
+                };
+                if won {
+                    let mine = |p: &Player| match winner {
+                        Winner::Player(w) => p.index == w,
+                        Winner::Team(t) => p.team == t,
+                        Winner::Draw => false,
+                    };
+                    let flawless = self.players.iter().all(|p| mine(p) || p.score == 0);
+                    for i in 0..self.players.len() {
+                        if mine(&self.players[i]) {
+                            let c = &mut self.career[i];
+                            c.matches_won += 1;
+                            if flawless {
+                                c.flawless_wins += 1;
+                            }
+                        }
                     }
-                    self.phase = RoundPhase::MatchOver { timer_ticks: 420, winner: w };
+                    self.phase = RoundPhase::MatchOver { timer_ticks: 420, winner };
                     return;
                 }
                 self.begin_drafts(winner);
@@ -2070,14 +2312,18 @@ impl World {
     }
 
     /// Who drafts after a round (`draft_style`), as a bitmask, and who goes first.
-    fn draft_queue(&self, winner: Option<u8>) -> (u32, Option<usize>) {
+    fn draft_queue(&self, winner: Winner) -> (u32, Option<usize>) {
         let rs = &self.ruleset;
         let capped = |p: &Player| rs.card_cap > 0 && p.cards.len() >= rs.card_cap as usize;
         let lowest = self.players.iter().map(|p| p.score).min().unwrap_or(0);
         let highest = self.players.iter().map(|p| p.score).max().unwrap_or(0);
         let mut queue = 0u32;
         for p in &self.players {
-            let lost = Some(p.index) != winner;
+            let lost = match winner {
+                Winner::Player(w) => p.index != w,
+                Winner::Team(t) => p.team != t,
+                Winner::Draw => true,
+            };
             let wants = match rs.draft_style {
                 DraftStyle::LosersPick | DraftStyle::SharedPool => lost,
                 DraftStyle::EveryonePicks | DraftStyle::WinnerPicksFirst => true,
@@ -2095,13 +2341,14 @@ impl World {
             }
         }
         let first = match (rs.draft_style, winner) {
-            (DraftStyle::WinnerPicksFirst, Some(w)) if queue & (1 << w) != 0 => Some(w as usize),
+            (DraftStyle::WinnerPicksFirst, Winner::Player(w)) if queue & (1 << w) != 0 => Some(w as usize),
+            (DraftStyle::WinnerPicksFirst, Winner::Team(t)) => self.members(t).find(|&i| queue & (1 << i) != 0),
             _ => None,
         };
         (queue, first)
     }
 
-    fn begin_drafts(&mut self, winner: Option<u8>) {
+    fn begin_drafts(&mut self, winner: Winner) {
         self.clear_arena();
         let (queue, first) = self.draft_queue(winner);
         if self.cards.is_empty() || queue == 0 {
@@ -2369,8 +2616,8 @@ impl World {
             let best = *counts[..no].iter().max().unwrap_or(&0);
             let mut tied = [0usize; VOTE_OPTIONS];
             let mut nt = 0;
-            for k in 0..no {
-                if counts[k] == best {
+            for (k, &c) in counts[..no].iter().enumerate() {
+                if c == best {
                     tied[nt] = k;
                     nt += 1;
                 }
@@ -2474,6 +2721,7 @@ impl World {
         }
         self.law = self.fixed_law();
         self.law_rounds_left = 0;
+        self.team_scores = [0; MAX_TEAMS];
         self.round = 0;
         self.deal_starting_cards();
         self.new_round();
@@ -2509,10 +2757,13 @@ impl World {
                     | (p.ability_charges as u32) << 20,
             );
             h.u32(p.score);
+            h.u32(p.team as u32);
+            h.f32s(&[p.respawn_timer]);
             for &c in &p.cards {
                 h.u32(c as u32);
             }
         }
+        h.u32s(&self.team_scores);
         // The rules (constant per match, so this mostly guards the initial-state check).
         let rules = self.ruleset.encode();
         for c in rules.chunks_exact(4) {
@@ -2530,8 +2781,7 @@ impl World {
                 h.u32s(&vs.options.map(|o| o as u32));
                 h.u32s(&vs.votes.map(|v| v as u32));
             }
-            RoundPhase::Ending { winner, .. } => h.u32(winner.map_or(255, |w| w as u32)),
-            RoundPhase::MatchOver { winner, .. } => h.u32(winner as u32),
+            RoundPhase::Ending { winner, .. } | RoundPhase::MatchOver { winner, .. } => h.u32(winner.code()),
             RoundPhase::Fighting => {}
         }
         for c in &self.career {
@@ -2600,6 +2850,7 @@ pub struct Snapshot {
     law: Option<Law>,
     law_rounds_left: u8,
     ruleset: Ruleset,
+    team_scores: [u32; MAX_TEAMS],
     rng: Pcg32,
     players: Vec<Player>,
     career: Vec<Career>,
@@ -2625,6 +2876,7 @@ impl Snapshot {
             law: None,
             law_rounds_left: 0,
             ruleset: Ruleset::default(),
+            team_scores: [0; MAX_TEAMS],
             rng: Pcg32::new(0, 0),
             players: Vec::new(),
             career: Vec::new(),
@@ -2672,6 +2924,7 @@ impl World {
         snap.law = self.law;
         snap.law_rounds_left = self.law_rounds_left;
         snap.ruleset = self.ruleset;
+        snap.team_scores = self.team_scores;
         snap.rng = self.rng;
         snap.players.truncate(self.players.len());
         for (i, p) in self.players.iter().enumerate() {
@@ -2705,6 +2958,7 @@ impl World {
         self.law = snap.law;
         self.law_rounds_left = snap.law_rounds_left;
         self.ruleset = snap.ruleset;
+        self.team_scores = snap.team_scores;
         self.rng = snap.rng;
         for (d, s) in self.players.iter_mut().zip(&snap.players) {
             d.copy_from(s);

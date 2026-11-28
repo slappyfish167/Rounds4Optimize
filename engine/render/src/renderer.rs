@@ -870,8 +870,12 @@ impl Renderer {
         let ending = matches!(world.phase, ss_sim::world::RoundPhase::Ending { .. });
         if ending && !self.last_ending {
             let focus = match world.phase {
-                ss_sim::world::RoundPhase::Ending { winner: Some(w), .. } => {
+                ss_sim::world::RoundPhase::Ending { winner: ss_sim::world::Winner::Player(w), .. } => {
                     world.players.get(w as usize).map_or(world.map.size * 0.5, |p| p.pos)
+                }
+                // A team: the first surviving member.
+                ss_sim::world::RoundPhase::Ending { winner: ss_sim::world::Winner::Team(t), .. } => {
+                    world.players.iter().find(|p| p.team == t && p.alive).map_or(world.map.size * 0.5, |p| p.pos)
                 }
                 _ => world.map.size * 0.5,
             };

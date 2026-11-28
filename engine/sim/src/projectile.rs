@@ -146,6 +146,8 @@ pub const fn meta_depth(m: u32) -> u8 {
 pub struct Target {
     pub pos: Vec2,
     pub owner: u8,
+    /// The owner's team (free-for-all: the owner itself).
+    pub team: u8,
     /// False for dead or intangible (dashing) targets.
     pub alive: bool,
     pub radius: f32,
@@ -197,6 +199,10 @@ pub struct StepWorld<'a> {
     pub archetypes: &'a [ProjectileArchetype],
     pub map: &'a Map,
     pub targets: &'a [Target],
+    /// Team of each bullet owner id (ids past the roster get a team of their own).
+    pub owner_team: [u8; MAX_OWNERS],
+    /// Friendly fire for bullets: teammates are hit (never homed on).
+    pub friendly_fire: bool,
     pub fields: &'a [Field],
     pub props: &'a [Rect],
     pub gravity: f32,
@@ -349,15 +355,27 @@ impl ProjectilePool {
     pub fn integrate(&mut self, w: &StepWorld) -> [u32; MAX_TARGETS] {
         let n = self.len();
         let targets = &w.targets[..w.targets.len().min(MAX_TARGETS)];
-        // Per owner: living enemy target indices, ascending. Built once per tick so
-        // the per-bullet loops need no `alive` / `owner` branches.
+        // Per owner: living enemy target indices, ascending (homing), and the targets
+        // its bullets can hit (enemies, plus teammates under friendly fire). Built once
+        // per tick so the per-bullet loops need no `alive` / `owner` / team branches.
+        // Free-for-all: every team is its owner, so both lists are "everyone else".
         let mut enemy_idx = [[0u8; MAX_TARGETS]; MAX_OWNERS];
         let mut enemy_n = [0u8; MAX_OWNERS];
+        let mut hit_idx = [[0u8; MAX_TARGETS]; MAX_OWNERS];
+        let mut hit_n = [0u8; MAX_OWNERS];
         for o in 0..MAX_OWNERS {
             for (ti, t) in targets.iter().enumerate() {
-                if t.alive && t.owner as usize != o {
+                if !t.alive || t.owner as usize == o {
+                    continue;
+                }
+                let enemy = t.team != w.owner_team[o];
+                if enemy {
                     enemy_idx[o][enemy_n[o] as usize] = ti as u8;
                     enemy_n[o] += 1;
+                }
+                if enemy || w.friendly_fire {
+                    hit_idx[o][hit_n[o] as usize] = ti as u8;
+                    hit_n[o] += 1;
                 }
             }
         }
@@ -367,8 +385,11 @@ impl ProjectilePool {
             targets,
             fields: w.fields,
             props: w.props,
+            owner_team: w.owner_team,
             enemy_idx,
             enemy_n,
+            hit_idx,
+            hit_n,
             gravity: w.gravity,
             bounds: w.map.size,
             tick: w.tick,
@@ -428,8 +449,11 @@ struct StepCtx<'a> {
     targets: &'a [Target],
     fields: &'a [Field],
     props: &'a [Rect],
+    owner_team: [u8; MAX_OWNERS],
     enemy_idx: [[u8; MAX_TARGETS]; MAX_OWNERS],
     enemy_n: [u8; MAX_OWNERS],
+    hit_idx: [[u8; MAX_TARGETS]; MAX_OWNERS],
+    hit_n: [u8; MAX_OWNERS],
     gravity: f32,
     bounds: Vec2,
     tick: u32,
@@ -481,6 +505,7 @@ fn step_slice(
         let owner = meta_owner(m);
         let o = owner as usize & (MAX_OWNERS - 1);
         let enemies = &ctx.enemy_idx[o][..ctx.enemy_n[o] as usize];
+        let hittable = &ctx.hit_idx[o][..ctx.hit_n[o] as usize];
         if a.homing > 0.0 && ((base + i) as u32).wrapping_add(ctx.tick).is_multiple_of(HOMING_PERIOD) {
             // Nearest living enemy by squared distance (no sqrt).
             let mut best = f32::INFINITY;
@@ -502,8 +527,10 @@ fn step_slice(
         }
 
         // Effect fields (rare; usually an empty slice).
+        let team = ctx.owner_team[o];
         for fl in ctx.fields {
-            if fl.owner == owner {
+            // Fields act on other teams' bullets (free-for-all: anyone else's).
+            if fl.owner == owner || ctx.owner_team[fl.owner as usize & (MAX_OWNERS - 1)] == team {
                 continue;
             }
             let d = fl.pos - p;
@@ -573,7 +600,7 @@ fn step_slice(
         // Target hits and threat counting, fused here so no spatial structure is needed.
         // First matching target (ascending index: players before deployables) consumes it.
         if f & flag::DEAD == 0 {
-            for &tiu in enemies {
+            for &tiu in hittable {
                 let ti = tiu as usize;
                 let t = &ctx.targets[ti];
                 let d = p - t.pos;
@@ -599,7 +626,17 @@ mod tests {
     use super::*;
 
     fn world<'a>(archs: &'a [ProjectileArchetype], map: &'a Map, targets: &'a [Target], fields: &'a [Field]) -> StepWorld<'a> {
-        StepWorld { archetypes: archs, map, targets, fields, props: &[], gravity: 38.0, tick: 0 }
+        StepWorld {
+            archetypes: archs,
+            map,
+            targets,
+            owner_team: core::array::from_fn(|o| o as u8),
+            friendly_fire: false,
+            fields,
+            props: &[],
+            gravity: 38.0,
+            tick: 0,
+        }
     }
 
     #[test]
@@ -689,8 +726,48 @@ mod tests {
         pool.spawn(&a, 0, 1, 0, Vec2::new(18.0, 12.0), Vec2::new(40.0, 0.0));
         // target 5 = a deployable owned by player 0
         let mut targets = [Target::default(); 6];
-        targets[5] = Target { pos: Vec2::new(18.4, 12.0), owner: 0, alive: true, radius: 0.4 };
+        targets[5] = Target { pos: Vec2::new(18.4, 12.0), owner: 0, team: 0, alive: true, radius: 0.4 };
         pool.integrate(&world(&archs, &map, &targets, &[]));
         assert_ne!(pool.flags[0] & (1 << (flag::HIT_SHIFT + 5)), 0);
+    }
+
+    /// Teams: homing steers at the nearest *enemy*, past a closer teammate; bullets
+    /// pass through teammates unless friendly fire is on.
+    #[test]
+    fn homing_and_hits_respect_teams() {
+        let map = Map::foundry();
+        let mut a = ProjectileArchetype::basic();
+        a.gravity = 0.0;
+        a.homing = 30.0;
+        let archs = [a.clone()];
+        // Owner 0 (team 0) at x=20 heading +x; teammate (owner 2, team 0) just above,
+        // enemy (owner 1, team 1) further away below.
+        let targets = [
+            Target { pos: Vec2::new(10.0, 2.0), owner: 0, team: 0, alive: true, radius: 0.5 },
+            Target { pos: Vec2::new(26.0, 6.0), owner: 1, team: 1, alive: true, radius: 0.5 },
+            Target { pos: Vec2::new(21.0, 12.6), owner: 2, team: 0, alive: true, radius: 0.5 },
+        ];
+        let mut sw = world(&archs, &map, &targets, &[]);
+        sw.owner_team = [0, 1, 0, 3, 4, 5, 6, 7];
+        let mut pool = ProjectilePool::with_capacity(1);
+        pool.spawn(&a, 0, 0, 0, Vec2::new(20.0, 12.0), Vec2::new(20.0, 0.0));
+        for _ in 0..4 {
+            pool.integrate(&sw);
+        }
+        assert!(pool.vel[0].y < 0.0, "steers down toward the enemy, not up at the teammate: {:?}", pool.vel[0]);
+        // A bullet straight through the teammate: no hit without friendly fire...
+        let mut pool = ProjectilePool::with_capacity(1);
+        let mut plain = a.clone();
+        plain.homing = 0.0;
+        let archs = [plain.clone()];
+        let sw = StepWorld { archetypes: &archs, ..sw };
+        pool.spawn(&plain, 0, 0, 0, Vec2::new(21.0, 11.9), Vec2::new(0.0, 30.0));
+        pool.integrate(&sw);
+        assert_eq!(pool.flags[0] & flag::HIT_MASK, 0, "passes through a teammate");
+        // ...and a hit with it.
+        let mut pool = ProjectilePool::with_capacity(1);
+        pool.spawn(&plain, 0, 0, 0, Vec2::new(21.0, 11.9), Vec2::new(0.0, 30.0));
+        pool.integrate(&StepWorld { friendly_fire: true, ..sw });
+        assert_ne!(pool.flags[0] & (1 << (flag::HIT_SHIFT + 2)), 0, "friendly fire hits the teammate");
     }
 }

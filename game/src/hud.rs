@@ -12,7 +12,7 @@ use ss_render::ui::{XInst, uik};
 use ss_sim::World;
 use ss_sim::cards::{Card, CardKind, Rarity};
 use ss_sim::laws::Law;
-use ss_sim::world::{PICK_REVEAL, RoundPhase, VOTE_REVEAL, VOTE_TIME};
+use ss_sim::world::{PICK_REVEAL, RoundPhase, VOTE_REVEAL, VOTE_TIME, Winner};
 
 /// Rolling frame statistics (CPU side).
 #[derive(Default)]
@@ -97,6 +97,29 @@ const NAMES: [&str; 4] = ["PINK", "CYAN", "LIME", "AMBER"];
 
 fn owner(i: usize) -> [f32; 4] {
     hex(Style::owners()[i & 3])
+}
+
+/// Team colours: the owner palette for teams 1-4 (so they follow the colourblind
+/// setting), then four more distinct hues.
+fn team_color(t: u8) -> [f32; 4] {
+    const MORE: [u32; 4] = [0xB07CFF, 0xFFFFFF, 0xFF7A3D, 0x3DFFA8];
+    let t = t as usize % ss_sim::ruleset::MAX_TEAMS;
+    if t < 4 { owner(t) } else { hex(MORE[t - 4]) }
+}
+
+/// "PINK" in free-for-all, "TEAM 2" with teams.
+fn winner_name(w: Winner) -> (String, [f32; 4]) {
+    match w {
+        Winner::Player(i) => (NAMES[i as usize & 3].to_string(), owner(i as usize)),
+        Winner::Team(t) => (format!("TEAM {}", t + 1), team_color(t)),
+        Winner::Draw => ("NOBODY".to_string(), [1.0; 4]),
+    }
+}
+
+/// `m:ss`.
+fn clock(ticks: u32) -> String {
+    let s = ticks.div_ceil(120);
+    format!("{}:{:02}", s / 60, s % 60)
 }
 
 fn parse_hex(s: &str) -> [f32; 4] {
@@ -317,30 +340,93 @@ pub fn build(
         }
         return;
     }
-    if opts.tags && matches!(world.phase, RoundPhase::Fighting | RoundPhase::Ending { .. }) {
+    let teams = world.ruleset.teams();
+    let fight = matches!(world.phase, RoundPhase::Fighting | RoundPhase::Ending { .. });
+    if (opts.tags || teams) && fight {
         for p in world.players.iter().filter(|p| p.alive) {
             let pos = p.prev.lerp(p.pos, alpha) + Vec2::new(0.0, 1.45);
             let sp = r.world_to_screen(world, pos);
+            if teams {
+                // Team marker over every player, always on in team modes.
+                r.extras.ui.push(XInst {
+                    a: [sp.x, sp.y - 6.0 * ui, 5.0 * u, 5.0 * u],
+                    b: team_color(p.team),
+                    c: [uik::MARKER, 1.0, 0.0, 0.0],
+                    d: [0.0; 4],
+                });
+            }
+            if !opts.tags {
+                continue;
+            }
             line.clear();
             let _ = write!(line, "P{}", p.index + 1);
+            if teams {
+                let _ = write!(line, " T{}", p.team + 1);
+            }
+            let col = if teams { team_color(p.team) } else { owner(p.index as usize) };
             let tw = TextBatch::width(line, ui);
             r.text.draw(sp.x - tw * 0.5 + ui, sp.y + ui, ui, [0.0, 0.0, 0.0, 0.7], line);
-            r.text.draw(sp.x - tw * 0.5, sp.y, ui, owner(p.index as usize), line);
+            r.text.draw(sp.x - tw * 0.5, sp.y, ui, col, line);
+        }
+        // Respawn countdowns at the spawn point.
+        for p in world.players.iter().filter(|p| !p.alive && p.respawn_timer > 0.0) {
+            let sp = r.world_to_screen(world, world.map.spawns[p.index as usize] + Vec2::new(0.0, 1.0));
+            line.clear();
+            let _ = write!(line, "P{} {:.0}", p.index + 1, p.respawn_timer.ceil());
+            let tw = TextBatch::width(line, ui);
+            r.text.draw(sp.x - tw * 0.5, sp.y, ui, team_color(p.team), line);
         }
     }
 
-    // Scores, round, active law.
+    // Scores, round, timer, active law.
     if world.players.len() >= 2 {
         line.clear();
+        let mode = world.ruleset.mode;
+        if mode != ss_sim::ruleset::Mode::Classic {
+            let _ = write!(line, "{}   ", mode.name().to_uppercase());
+        }
         let _ = write!(line, "ROUND {}   FIRST TO {}", world.round, world.ruleset.rounds_to_win);
         let rw = TextBatch::width(line, ui);
         r.text.draw(wf * 0.5 - rw * 0.5, 8.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], line);
-        let n = world.players.len();
-        for (i, p) in world.players.iter().enumerate() {
+        if teams {
+            // One score per team, in team colours ("TEAM 1" under each).
+            let n = world.ruleset.team_count as usize;
+            for t in 0..n {
+                let x = wf * 0.5 + (t as f32 - (n as f32 - 1.0) * 0.5) * 104.0 * ui;
+                line.clear();
+                let _ = write!(line, "{}", world.team_scores[t]);
+                let sw = TextBatch::width(line, ui * 2.0);
+                r.text.draw(x - sw * 0.5, 20.0 * ui, ui * 2.0, team_color(t as u8), line);
+                line.clear();
+                let alive = world.players.iter().filter(|p| p.team == t as u8 && p.alive).count();
+                let size = world.players.iter().filter(|p| p.team == t as u8).count();
+                let _ = write!(line, "TEAM {} {alive}/{size}", t + 1);
+                let lw = TextBatch::width(line, ui);
+                r.text.draw(x - lw * 0.5, 40.0 * ui, ui, team_color(t as u8), line);
+            }
+        } else {
+            let n = world.players.len();
+            for (i, p) in world.players.iter().enumerate() {
+                line.clear();
+                let _ = write!(line, "{}", p.score);
+                let x = wf * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * 64.0 * ui - 8.0 * ui;
+                r.text.draw(x, 20.0 * ui, ui * 2.0, owner(i), line);
+            }
+        }
+        // Round timer, then sudden death.
+        if let Some(left) = world.round_ticks_left()
+            && fight
+        {
             line.clear();
-            let _ = write!(line, "{}", p.score);
-            let x = wf * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * 64.0 * ui - 8.0 * ui;
-            r.text.draw(x, 20.0 * ui, ui * 2.0, owner(i), line);
+            let y = if teams { 52.0 * ui } else { 42.0 * ui };
+            if left > 0 {
+                let _ = write!(line, "{}", clock(left));
+                let urgent = left <= 10 * 120;
+                let col = if urgent { [1.0, 0.45, 0.35, 1.0] } else { [0.86, 0.9, 1.0, 1.0] };
+                centered(r, y, if urgent { ui * 2.0 } else { ui }, col, line);
+            } else if world.sudden_death_secs().is_some() {
+                centered(r, y, ui, [1.0, 0.35, 0.3, 1.0], "SUDDEN DEATH: THE RING CLOSES");
+            }
         }
     }
     if let Some(law) = world.law {
@@ -363,13 +449,28 @@ pub fn build(
         r.text.draw(wf - ow - 12.0 * ui, 10.0 * ui, ui, [1.0, 0.6, 0.2, 1.0], line);
     }
 
+    // Round-start banner: mode name and rules blurb (non-Classic modes).
+    if matches!(world.phase, RoundPhase::Fighting) && world.round_ticks < 200 && world.ruleset.mode != ss_sim::ruleset::Mode::Classic {
+        let a = (1.0 - world.round_ticks as f32 / 200.0).min(1.0) * 1.5;
+        let m = world.ruleset.mode;
+        centered(r, hf * 0.3, ui * 3.0, [1.0, 1.0, 1.0, a.min(1.0)], &m.name().to_uppercase());
+        centered(r, hf * 0.3 + 32.0 * ui, ui, [0.86, 0.9, 1.0, a.min(1.0)], &m.blurb().to_uppercase());
+    }
     match world.phase {
         RoundPhase::Ending { winner, .. } => {
             let (msg, col) = match winner {
-                Some(i) => (format!("{} TAKES THE ROUND", NAMES[i as usize & 3]), owner(i as usize)),
-                None => ("DRAW".to_string(), [1.0; 4]),
+                Winner::Draw => ("DRAW".to_string(), [1.0; 4]),
+                w => {
+                    let (name, col) = winner_name(w);
+                    (format!("{name} TAKES THE ROUND"), col)
+                }
             };
             centered(r, hf * 0.3, ui * 3.0, col, &msg);
+            // Timed out: say why.
+            if world.round_ticks_left() == Some(0) && world.ruleset.timeout_rule != ss_sim::ruleset::TimeoutRule::ForceRing {
+                let why = if winner == Winner::Draw { "TIME! NOBODY SCORES" } else { "TIME! MOST HP WINS" };
+                centered(r, hf * 0.3 + 32.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], why);
+            }
             menu.ease(None, dt);
         }
         RoundPhase::Picking(ps) => {
@@ -412,18 +513,22 @@ pub fn build(
             line.clear();
             let _ = write!(line, "{} PICKS A CARD", NAMES[picker & 3]);
             centered(r, 40.0 * ui, ui * 2.0, col, line);
-            if n == 4 {
-                centered(r, 62.0 * ui, ui, [1.0, 0.85, 0.4, 1.0], "UNDERDOG: 4 CHOICES");
+            if n > world.ruleset.offers as usize && ps.shared == 0 {
+                line.clear();
+                let _ = write!(line, "UNDERDOG: {n} CHOICES");
+                centered(r, 62.0 * ui, ui, [1.0, 0.85, 0.4, 1.0], line);
+            } else if ps.shared > 0 {
+                centered(r, 62.0 * ui, ui, [0.7, 0.85, 1.0, 1.0], "SHARED POOL: TAKEN CARDS ARE GONE");
             }
             centered(r, 72.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], "A/D or STICK choose    SPACE / CLICK / (A) take");
         }
         RoundPhase::Voting(vs) => {
             backdrop(r, 0.72);
             let t = (vs.ticks as f32 + alpha) / 120.0;
-            let n = vs.options.len();
+            let n = vs.n_options as usize;
             let reveal = vs.result.map(|_| (vs.result_ticks as f32 / VOTE_REVEAL as f32).clamp(0.0, 1.0)).unwrap_or(0.0);
             menu.ease(vs.result.or(Some(vs.cursors[0])), dt);
-            for (i, &o) in vs.options.iter().enumerate() {
+            for (i, &o) in vs.options[..n].iter().enumerate() {
                 let law = Law::ALL[o as usize];
                 let face = law_face(law);
                 let flip = ((t - 0.12 * i as f32) / 0.35).clamp(0.0, 1.0);
@@ -455,16 +560,25 @@ pub fn build(
         }
         RoundPhase::MatchOver { winner, .. } => {
             backdrop(r, 0.6);
-            let col = owner(winner as usize);
+            let (name, col) = winner_name(winner);
             line.clear();
-            let _ = write!(line, "{} WINS THE MATCH", NAMES[winner as usize & 3]);
+            let _ = write!(line, "{name} WINS THE MATCH");
             centered(r, hf * 0.36, ui * 3.0, col, line);
             line.clear();
-            for (i, p) in world.players.iter().enumerate() {
-                if i > 0 {
-                    line.push_str("  -  ");
+            if teams {
+                for t in 0..world.ruleset.team_count as usize {
+                    if t > 0 {
+                        line.push_str("  -  ");
+                    }
+                    let _ = write!(line, "{}", world.team_scores[t]);
                 }
-                let _ = write!(line, "{}", p.score);
+            } else {
+                for (i, p) in world.players.iter().enumerate() {
+                    if i > 0 {
+                        line.push_str("  -  ");
+                    }
+                    let _ = write!(line, "{}", p.score);
+                }
             }
             centered(r, hf * 0.36 + 34.0 * ui, ui * 2.0, [0.9, 0.92, 1.0, 1.0], line);
             menu.ease(None, dt);
