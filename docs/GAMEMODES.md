@@ -140,6 +140,7 @@ FFA last player standing. Unchanged behaviour when the ruleset is at defaults; t
 * Performance: rollback `save`/`load` and snapshot size must be re-measured with 16 players and 16 loadouts; the soak and snapshot-cost examples get a 16-player variant. The `max_projectiles` budget and the spatial hash stay as is; `MAX_TARGETS` becomes `MAX_PLAYERS + MAX_DEPLOYABLES`.
 * Netcode: packet size grows (inputs for 16 players, 8 bytes each); the "every unacked input, at most 64" packing must still fit a datagram. Re-check `max_prediction` stalls with 16 peers.
 * Voting/picking with many players: law votes stay simultaneous. Picks are sequential by default, which is slow with 8+ losers: with more than 4 pickers the default `draft_style` for large lobbies is simultaneous picking (each picker has their own offer set, resolved in index order). **Open**: confirm that default.
+* **Done (rollout step 2, branch `player-cap-16`):** `ss_sim::MAX_PLAYERS = 16`, Foundry has 16 spawns, short maps spread reused spawns, UDP 8 / Steam 16 lobby caps, mod ABI 2 (16-player world view, ABI 1 still served), 16-colour palettes, scrolling 16-slot local setup. 2-4 player matches are bit-identical to before (4-player golden recorded on the old build). Measurements are in NETCODE.md ("16 players"). Measured: with the sequential draft a 16-bot match spends about 2/3 of its time in pick screens (15 losers pick one after another), which supports the simultaneous-picks default above. The draft change itself belongs to the `Ruleset` / draft-style work.
 
 ## Mods
 

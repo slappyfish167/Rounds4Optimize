@@ -39,7 +39,7 @@ new WASM host is built, the projectile shader is recompiled with the new styles.
 id = "my_mod"              # [a-z0-9_], unique. Everything the mod defines is named "my_mod:..."
 name = "My Mod"
 version = "1.2.0"          # semver
-api = "^1.0"               # mod API requirement (current API: 1.0.0)
+api = "^1.0"               # mod API requirement (current API: 1.1.0)
 description = "..."        # optional
 authors = ["you"]          # optional
 load_after = ["other_mod"] # optional ordering hint (ignored if that mod is absent)
@@ -98,13 +98,19 @@ can make a silly build; it can't make the game lock up.
   name: "Twin Towers",
   size: (40.0, 22.5),                         // metres; 10..200 × 8..120
   rects: [ (0.0, 0.0, 40.0, 1.0), ... ],      // solid AABBs as (x0, y0, x1, y1), y up
-  spawns: [(5.5, 7.2), (34.5, 7.2)],          // at least 1; repeated cyclically up to 4 players
+  spawns: [(5.5, 7.2), (34.5, 7.2)],          // 1 to 16, in player order (player 1 starts at the first)
 )
 ```
 
-Validation: size range, at most 256 rects, no rect thinner than the collision minimum, every spawn inside the map and not inside a
-solid. Build the outer walls yourself (the example map's first four rects).
+Validation: size range, at most 256 rects, no rect thinner than the collision minimum, 1 to 16 spawns, every spawn inside the map and
+not inside a solid. Build the outer walls yourself (the example map's first four rects).
 Select with `--map <name prefix>`.
+
+**Spawns and big lobbies.** Matches have up to 16 players. Declare 16 spawns for a map that should host full lobbies (spread them out:
+players 1 and 2 are the duel, 1 to 4 the classic match, so put the best spots first). A map with fewer spawns still works: player `i`
+reuses spawn `i mod n` with a deterministic sideways offset (1.2 m steps, alternating right and left, skipping positions inside a solid),
+so nobody starts stacked on someone else. When a match has more players than the map declares spawns, the game prints a warning
+(`map "X" has 4 spawn points for 8 players: spawns are shared`) and shows it when the match starts. The built-in Foundry has 16.
 
 ## VFX (`vfx/*.ron`)
 
@@ -195,7 +201,7 @@ the engine decides.
 1. A card with `Script(name: "my_mod:sniper", param: 0.6)` triggers (e.g. on `Bounce`).
 2. The engine queues a `CallRecord` (no WASM runs inside the parallel sim phases).
 3. At the end of the trigger phase, each mod with pending calls gets **one** `ss_run` with a read-only `WorldView` (tick, players: pos,
-   vel, aim, hp, alive, score) and all its calls for the tick.
+   vel, aim, hp, alive, score; all 16 player slots) and all its calls for the tick.
 4. The module writes `Command`s; the engine validates and applies them through the same budgets as core cards. Commands that trigger
    more events can call scripts again, up to 4 rounds per tick and 1024 calls per tick.
 
@@ -254,16 +260,19 @@ cp target/wasm32-unknown-unknown/release/my_mod_script.wasm ../scripts/my_mod.wa
 
 The neon_pack script ([`script/src/lib.rs`](mods/examples/neon_pack/script/src/lib.rs)) is about 100 lines and builds to a 16 KB module.
 
-### Other languages: the raw ABI (version 1)
+### Other languages: the raw ABI (version 2)
 
 It's plain core WebAssembly, so C, Zig, AssemblyScript or hand-written WAT all work.
 
-* **Exports:** `memory`; `ss_api_version() -> i32` returning `1`; `ss_io() -> i32` returning the address of a 64 KB, 16-byte-aligned
+* **Exports:** `memory`; `ss_api_version() -> i32` returning `2`; `ss_io() -> i32` returning the address of a 64 KB, 16-byte-aligned
   buffer; `ss_run() -> i32` returning the number of commands written (negative = error).
 * **Imports (module `"stackshot"`), and nothing else:** `rng() -> i32` (deterministic, seeded per tick and mod) and
   `log(ptr, len)` (UTF-8 debug line, rate-limited). Any other import rejects the module.
-* **Buffer:** `WorldView` (224 bytes) at offset 0, then `n_calls` × `CallRecord` (48 bytes each). Write up to `max_commands` ×
-  `Command` (48 bytes each) at offset 32768. All records are little-endian `repr(C)`; layouts are in [`mod_api/src/lib.rs`](mod_api/src/lib.rs).
+* **Buffer:** `WorldView` (800 bytes: a 32-byte header, then 16 × 48-byte `PlayerView`) at offset 0, then `n_calls` × `CallRecord`
+  (48 bytes each). Write up to `max_commands` × `Command` (48 bytes each) at offset 32768. All records are little-endian `repr(C)`;
+  layouts are in [`mod_api/src/lib.rs`](mod_api/src/lib.rs). `n_players` says how many player slots are filled.
+* **ABI 1 modules keep working.** A module whose `ss_api_version` returns `1` gets the old 224-byte view (header + the first 4 players,
+  `n_players` at most 4) with its calls at offset 224, exactly as before. Rebuild against the current `ss_mod_api` to see players 5 to 16.
 * **Names** are compared as `name_hash` = FNV-1a 32-bit of the UTF-8 string (`0` maps to `1`).
 
 ### Sandbox and determinism
@@ -286,9 +295,10 @@ and modules importing anything else are rejected.
 
 ## API versioning
 
-* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.0.0`).
+* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.1.0`).
 * Additive changes (new commands, new card actions, new optional fields) bump the minor version. Old mods keep working.
-* Record layout or export changes bump the major version and `ss_api_version`.
+* Record layout or export changes bump `ss_api_version`. If the host still serves the old layout to old modules (as for ABI 1 → 2, the
+  16-player world view) it is a minor API bump; otherwise a major one.
 
 ### Why not the WIT component model?
 

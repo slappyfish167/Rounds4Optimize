@@ -79,7 +79,7 @@ The source of truth is `engine/platform/src/achievements.rs`; a test checks the 
 ## Command line
 
 ```sh
-stackshot --steam-host 2          # lobby for 2 (2..4); the invite overlay opens; practice until friends join
+stackshot --steam-host 2          # lobby for 2 (2..16); the invite overlay opens; practice until friends join
 stackshot --steam-join <lobby id> # or let Steam pass +connect_lobby <id>
 stackshot --workshop-upload mods/my_mod --change-note "New cards"
 stackshot --no-steam              # offline even in a Steam build
@@ -97,7 +97,8 @@ Verified in this environment (Linux, no Steam client):
 - `tools/steam/package.sh` produced a working `dist/linux` (stripped binary, redistributable, `$ORIGIN` rpath, mods found next to the
   executable from another working directory). `app_build.sh` writes a valid-looking `app_build` VDF.
 - Unit tests:
-  - the lobby flow over an in-memory lobby: 2 and 4 players get the same roster; mod mismatch is refused and points at Workshop items;
+  - the lobby flow over an in-memory lobby: 2, 4 and 16 players get the same roster; 17 players (or a lobby advertising an impossible
+    roster) is refused; mod mismatch is refused and points at Workshop items;
     initial-state mismatch is refused;
   - the achievement tracker: a bot match counts and unlocks; mispredicted frames never commit; totals add to saved stats; max-type stats
     keep the best value;

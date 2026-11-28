@@ -45,9 +45,10 @@ Everything is original: the shapes, faces, palette and names are ours; the refer
 Requires a Rust toolchain (stable, 1.85+) and a Vulkan, Metal or DX12 capable GPU.
 
 ```sh
-cargo run --release                         # main menu: quick match, local 2-4 players, online, settings, mods
+cargo run --release                         # main menu: quick match, local 2-16 players, online, settings, mods
 cargo run --release -- --play               # skip the menu: keyboard + mouse vs bot
 cargo run --release -- --play --players 4   # 4 players (you + 3 bots); controllers are assigned in the menu
+cargo run --release -- --bots --players 16  # a 16-bot free-for-all
 cargo run --release --features tracy        # with Tracy profiler zones (connect Tracy 0.15)
 cargo run --release -- --mute               # no audio device
 cargo run --release -- --shot m.png --screen settings   # headless: render a menu screen
@@ -136,14 +137,15 @@ All screenshots are headless llvmpipe renders (`--shot --screen ...`); no contro
   The device side is `cpal` behind the default `device` feature. The mixer runs on the audio thread, takes commands through a bounded
   channel and never allocates. Volumes are Master / Effects / Menus.
 - **Front end** (`game/src/frontend.rs`): main menu over a live attract match (bots; restarted when it gets busy); quick match;
-  **local match** (2-4 slots, each keyboard+mouse, a gamepad or a bot, map, first-to rounds; `Start` on a pad joins); **online**:
+  **local match** (2-16 slots in a scrolling list, each keyboard+mouse, a gamepad or a bot, a PLAYERS stepper that fills slots with
+  bots, map, first-to rounds; `Start` on a pad joins); **online** (2-8 players over LAN/UDP, 2-16 in a Steam lobby):
   LAN/UDP host (shows the LAN address) and join (address field), Steam lobby host / join by id (Steam builds), netcode demo;
   **settings** (audio, video, accessibility, controls); **mods** (loaded mods, problems, hash, reload); **pause menu** (offline
   matches pause; online matches keep running). `--host` / `--join` now run their lobby inside the window (non-blocking), the same
   path the menu uses. The command line still starts matches directly.
 - **Input and local multiplayer** (`game/src/input.rs`): gilrs gamepads with deadzones, aim memory, **controller aim assist**
   (bends aim toward an enemy within ~14 degrees, adjustable), and **rumble** on damage and death. Any mix of keyboard, pads and bots
-  plays local 2-4 player matches.
+  plays local matches of 2 to 16 players (one human per input device, the rest bots).
 - **Accessibility** (saved in `settings.ron` in the user config dir): separate **screen shake** and **flashes/pulses** sliders
   (`Vfx::set_comfort`: shake, punch, hit-stop, chromatic pulses, distortion, light flashes, damage white-flash), a
   **colourblind-safe owner palette** (Okabe-Ito based, differing in lightness as well as hue; recolours bullets, particles, players
@@ -308,7 +310,7 @@ Full details: [`NETCODE.md`](NETCODE.md).
 ### What's in
 - **Snapshots:** `World::save` / `World::load`, allocation-free after warm-up; 0.25 ms to save 50,000 bullets.
 - **Rollback session** (`ss_net`): input delay, prediction, batched rollback, stall at the prediction limit, redundant input resend (no
-  retransmit logic), RTT and frame-advantage pacing, 2 to 4 players, plain UDP.
+  retransmit logic), RTT and frame-advantage pacing, 2 to 8 players over plain UDP, up to 16 over the Steam relay (see NETCODE.md).
 - **Desync detector:** state checksum every 30 frames, compared only once inputs are confirmed; both peers report the frame and checksums.
 - **Lobby:** `--host` / `--join` refuse a different **mod set**, sim version or **initial state** with a readable reason.
 - **VFX dedupe during rollback:** visual event ids are stable across re-simulation, so replayed ticks don't double effects.

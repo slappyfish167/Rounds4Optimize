@@ -1,10 +1,10 @@
 # Netcode
 
-Rollback netcode for 2 to 4 players on the deterministic sim. Crate: `engine/net` (`ss_net`). No external netcode dependency: the
+Rollback netcode for 2 to 16 players on the deterministic sim (plain UDP: 2 to 8; Steam relay: 2 to 16; see "16 players"). Crate: `engine/net` (`ss_net`). No external netcode dependency: the
 sim already guarantees identical results for identical inputs, so the layer is small.
 
 ```sh
-stackshot --host [PORT] [--players N]     # default port 7777, N = 2..4
+stackshot --host [PORT] [--players N]     # default port 7777, N = 2..8 (Steam lobbies: up to 16)
 stackshot --join HOST:PORT
 stackshot --net-sim 80,30,8               # bot opponent in this process over a simulated link: latency ms, jitter ms, loss %
 stackshot --net-delay 3                   # input delay in 120 Hz ticks (host's value is used by everyone)
@@ -12,8 +12,8 @@ stackshot --net-delay 3                   # input delay in 120 Hz ticks (host's 
 
 The menu's **Online** screen does the same (host with a port and player count, join with an address field). `--host` and
 `--join` open the window right away and run the lobby inside it: the lobby screen shows joins, refusals and the host's LAN
-address, and `Esc` cancels. Plain UDP, peer to peer. Clients must be able to reach the host's port (LAN, VPN, or a forwarded port) and each other for 3 to 4
-players. **On Steam** (`--steam-host`, invites) the same session runs over Steam Datagram Relay instead: NAT traversal and relayed routes,
+address, and `Esc` cancels. Plain UDP, peer to peer. Clients must be able to reach the host's port (LAN, VPN, or a forwarded port) and each other for 3 or
+more players (a full mesh), which is why plain UDP stops at 8. **On Steam** (`--steam-host`, invites) the same session runs over Steam Datagram Relay instead: NAT traversal and relayed routes,
 no port forwarding (see STEAM.md).
 
 ## How a match works
@@ -25,7 +25,10 @@ no port forwarding (see STEAM.md).
    acknowledges it.
 2. **Inputs.** Each peer simulates frame `f` and sends its input for frame `f + delay`. Frame `f` = the step from tick `f` to `f + 1`, so
    `world.tick == session.frame()`. A `PlayerInput` is 8 bytes. Each packet carries every input the peer has not acknowledged (at most
-   64), so packet loss and reordering need no retransmit logic. A packet is about 100 bytes.
+   64), so packet loss and reordering need no retransmit logic. A packet carries only its sender's inputs, so its size does not depend
+   on the player count: typically 100 to 250 bytes, at most 589 (64 inputs + 4 checksums, `wire::FULL_PACKET_BYTES`, checked at
+   compile time against the 1200-byte budget). What grows with the lobby is the fan-out: each peer sends one packet per remote peer per
+   sent tick, so 15 per tick at 16 players.
 3. **Prediction.** An unconfirmed remote input is predicted as that player's last confirmed input. The sim never waits for the network
    unless a peer is more than `max_prediction` (24 ticks = 200 ms) behind; then it **stalls** until inputs arrive.
 4. **Rollback.** When a real input differs from what was simulated, the session loads the snapshot of that frame and re-simulates to the
