@@ -24,6 +24,7 @@ use crate::projectile::{
     Field, FieldKind, MAX_SPEED, MAX_TARGETS, ProjectileArchetype, ProjectilePool, StepWorld, Target, flag, meta_arch, meta_depth,
     meta_owner, pack_meta,
 };
+use crate::ruleset::{DraftStyle, LawMode, Ruleset, StartAbility};
 use crate::spatial::SpatialHash;
 
 /// Hard limits. Data-driven later (budgets.ron), see ARCHITECTURE.md §3.
@@ -103,12 +104,10 @@ impl TickStats {
 
 pub const MAX_OFFERS: usize = 4;
 pub const PICK_LOCKOUT: u32 = 40;
-pub const PICK_TIMEOUT: u32 = 20 * 120;
 pub const PICK_REVEAL: u32 = 60;
 pub const VOTE_OPTIONS: usize = 3;
 pub const VOTE_TIME: u32 = 10 * 120;
 pub const VOTE_REVEAL: u32 = 150;
-pub const ROUNDS_TO_WIN: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PickState {
@@ -121,14 +120,17 @@ pub struct PickState {
     pub ticks: u32,
     pub chosen: Option<u8>,
     pub chosen_ticks: u32,
+    /// Shared-pool draft: pool size dealt when the shared set runs out (0 = own offers).
+    pub shared: u8,
     prev_move: i8,
     prev_buttons: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoteState {
-    /// Indices into `Law::ALL`.
+    /// Indices into `Law::ALL` (the first `n_options` are used).
     pub options: [u8; VOTE_OPTIONS],
+    pub n_options: u8,
     /// Per player: chosen option (u8::MAX = not yet).
     pub votes: [u8; 4],
     pub cursors: [u8; 4],
@@ -151,7 +153,7 @@ pub enum RoundPhase {
     Picking(PickState),
     /// Everyone votes on the next Arena Law.
     Voting(VoteState),
-    /// Someone reached `ROUNDS_TO_WIN`.
+    /// Someone reached `ruleset.rounds_to_win`.
     MatchOver {
         timer_ticks: u32,
         winner: u8,
@@ -165,11 +167,21 @@ pub struct SimConfig {
     pub stress: Option<StressConfig>,
     pub cards: CardPool,
     pub map: Map,
+    /// Match rules (validated by `World::new`).
+    pub ruleset: Ruleset,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self { seed: 0x5eed, players: 2, budgets: Budgets::default(), stress: None, cards: CardPool::builtin(), map: Map::foundry() }
+        Self {
+            seed: 0x5eed,
+            players: 2,
+            budgets: Budgets::default(),
+            stress: None,
+            cards: CardPool::builtin(),
+            map: Map::foundry(),
+            ruleset: Ruleset::default(),
+        }
     }
 }
 
@@ -213,6 +225,12 @@ pub const EFFECT_SOURCE: u32 = u32::MAX - 1;
 const STRESS_OWNERS: [u8; 2] = [2, 3];
 const BASE_HP: f32 = 100.0;
 const NO_PLAYER: u8 = u8::MAX;
+
+/// A ruleset percentage as a multiplier.
+#[inline]
+fn pct(v: u16) -> f32 {
+    v as f32 / 100.0
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Dmg {
@@ -282,7 +300,8 @@ pub struct World {
     pub disabled: Vec<Option<(usize, f32)>>,
     pub law: Option<Law>,
     pub law_rounds_left: u8,
-    pub rounds_to_win: u32,
+    /// The match rules. Constant during a match, but still snapshotted and checksummed.
+    pub ruleset: Ruleset,
     pub deployables: Vec<Deployable>,
     pub fields: Vec<Field>,
     pub fuses: Vec<Fuse>,
@@ -349,7 +368,7 @@ impl World {
             disabled: vec![None; np],
             law: None,
             law_rounds_left: 0,
-            rounds_to_win: ROUNDS_TO_WIN,
+            ruleset: cfg.ruleset.validated(),
             deployables: Vec::with_capacity(MAX_DEPLOYABLES),
             fields: Vec::with_capacity(MAX_FIELDS),
             fuses: Vec::with_capacity(MAX_FUSES),
@@ -368,16 +387,59 @@ impl World {
             base_tuning: MoveTuning::default(),
             base_arch: ProjectileArchetype::basic(),
         };
+        w.law = w.fixed_law();
         for i in 0..np {
             let l = w.compile_loadout(i);
             w.loadouts.push(l);
             w.apply_loadout(i);
+        }
+        w.deal_starting_cards();
+        for i in 0..np {
             let p = &mut w.players[i];
             p.hp = p.max_hp;
             p.ammo = p.gun.ammo_max;
         }
+        if w.law == Some(Law::VolatileMap) {
+            w.spawn_props();
+            w.rebuild_prop_rects();
+        }
         w.touch_loadouts();
         w
+    }
+
+    /// The law active for the whole match (`LawMode::Fixed`), if any.
+    fn fixed_law(&self) -> Option<Law> {
+        match self.ruleset.law_mode {
+            LawMode::Fixed(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    /// `starting_ability` / `starting_cards`: seeded random cards at match start.
+    /// Draws nothing (and so leaves the RNG untouched) at the defaults.
+    fn deal_starting_cards(&mut self) {
+        let rs = self.ruleset;
+        if self.cards.is_empty() || (rs.starting_cards == 0 && rs.starting_ability == StartAbility::None) {
+            return;
+        }
+        for i in 0..self.players.len() {
+            self.recompile(i); // eligibility depends on the current (possibly just cleared) stack
+            if rs.starting_ability == StartAbility::Random {
+                let mut pick = [u16::MAX; 1];
+                if self.roll_offers(&mut pick, 1, None, true, 100) == 1 {
+                    self.players[i].cards.push(pick[0]);
+                    self.recompile(i);
+                }
+            }
+            for _ in 0..rs.starting_cards {
+                let mut pick = [u16::MAX; 1];
+                let ability = self.loadouts[i].ability;
+                if self.roll_offers(&mut pick, 1, ability, false, rs.rarity_bias_pct) == 1 {
+                    self.players[i].cards.push(pick[0]);
+                    self.recompile(i);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -387,7 +449,8 @@ impl World {
 
     /// Gravity under the active law.
     pub fn effective_gravity(&self) -> f32 {
-        self.gravity * LawMods::for_player(self.law, false, false).gravity
+        let g = self.gravity * LawMods::for_player(self.law, false, false).gravity;
+        if self.ruleset.gravity_pct == 100 { g } else { g * pct(self.ruleset.gravity_pct) }
     }
 
     /// Ring radius right now (Closing Ring law), if any.
@@ -492,7 +555,7 @@ impl World {
                 targets: &self.targets,
                 fields: &self.fields,
                 props: &self.prop_rects,
-                gravity: self.gravity * LawMods::for_player(self.law, false, false).gravity,
+                gravity: self.effective_gravity(),
                 tick: tick as u32,
             };
             self.threats = self.projectiles.integrate(&sw);
@@ -1863,8 +1926,31 @@ impl World {
         let leaders = self.players.iter().filter(|q| q.score == max_score).count();
         let leader = max_score > 0 && leaders == 1 && p.score == max_score;
         let trailing = p.score < max_score;
-        let law = LawMods::for_player(self.law, leader, trailing);
-        Loadout::compile(&cards, &self.base_gun, &self.base_tuning, BASE_HP, &self.base_arch, &law)
+        let mut law = LawMods::for_player(self.law, leader, trailing);
+        // Ruleset tuning and handicaps stack on the law (skipped at 100% so the
+        // defaults are bit-identical to having no ruleset).
+        let rs = &self.ruleset;
+        let gap = rs.underdog_gap as u32;
+        let underdog = gap > 0 && max_score >= p.score + gap;
+        let scale = |v: &mut f32, pc: u16| {
+            if pc != 100 {
+                *v *= pct(pc);
+            }
+        };
+        scale(&mut law.max_hp, rs.max_hp_pct);
+        if underdog {
+            scale(&mut law.max_hp, rs.underdog_hp_pct);
+        }
+        if leader {
+            scale(&mut law.max_hp, rs.leader_hp_pct);
+        }
+        scale(&mut law.move_speed, rs.move_speed_pct);
+        scale(&mut law.bullet_speed, rs.bullet_speed_pct);
+        scale(&mut law.reload_time, rs.reload_pct);
+        scale(&mut law.cooldowns, rs.cooldown_pct);
+        let mut l = Loadout::compile(&cards, &self.base_gun, &self.base_tuning, BASE_HP, &self.base_arch, &law);
+        scale(&mut l.arch.damage, rs.damage_pct);
+        l
     }
 
     fn apply_loadout(&mut self, i: usize) {
@@ -1913,8 +1999,9 @@ impl World {
         self.cards = pool;
         // Offers shown in a pick screen may point at old indices: restart that pick.
         if let RoundPhase::Picking(ps) = self.phase {
-            let queue = ps.queue | (1 << ps.picker);
-            self.start_pick(queue);
+            let queue = ps.queue as u32 | (1 << ps.picker);
+            let shared = (ps.shared > 0).then_some(([u16::MAX; MAX_OFFERS], ps.shared as usize));
+            self.start_pick(ps.picker as usize, queue, shared);
         }
         for i in 0..self.players.len() {
             self.recompile(i);
@@ -1938,7 +2025,7 @@ impl World {
                 let alive = self.players.iter().filter(|p| p.alive).count();
                 if alive <= 1 {
                     let winner = self.players.iter().find(|p| p.alive).map(|p| p.index);
-                    self.phase = RoundPhase::Ending { timer_ticks: 240, winner };
+                    self.phase = RoundPhase::Ending { timer_ticks: self.ruleset.ending_ticks as u32, winner };
                 }
             }
             RoundPhase::Ending { timer_ticks, winner } => {
@@ -1950,7 +2037,7 @@ impl World {
                     self.players[w as usize].score += 1;
                     self.career[w as usize].rounds_won += 1;
                 }
-                // A law lasts for two completed rounds.
+                // A voted law lasts `law_duration_rounds` completed rounds.
                 if self.law_rounds_left > 0 {
                     self.law_rounds_left -= 1;
                     if self.law_rounds_left == 0 {
@@ -1958,7 +2045,7 @@ impl World {
                     }
                 }
                 if let Some(w) = winner
-                    && self.players[w as usize].score >= self.rounds_to_win
+                    && self.players[w as usize].score >= self.ruleset.rounds_to_win as u32
                 {
                     let c = &mut self.career[w as usize];
                     c.matches_won += 1;
@@ -1982,35 +2069,76 @@ impl World {
         self.deferred.clear();
     }
 
-    fn begin_drafts(&mut self, winner: Option<u8>) {
-        self.clear_arena();
-        let mut queue = 0u8;
+    /// Who drafts after a round (`draft_style`), as a bitmask, and who goes first.
+    fn draft_queue(&self, winner: Option<u8>) -> (u32, Option<usize>) {
+        let rs = &self.ruleset;
+        let capped = |p: &Player| rs.card_cap > 0 && p.cards.len() >= rs.card_cap as usize;
+        let lowest = self.players.iter().map(|p| p.score).min().unwrap_or(0);
+        let highest = self.players.iter().map(|p| p.score).max().unwrap_or(0);
+        let mut queue = 0u32;
         for p in &self.players {
-            if Some(p.index) != winner {
+            let lost = Some(p.index) != winner;
+            let wants = match rs.draft_style {
+                DraftStyle::LosersPick | DraftStyle::SharedPool => lost,
+                DraftStyle::EveryonePicks | DraftStyle::WinnerPicksFirst => true,
+                // Nobody trails when every score is equal: then the round's losers pick.
+                DraftStyle::TeamPick => {
+                    if lowest < highest {
+                        p.score == lowest
+                    } else {
+                        lost
+                    }
+                }
+            };
+            if wants && !capped(p) {
                 queue |= 1 << p.index;
             }
         }
-        if self.cards.is_empty() || queue == 0 {
-            self.after_picks();
-        } else {
-            self.start_pick(queue);
-        }
+        let first = match (rs.draft_style, winner) {
+            (DraftStyle::WinnerPicksFirst, Some(w)) if queue & (1 << w) != 0 => Some(w as usize),
+            _ => None,
+        };
+        (queue, first)
     }
 
-    fn start_pick(&mut self, queue: u8) {
-        let picker = queue.trailing_zeros() as usize;
-        let queue = queue & !(1 << picker);
-        let max_score = self.players.iter().map(|p| p.score).max().unwrap_or(0);
-        // Underdog: trailing by 2+ rounds sees 4 cards instead of 3.
-        let n = if max_score >= self.players[picker].score + 2 { 4 } else { 3 };
-        let ability = self.loadouts[picker].ability;
-        let mut offers = [u16::MAX; MAX_OFFERS];
+    fn begin_drafts(&mut self, winner: Option<u8>) {
+        self.clear_arena();
+        let (queue, first) = self.draft_queue(winner);
+        if self.cards.is_empty() || queue == 0 {
+            self.after_picks();
+            return;
+        }
+        let picker = first.unwrap_or(queue.trailing_zeros() as usize);
+        // Shared pool: one set big enough that the last picker still has a choice.
+        let pool = (self.ruleset.draft_style == DraftStyle::SharedPool)
+            .then(|| (self.ruleset.offers as usize + queue.count_ones() as usize - 1).min(MAX_OFFERS));
+        self.start_pick(picker, queue, pool.map(|n| ([u16::MAX; MAX_OFFERS], n)));
+    }
+
+    /// Weight of card `i` in a draw (`rarity_bias_pct` scales rare cards; integer
+    /// math, so the default 100 reproduces the plain rarity weights exactly).
+    fn card_weight(&self, i: u16, bias: u16) -> u32 {
+        let r = self.cards.cards[i as usize].rarity;
+        let w = r.weight();
+        if bias != 100 && r >= crate::cards::Rarity::Rare { w * bias as u32 / 100 } else { w }
+    }
+
+    /// Weighted draw of up to `n` distinct eligible cards into `out` (which must be
+    /// filled with `u16::MAX`). `abilities_only` restricts it to base-ability cards.
+    /// Returns how many were drawn.
+    fn roll_offers(&mut self, out: &mut [u16], n: usize, ability: Option<AbilityKind>, abilities_only: bool, bias: u16) -> usize {
+        // TODO(card_filter): `banned_cards` (the card session's `CardFilter`) joins this check.
+        let ok = |w: &Self, i: u16, taken: &[u16]| {
+            w.cards.eligible(i, ability)
+                && !taken.contains(&i)
+                && (!abilities_only || matches!(w.cards.cards[i as usize].kind, crate::cards::CardKind::BaseAbility(_)))
+        };
         let mut count = 0usize;
-        for _ in 0..n {
+        for _ in 0..n.min(out.len()) {
             let mut total = 0u32;
             for i in 0..self.cards.len() as u16 {
-                if self.cards.eligible(i, ability) && !offers[..count].contains(&i) {
-                    total += self.cards.cards[i as usize].rarity.weight();
+                if ok(self, i, &out[..count]) {
+                    total += self.card_weight(i, bias);
                 }
             }
             if total == 0 {
@@ -2018,21 +2146,52 @@ impl World {
             }
             let mut r = self.rng.next_u32() % total;
             for i in 0..self.cards.len() as u16 {
-                if !self.cards.eligible(i, ability) || offers[..count].contains(&i) {
+                if !ok(self, i, &out[..count]) {
                     continue;
                 }
-                let w = self.cards.cards[i as usize].rarity.weight();
+                let w = self.card_weight(i, bias);
                 if r < w {
-                    offers[count] = i;
+                    out[count] = i;
                     count += 1;
                     break;
                 }
                 r -= w;
             }
         }
+        count
+    }
+
+    /// Start `picker`'s pick; `queue` (bitmask) still includes them. `shared` is the
+    /// remaining shared-pool offers and the pool size to deal when it is empty.
+    fn start_pick(&mut self, picker: usize, queue: u32, shared: Option<([u16; MAX_OFFERS], usize)>) {
+        let queue = queue & !(1 << picker);
+        let rs = self.ruleset;
+        let ability = self.loadouts[picker].ability;
+        let mut offers = [u16::MAX; MAX_OFFERS];
+        let mut count = 0usize;
+        let mut pool_size = 0usize;
+        if let Some((left, size)) = shared {
+            pool_size = size;
+            for &o in left.iter().filter(|&&o| o != u16::MAX) {
+                if self.cards.eligible(o, ability) {
+                    offers[count] = o;
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                count = self.roll_offers(&mut offers, size, ability, false, rs.rarity_bias_pct);
+            }
+        } else {
+            let max_score = self.players.iter().map(|p| p.score).max().unwrap_or(0);
+            // Underdog: trailing by `underdog_gap`+ rounds sees extra cards.
+            let gap = rs.underdog_gap as u32;
+            let underdog = gap > 0 && max_score >= self.players[picker].score + gap;
+            let n = rs.offers as usize + if underdog { rs.underdog_extra_offers as usize } else { 0 };
+            count = self.roll_offers(&mut offers, n.min(MAX_OFFERS), ability, false, rs.rarity_bias_pct);
+        }
         if count == 0 {
             if queue != 0 {
-                self.start_pick(queue)
+                self.start_pick(queue.trailing_zeros() as usize, queue, shared.map(|_| ([u16::MAX; MAX_OFFERS], pool_size)))
             } else {
                 self.after_picks()
             }
@@ -2041,13 +2200,14 @@ impl World {
         let prev_buttons = 0xFF; // swallow held buttons from the fight
         self.phase = RoundPhase::Picking(PickState {
             picker: picker as u8,
-            queue,
+            queue: queue as _,
             offers,
             n_offers: count as u8,
             cursor: 0,
             ticks: 0,
             chosen: None,
             chosen_ticks: 0,
+            shared: pool_size as u8,
             prev_move: 0,
             prev_buttons,
         });
@@ -2064,8 +2224,20 @@ impl World {
                 let cr = &mut self.career[picker];
                 cr.cards_picked += 1;
                 cr.peak_cards = cr.peak_cards.max(held);
-                if ps.queue != 0 {
-                    self.start_pick(ps.queue);
+                let queue = ps.queue as u32;
+                if queue != 0 {
+                    let shared = (ps.shared > 0).then(|| {
+                        let mut left = [u16::MAX; MAX_OFFERS];
+                        let mut k = 0;
+                        for (j, &o) in ps.offers[..ps.n_offers as usize].iter().enumerate() {
+                            if j != c as usize {
+                                left[k] = o;
+                                k += 1;
+                            }
+                        }
+                        (left, ps.shared as usize)
+                    });
+                    self.start_pick(queue.trailing_zeros() as usize, queue, shared);
                 } else {
                     self.after_picks();
                 }
@@ -2079,7 +2251,8 @@ impl World {
                 ps.cursor = (ps.cursor as i32 + mv as i32).rem_euclid(n) as u8;
             }
             let pressed = input.buttons & !ps.prev_buttons;
-            if (pressed & (button::FIRE | button::JUMP) != 0 && ps.ticks >= PICK_LOCKOUT) || ps.ticks >= PICK_TIMEOUT {
+            let timeout = self.ruleset.pick_time_secs as u32 * 120;
+            if (pressed & (button::FIRE | button::JUMP) != 0 && ps.ticks >= PICK_LOCKOUT) || ps.ticks >= timeout {
                 ps.chosen = Some(ps.cursor);
                 self.visuals.push(self.tick, VisualKind::Deploy, ps.picker, Vec2::ZERO, Vec2::ZERO, 0.0);
             }
@@ -2089,28 +2262,56 @@ impl World {
         self.phase = RoundPhase::Picking(ps);
     }
 
+    /// Laws allowed for a vote or random draw, minus the active one. The active
+    /// law is swapped out of the ascending list (the order the draw depends on).
+    fn law_pool(&self, pool: &mut [u8; 8]) -> usize {
+        let mut n = 0;
+        for k in 0..Law::ALL.len() {
+            if self.ruleset.allowed_laws & (1 << k) != 0 {
+                pool[n] = k as u8;
+                n += 1;
+            }
+        }
+        if let Some(cur) = self.law
+            && let Some(k) = pool[..n].iter().position(|&x| x == cur.index())
+        {
+            pool.swap(k, n - 1);
+            n -= 1;
+        }
+        n
+    }
+
     fn after_picks(&mut self) {
-        let match_point = self.players.iter().any(|p| p.score + 1 == self.rounds_to_win);
-        if self.round.is_multiple_of(2) || match_point {
-            self.start_vote();
-        } else {
-            self.new_round();
+        let rs = self.ruleset;
+        let match_point = self.players.iter().any(|p| p.score + 1 == rs.rounds_to_win as u32);
+        let due = self.round.is_multiple_of(rs.law_interval_rounds.max(1) as u32) || match_point;
+        match rs.law_mode {
+            LawMode::Vote if due => self.start_vote(),
+            LawMode::Random if due => {
+                let mut pool = [0u8; 8];
+                let n = self.law_pool(&mut pool);
+                if n > 0 {
+                    let k = (self.rng.next_u32() as usize) % n;
+                    self.law = Some(Law::ALL[pool[k] as usize]);
+                    self.law_rounds_left = rs.law_duration_rounds;
+                }
+                self.new_round();
+            }
+            _ => self.new_round(),
         }
     }
 
     fn start_vote(&mut self) {
         let mut options = [0u8; VOTE_OPTIONS];
-        let mut pool: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-        let mut n = Law::ALL.len();
+        let mut pool = [0u8; 8];
         // Don't re-offer the law that is still active.
-        if let Some(cur) = self.law {
-            let ci = cur.index();
-            if let Some(k) = pool[..n].iter().position(|&x| x == ci) {
-                pool.swap(k, n - 1);
-                n -= 1;
-            }
+        let mut n = self.law_pool(&mut pool);
+        if n == 0 {
+            self.new_round();
+            return;
         }
-        for o in options.iter_mut() {
+        let n_options = n.min(VOTE_OPTIONS);
+        for o in options.iter_mut().take(n_options) {
             let k = (self.rng.next_u32() as usize) % n;
             *o = pool[k];
             pool.swap(k, n - 1);
@@ -2118,6 +2319,7 @@ impl World {
         }
         self.phase = RoundPhase::Voting(VoteState {
             options,
+            n_options: n_options as u8,
             votes: [u8::MAX; 4],
             cursors: [0; 4],
             ticks: 0,
@@ -2139,13 +2341,14 @@ impl World {
             self.phase = RoundPhase::Voting(vs);
             return;
         }
-        let np = self.players.len().min(4);
+        let np = self.players.len().min(vs.votes.len());
+        let no = vs.n_options.max(1) as usize;
         for i in 0..np {
             let input = inputs.get(i).copied().unwrap_or_default();
             if vs.votes[i] == u8::MAX {
                 let mv = input.move_x.clamp(-1, 1);
                 if mv != 0 && mv != vs.prev_move[i] {
-                    vs.cursors[i] = (vs.cursors[i] as i32 + mv as i32).rem_euclid(VOTE_OPTIONS as i32) as u8;
+                    vs.cursors[i] = (vs.cursors[i] as i32 + mv as i32).rem_euclid(no as i32) as u8;
                 }
                 let pressed = input.buttons & !vs.prev_buttons[i];
                 if pressed & (button::FIRE | button::JUMP) != 0 && vs.ticks >= PICK_LOCKOUT {
@@ -2159,12 +2362,20 @@ impl World {
         if all || vs.ticks >= VOTE_TIME {
             let mut counts = [0u32; VOTE_OPTIONS];
             for &v in &vs.votes[..np] {
-                if (v as usize) < VOTE_OPTIONS {
+                if (v as usize) < no {
                     counts[v as usize] += 1;
                 }
             }
-            let best = *counts.iter().max().unwrap_or(&0);
-            let tied: Vec<usize> = (0..VOTE_OPTIONS).filter(|&k| counts[k] == best).collect();
+            let best = *counts[..no].iter().max().unwrap_or(&0);
+            let mut tied = [0usize; VOTE_OPTIONS];
+            let mut nt = 0;
+            for k in 0..no {
+                if counts[k] == best {
+                    tied[nt] = k;
+                    nt += 1;
+                }
+            }
+            let tied = &tied[..nt];
             let pick = if tied.len() == 1 {
                 tied[0]
             } else {
@@ -2181,7 +2392,7 @@ impl World {
             };
             vs.result = Some(pick as u8);
             self.law = Some(Law::ALL[vs.options[pick] as usize]);
-            self.law_rounds_left = 2;
+            self.law_rounds_left = self.ruleset.law_duration_rounds;
         }
         self.phase = RoundPhase::Voting(vs);
     }
@@ -2261,9 +2472,10 @@ impl World {
             self.players[i].cards.clear();
             self.disabled[i] = None;
         }
-        self.law = None;
+        self.law = self.fixed_law();
         self.law_rounds_left = 0;
         self.round = 0;
+        self.deal_starting_cards();
         self.new_round();
     }
 
@@ -2382,7 +2594,7 @@ pub struct Snapshot {
     phase: RoundPhase,
     law: Option<Law>,
     law_rounds_left: u8,
-    rounds_to_win: u32,
+    ruleset: Ruleset,
     rng: Pcg32,
     players: Vec<Player>,
     career: Vec<Career>,
@@ -2407,7 +2619,7 @@ impl Snapshot {
             phase: RoundPhase::Fighting,
             law: None,
             law_rounds_left: 0,
-            rounds_to_win: 0,
+            ruleset: Ruleset::default(),
             rng: Pcg32::new(0, 0),
             players: Vec::new(),
             career: Vec::new(),
@@ -2454,7 +2666,7 @@ impl World {
         snap.phase = self.phase;
         snap.law = self.law;
         snap.law_rounds_left = self.law_rounds_left;
-        snap.rounds_to_win = self.rounds_to_win;
+        snap.ruleset = self.ruleset;
         snap.rng = self.rng;
         snap.players.truncate(self.players.len());
         for (i, p) in self.players.iter().enumerate() {
@@ -2487,7 +2699,7 @@ impl World {
         self.phase = snap.phase;
         self.law = snap.law;
         self.law_rounds_left = snap.law_rounds_left;
-        self.rounds_to_win = snap.rounds_to_win;
+        self.ruleset = snap.ruleset;
         self.rng = snap.rng;
         for (d, s) in self.players.iter_mut().zip(&snap.players) {
             d.copy_from(s);

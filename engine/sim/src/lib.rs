@@ -15,9 +15,11 @@ pub mod laws;
 pub mod map;
 pub mod player;
 pub mod projectile;
+pub mod ruleset;
 pub mod script;
 pub mod spatial;
 pub mod world;
 
 pub use player::{PlayerInput, button};
+pub use ruleset::Ruleset;
 pub use world::{SimConfig, StressConfig, World};

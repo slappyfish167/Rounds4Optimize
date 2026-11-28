@@ -4,7 +4,7 @@
 //! random laws. The winner is active for the next 2 rounds and replaces the
 //! previous law. Ties go to the trailing player's vote.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Law {
     /// -40% player and projectile gravity.
     LowGravity,

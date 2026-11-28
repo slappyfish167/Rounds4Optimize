@@ -332,7 +332,7 @@ pub fn build(
     // Scores, round, active law.
     if world.players.len() >= 2 {
         line.clear();
-        let _ = write!(line, "ROUND {}   FIRST TO {}", world.round, world.rounds_to_win);
+        let _ = write!(line, "ROUND {}   FIRST TO {}", world.round, world.ruleset.rounds_to_win);
         let rw = TextBatch::width(line, ui);
         r.text.draw(wf * 0.5 - rw * 0.5, 8.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], line);
         let n = world.players.len();

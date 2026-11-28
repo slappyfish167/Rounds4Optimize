@@ -259,7 +259,7 @@ fn bots_play_a_full_match_deterministically() {
     let (a, sa) = pool(1).install(|| run_match(77, 120 * 60 * 12));
     let (_, sb) = pool(4).install(|| run_match(77, 120 * 60 * 12));
     assert!(matches!(a.phase, RoundPhase::MatchOver { .. }), "match finished (round {})", a.round);
-    assert!(a.players.iter().any(|p| p.score >= a.rounds_to_win));
+    assert!(a.players.iter().any(|p| p.score >= a.ruleset.rounds_to_win as u32));
     assert!(a.players.iter().any(|p| !p.cards.is_empty()), "cards were drafted");
     assert_eq!(sa, sb, "full-feature match is deterministic across thread counts");
 }

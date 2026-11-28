@@ -532,7 +532,7 @@ impl Game {
         self.net = None;
         self.udp = None;
         self.world = make_world_spec(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), false, false);
-        self.world.rounds_to_win = rounds.max(1);
+        self.world.ruleset.rounds_to_win = rounds.clamp(1, 20) as u8;
         self.me = controls.iter().position(|c| *c != Control::Bot).unwrap_or(0);
         self.controls = controls;
         self.attract = false;
@@ -543,7 +543,7 @@ impl Game {
             self.glue.track(&self.world, self.me, false, ss_sim::cards::CardPool::builtin().len());
         }
         let humans = self.controls.iter().filter(|c| **c != Control::Bot).count();
-        self.perf.toast(format!("{} PLAYERS, {humans} HUMAN: FIRST TO {}", n, self.world.rounds_to_win));
+        self.perf.toast(format!("{} PLAYERS, {humans} HUMAN: FIRST TO {}", n, self.world.ruleset.rounds_to_win));
     }
 
     fn start_netsim(&mut self, players: u8, link: ss_net::transport::Link) {
