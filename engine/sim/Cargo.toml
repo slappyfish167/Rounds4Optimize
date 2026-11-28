@@ -15,6 +15,8 @@ ss_mod_api.workspace = true
 [features]
 # Per-phase wall-clock timers for profiling. Off by default; never affects sim state.
 profile = []
+# Tracy zones for every tick phase (see ss_core::profile).
+tracy = ["ss_core/tracy"]
 
 [dev-dependencies]
 rayon.workspace = true

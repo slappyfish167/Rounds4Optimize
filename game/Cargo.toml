@@ -7,6 +7,8 @@ edition.workspace = true
 default = []
 # Steamworks: lobbies + relay networking, achievements/stats, rich presence, Workshop, overlay.
 steam = ["ss_platform/steam"]
+# Tracy profiler: zones for frame, sim phases, VFX, render, audio; plots for GPU ms, counts. Connect the Tracy UI (0.12.x).
+tracy = ["ss_core/tracy"]
 
 [dependencies]
 ss_core.workspace = true

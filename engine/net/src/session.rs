@@ -442,6 +442,7 @@ impl<T: Transport> Session<T> {
     /// *every* simulated step including re-simulated ones (drain visuals there:
     /// events carry stable ids so VFX dedupe skips replays).
     pub fn update(&mut self, world: &mut World, local: PlayerInput, now_ms: u64, on_tick: &mut dyn FnMut(&mut World)) -> UpdateInfo {
+        ss_core::zone!("net: session update");
         self.pump_recv(now_ms);
         let mut info = UpdateInfo::default();
         if self.state != State::Running {

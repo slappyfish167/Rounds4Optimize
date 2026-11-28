@@ -957,6 +957,7 @@ impl Renderer {
         vis: &Visuals,
         alpha: f32,
     ) {
+        ss_core::zone!("render: encode");
         self.sync_vfx(world);
         if self.have_frame && self.vfx.hitstop_active() {
             self.render_frozen(queue, encoder, output);

@@ -518,6 +518,7 @@ impl Vfx {
 
     /// Consume a slice of sim visual events (one tick or many).
     pub fn consume(&mut self, events: &[VisualEvent]) {
+        ss_core::zone!("vfx: consume");
         let effects = std::mem::take(&mut self.effects);
         let custom = std::mem::take(&mut self.custom);
         let spawn_budget = (self.params.max_spawn_per_frame as f32 * self.budget.spawn_factor()) as u32;

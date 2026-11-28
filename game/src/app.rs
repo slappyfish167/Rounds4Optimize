@@ -352,7 +352,11 @@ impl Game {
             };
             self.front.draw(&mut self.renderer, &self.settings, &ctx, !self.attract, &mut self.line);
         }
-        let frame = match self.surface.surface.get_current_texture() {
+        let acquire = {
+            ss_core::zone!("render: acquire surface");
+            self.surface.surface.get_current_texture()
+        };
+        let frame = match acquire {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 let size = self.window.inner_size();
@@ -364,12 +368,16 @@ impl Game {
         let view = frame.texture.create_view(&Default::default());
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         self.renderer.render(&self.gpu.device, &self.gpu.queue, &mut enc, &view, &self.world, &self.visuals, alpha);
-        self.gpu.queue.submit([enc.finish()]);
+        {
+            ss_core::zone!("render: submit");
+            self.gpu.queue.submit([enc.finish()]);
+        }
         if let Some(t) = self.renderer.timer.as_mut() {
             t.after_submit();
             self.perf.gpu_ms = t.poll(&self.gpu.device);
         }
         self.window.pre_present_notify();
+        ss_core::zone!("render: present");
         self.gpu.queue.present(frame);
     }
 

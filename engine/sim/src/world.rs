@@ -180,9 +180,11 @@ pub struct PhaseTimes {
     pub ns: [u64; 8],
 }
 
+// Every phase is also a Tracy zone (`zone!` is a no-op unless `ss_core/tracy` is on).
 #[cfg(feature = "profile")]
 macro_rules! phase {
-    ($self:ident, $i:expr, $body:block) => {{
+    ($self:ident, $i:expr, $name:literal, $body:block) => {{
+        ss_core::zone!($name);
         let t0 = std::time::Instant::now();
         let r = $body;
         $self.phases.ns[$i] += t0.elapsed().as_nanos() as u64;
@@ -191,9 +193,10 @@ macro_rules! phase {
 }
 #[cfg(not(feature = "profile"))]
 macro_rules! phase {
-    ($self:ident, $i:expr, $body:block) => {
+    ($self:ident, $i:expr, $name:literal, $body:block) => {{
+        ss_core::zone!($name);
         $body
-    };
+    }};
 }
 
 pub const ARCH_BASIC: u16 = 0;
@@ -404,6 +407,7 @@ impl World {
 
     /// Advance one fixed tick. `inputs[i]` belongs to player `i`.
     pub fn step(&mut self, inputs: &[PlayerInput]) {
+        ss_core::zone!("sim: step");
         self.tick += 1;
         self.stats = TickStats::default();
         self.events.clear();
@@ -431,7 +435,7 @@ impl World {
         self.round_ticks += 1;
 
         // 1. Players, abilities, statuses, entities.
-        phase!(self, 0, {
+        phase!(self, 0, "sim: players+entities", {
             let fighting = matches!(self.phase, RoundPhase::Fighting);
             let gravity = self.effective_gravity();
             for i in 0..self.players.len() {
@@ -472,7 +476,7 @@ impl World {
         });
 
         // 2. Integrate + collide + fields + target hits: one parallel pass.
-        phase!(self, 1, {
+        phase!(self, 1, "sim: integrate", {
             self.targets.clear();
             for p in &self.players {
                 self.targets.push(Target { pos: p.pos, owner: p.index, alive: p.alive && p.intangible <= 0.0, radius: PLAYER_HIT_RADIUS });
@@ -501,7 +505,7 @@ impl World {
         }
 
         // 3. Flagged projectiles (most have no flag: test 4 at a time).
-        phase!(self, 2, {
+        phase!(self, 2, "sim: flag scan", {
             self.flagged.clear();
             let flags = &self.projectiles.flags;
             let (words, rest) = flags.as_chunks::<4>();
@@ -524,12 +528,12 @@ impl World {
         });
 
         // 4. Bounces, parries, blocks, hits, expiry, in ascending order (deterministic).
-        phase!(self, 3, {
+        phase!(self, 3, "sim: apply flags", {
             self.apply_flags();
         });
 
         // 5. Despawn: swap-remove in descending index order.
-        phase!(self, 4, {
+        phase!(self, 4, "sim: despawn", {
             self.stats.despawned = self.dead.len() as u32;
             for k in (0..self.dead.len()).rev() {
                 self.projectiles.swap_remove(self.dead[k] as usize);
@@ -537,12 +541,12 @@ impl World {
         });
 
         // 6. Card triggers (bounded FIFO, depth limit, budget, deferral).
-        phase!(self, 5, {
+        phase!(self, 5, "sim: triggers", {
             self.run_triggers();
         });
 
         // 7. L2 degradation + entity sweep.
-        phase!(self, 6, {
+        phase!(self, 6, "sim: merge", {
             self.merge_pass();
             self.sweep_entities();
         });
@@ -2267,6 +2271,7 @@ impl World {
 
     /// Hash of all gameplay state. Equal checksums == identical simulations.
     pub fn checksum(&self) -> u64 {
+        ss_core::zone!("sim: checksum");
         let mut h = Checksum::default();
         h.u64(self.tick);
         let (s, inc) = self.rng.state();
@@ -2442,6 +2447,7 @@ impl World {
     /// Save the full deterministic state into `snap`. Call between ticks.
     /// Allocation-free once `snap` has grown to the working size.
     pub fn save(&self, snap: &mut Snapshot) {
+        ss_core::zone!("sim: save snapshot");
         snap.tick = self.tick;
         snap.round = self.round;
         snap.round_ticks = self.round_ticks;
@@ -2474,6 +2480,7 @@ impl World {
 
     /// Restore a state saved with [`World::save`]. Output queues are cleared.
     pub fn load(&mut self, snap: &Snapshot) {
+        ss_core::zone!("sim: load snapshot");
         self.tick = snap.tick;
         self.round = snap.round;
         self.round_ticks = snap.round_ticks;

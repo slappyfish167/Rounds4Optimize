@@ -407,6 +407,7 @@ impl ProjectilePool {
                 .zip(self.chunk_threats.par_iter_mut())
                 .enumerate()
                 .for_each(|(c, (((((((((p, pr), v), a), l), b), f), r), m), th))| {
+                    ss_core::zone!("sim: integrate chunk");
                     *th = step_slice(&ctx, c * CHUNK, p, pr, v, a, l, b, f, r, m);
                 });
         }
