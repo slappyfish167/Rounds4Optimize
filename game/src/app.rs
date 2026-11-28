@@ -1,0 +1,1049 @@
+//! The windowed game: front end, local and online matches, input routing,
+//! settings, audio and the platform layer around one `World`.
+//!
+//! There is always a world. Behind the main menu it is an all-bot "attract"
+//! match (HUD hidden); a local match maps each player to a keyboard, a
+//! gamepad or a bot; online, our player is the device that last drove the menu.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use ss_core::time::FixedTimestep;
+use ss_net::lobby::{Client, ClientStatus, Host, HostStatus, Setup};
+use ss_render::color::{Style, Theme};
+use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
+use ss_sim::bot::Bot;
+use ss_sim::events::VisualEvent;
+use ss_sim::{PlayerInput, World};
+use ss_vfx::{Quality, SliderKind};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+use crate::frontend::{Cmd, Ctx, Front, Screen, SlotChoice};
+use crate::input::{Action, Input, Source};
+use crate::settings::Settings;
+use crate::{
+    Args, NetBoot, Sinks, editor, feed_visuals, hud, load_mods_with, make_world_spec, mods, netplay, platform_glue, random_seed, sound,
+};
+
+/// Who drives a sim player on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Keyboard,
+    Pad(usize),
+    Bot,
+}
+
+impl Control {
+    fn from_source(s: Source) -> Self {
+        match s {
+            Source::Pad(p) => Control::Pad(p),
+            _ => Control::Keyboard,
+        }
+    }
+}
+
+/// A plain-UDP lobby in progress (polled every frame; never blocks the window).
+enum UdpLobby {
+    Host { host: Option<Host>, setup: Setup, port: u16, players: u8 },
+    Join { client: Option<Client>, addr: String, started: Instant },
+}
+
+pub struct Game {
+    window: Arc<Window>,
+    gpu: Gpu,
+    surface: WindowSurface,
+    renderer: Renderer,
+    world: World,
+    visuals: Visuals,
+    bots: Vec<Bot>,
+    net: Option<netplay::NetPlay>,
+    me: usize,
+    controls: Vec<Control>,
+    /// The device that last drove the menu: it plays quick and online matches.
+    primary: Control,
+    timestep: FixedTimestep,
+    input: Input,
+    perf: hud::PerfStats,
+    menu: hud::MenuAnim,
+    front: Front,
+    settings: Settings,
+    /// The world is the menu's demo match.
+    attract: bool,
+    pub quit: bool,
+    arch_version: u32,
+    show_perf: bool,
+    last: Instant,
+    pub started: Instant,
+    pub frames: u64,
+    line: String,
+    adapter: String,
+    flash_events: Vec<VisualEvent>,
+    legacy_flashes: bool,
+    mods: mods::ModRuntime,
+    mod_lines: Vec<String>,
+    dev: bool,
+    editor: Option<editor::Editor>,
+    shift: bool,
+    glue: platform_glue::Glue,
+    requests: Vec<platform_glue::Request>,
+    args: Args,
+    audio: ss_audio::Audio,
+    cues: sound::Cues,
+    udp: Option<UdpLobby>,
+    lobby_lines: Vec<String>,
+    pads: Vec<(usize, String)>,
+    hp_last: [f32; 4],
+    alive_last: [bool; 4],
+}
+
+impl Game {
+    pub fn frame(&mut self) {
+        ss_core::zone!("frame");
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f64();
+        self.last = now;
+        let mut ticks = self.timestep.advance(dt);
+
+        // Input devices and menus.
+        for note in self.input.poll() {
+            self.perf.toast(note);
+        }
+        self.pads = self.input.pads.iter().map(|p| (p.id, p.name.clone())).collect();
+        let actions = self.input.take_actions();
+        if !actions.is_empty() && std::env::var_os("STACKSHOT_TRACE_INPUT").is_some() {
+            eprintln!("actions {actions:?} screen {:?}", self.front.screen());
+        }
+        if let Some(&(src, _)) = actions.last()
+            && self.front.active()
+        {
+            self.primary = Control::from_source(src);
+        }
+        if self.front.active() {
+            let mouse = (self.input.mouse_moved || self.input.clicked).then_some((self.input.keys.cursor, self.input.clicked));
+            let typed = std::mem::take(&mut self.input.typed);
+            let maps = self.mods.map_names();
+            let steam_note = "STEAM LOBBIES NEED A STEAM BUILD WITH THE STEAM CLIENT RUNNING";
+            let ctx = Ctx {
+                pads: &self.pads,
+                maps: &maps,
+                mod_lines: &self.mod_lines,
+                steam: self.glue.p.online_services(),
+                steam_note,
+                online_match: self.net.is_some(),
+                lobby_lines: &self.lobby_lines,
+                themes: &Theme::NAMES,
+                gamepad_note: self.input.gilrs_error.as_deref(),
+            };
+            let cmds = self.front.update(&actions, &typed, mouse, &mut self.settings, &ctx, dt as f32);
+            for c in cmds {
+                self.command(c);
+            }
+        } else if !self.attract && actions.iter().any(|(s, a)| *a == Action::Pause || (*a == Action::Back && *s == Source::Keyboard)) {
+            self.input.keys.release();
+            self.front.open(Screen::Pause);
+            self.audio.ui(ss_audio::SoundId::UiConfirm);
+        }
+        for s in self.front.sfx.drain(..) {
+            self.audio.ui(s);
+        }
+
+        // Platform: callbacks, lobby progress, invites, presence, stats.
+        let mut reqs = std::mem::take(&mut self.requests);
+        self.glue.frame(&self.world, self.me, self.net.is_some(), self.mods.set.hash, &mut reqs);
+        for r in reqs.drain(..) {
+            self.handle_request(r);
+        }
+        self.requests = reqs;
+        self.poll_udp();
+        if self.front.screen() == Some(Screen::Lobby) && self.udp.is_none() {
+            self.lobby_lines = self.glue.lines();
+        }
+        // Offline matches pause under the pause menu and the Steam overlay (netplay can't pause).
+        let paused = !self.attract && self.front.active();
+        if self.net.is_none() && (paused || self.glue.overlay_active()) {
+            ticks = 0;
+        }
+        if self.dev && self.mods.changed() {
+            self.mods.reload(&mut self.world, &mut self.renderer, &self.gpu.device, &self.gpu.queue);
+            self.mod_lines = self.mods.lines();
+            if let Some(ed) = self.editor.as_mut() {
+                ed.refresh(&self.renderer);
+            }
+            self.perf.toast(format!("MODS RELOADED ({} problem(s))", self.mods.problems.len()));
+        }
+
+        // Keep the menu's demo match light: bots stacking cards for minutes would
+        // turn it into a stress test behind the menu.
+        if self.attract && (self.world.round > 2 || self.world.projectiles.len() > 8_000) {
+            self.reset_demo();
+        }
+        let t0 = Instant::now();
+        self.simulate(ticks, paused);
+        let sim_ms = t0.elapsed().as_secs_f32() * 1e3;
+        self.cues.observe(&self.world, &mut self.audio);
+        self.audio.update(dt as f32);
+        self.rumble();
+        self.visuals.update(dt as f32, &self.world);
+        let sample_ms = self.perf.gpu_ms.unwrap_or(dt as f32 * 1e3);
+        self.renderer.vfx.update(dt as f32, sample_ms);
+
+        let t1 = Instant::now();
+        self.draw(dt as f32);
+        let render_ms = t1.elapsed().as_secs_f32() * 1e3;
+        self.perf.frame(dt as f32 * 1e3, sim_ms, ticks, render_ms);
+        ss_core::plot!("sim ms/tick", self.perf.sim_ms);
+        ss_core::plot!("projectiles", self.world.projectiles.len());
+        ss_core::plot!("particles (est)", self.renderer.vfx.live_estimate());
+        if let Some(g) = self.perf.gpu_ms {
+            ss_core::plot!("gpu ms", g);
+        }
+        self.frames += 1;
+        self.input.end_frame();
+        ss_core::profile::frame_mark();
+    }
+
+    fn input_for(&mut self, i: usize, menu_open: bool) -> PlayerInput {
+        if self.editor.is_some() {
+            return PlayerInput::default();
+        }
+        let c = if self.attract { Control::Bot } else { self.controls.get(i).copied().unwrap_or(Control::Bot) };
+        match c {
+            Control::Bot => self.bots[i].think(&self.world, i),
+            _ if menu_open => PlayerInput::default(),
+            Control::Keyboard => self.input.keys.to_input(&self.world, &self.renderer, i),
+            Control::Pad(p) => {
+                let assist = self.settings.aim_assist as f32 / 100.0;
+                self.input.pad_input(p, &self.world, i, assist)
+            }
+        }
+    }
+
+    fn simulate(&mut self, ticks: u32, menu_open: bool) {
+        ss_core::zone!("simulate");
+        let n = self.world.players.len();
+        let mut inputs = [PlayerInput::default(); 4];
+        for _ in 0..ticks {
+            if self.net.is_some() {
+                // Netplay: our input goes to the rollback session, which simulates (and
+                // re-simulates) the world and hands every tick's visuals through dedupe.
+                let input = self.input_for(self.me, menu_open);
+                let present = self.world.tick + 1;
+                let glue = &mut self.glue;
+                let mut sinks = Sinks {
+                    visuals: &mut self.visuals,
+                    renderer: &mut self.renderer,
+                    audio: &mut self.audio,
+                    scratch: &mut self.flash_events,
+                    legacy: self.legacy_flashes,
+                };
+                let net = self.net.as_mut().expect("checked");
+                net.tick(&mut self.world, input, &mut |w, ev| {
+                    feed_visuals(&mut sinks, present, ev);
+                    glue.observe(w);
+                });
+                // Achievements only count frames whose inputs everyone has confirmed.
+                glue.commit(net.sess.confirmed_frame() as u64);
+                continue;
+            }
+            for (i, slot) in inputs.iter_mut().enumerate().take(n) {
+                *slot = self.input_for(i, menu_open);
+            }
+            {
+                ss_core::zone!("world.step");
+                self.world.step(&inputs[..n]);
+            }
+            let mut sinks = Sinks {
+                visuals: &mut self.visuals,
+                renderer: &mut self.renderer,
+                audio: &mut self.audio,
+                scratch: &mut self.flash_events,
+                legacy: self.legacy_flashes,
+            };
+            feed_visuals(&mut sinks, self.world.tick, self.world.visuals.as_slice());
+            self.world.visuals.clear();
+            self.glue.observe(&self.world);
+            self.glue.commit(self.world.tick);
+        }
+    }
+
+    /// Rumble the pads of local players who got hurt or died.
+    fn rumble(&mut self) {
+        for (i, p) in self.world.players.iter().enumerate().take(4) {
+            let was = (self.hp_last[i], self.alive_last[i]);
+            self.hp_last[i] = p.hp;
+            self.alive_last[i] = p.alive;
+            let Some(Control::Pad(pad)) = self.controls.get(i).copied() else { continue };
+            if self.attract || !self.settings.rumble {
+                continue;
+            }
+            if was.1 && !p.alive {
+                self.input.rumble(pad, 0.9, 350);
+            } else if p.alive && p.hp < was.0 - 0.5 {
+                let k = ((was.0 - p.hp) / p.max_hp.max(1.0)).min(1.0);
+                self.input.rumble(pad, 0.25 + 0.6 * k, 120);
+            }
+        }
+    }
+
+    fn draw(&mut self, dt: f32) {
+        ss_core::zone!("render");
+        if self.world.archetype_version != self.arch_version {
+            self.arch_version = self.world.archetype_version;
+            self.renderer.refresh_palette(&self.gpu.queue, &self.world);
+        }
+        if let Some(ed) = self.editor.as_mut() {
+            ed.update(&mut self.renderer, dt, self.world.map.size * 0.5);
+        }
+        let alpha = self.timestep.alpha();
+        let mut lines = self.mod_lines.clone();
+        lines.push(self.audio.line());
+        lines.push(format!(
+            "input: {} controller(s){}",
+            self.pads.len(),
+            self.input.gilrs_error.as_ref().map_or(String::new(), |e| format!(" ({e})"))
+        ));
+        lines.extend(self.glue.lines());
+        if let Some(n) = &self.net {
+            lines.extend(n.lines());
+        }
+        if let Some(e) = self.net.as_ref().and_then(|n| n.ended.clone()) {
+            self.perf.toast(e);
+        } else if let Some(b) = self.glue.banner() {
+            self.perf.toast(b.to_string());
+        }
+        let opts = hud::HudOpts {
+            scale: self.settings.hud_mult(),
+            tags: self.settings.player_tags && !self.attract,
+            hidden: self.attract,
+            mod_problems: self.mods.problems.len(),
+        };
+        hud::build(
+            &mut self.renderer,
+            &self.world,
+            &self.perf,
+            &mut self.menu,
+            dt,
+            alpha,
+            self.show_perf,
+            &self.adapter,
+            &lines,
+            &mut self.line,
+            opts,
+        );
+        if let Some(ed) = self.editor.as_mut() {
+            ed.draw(&mut self.renderer, &mut self.line);
+        }
+        if self.front.active() {
+            let maps = self.mods.map_names();
+            let ctx = Ctx {
+                pads: &self.pads,
+                maps: &maps,
+                mod_lines: &self.mod_lines,
+                steam: self.glue.p.online_services(),
+                steam_note: "STEAM LOBBIES NEED A STEAM BUILD WITH THE STEAM CLIENT RUNNING",
+                online_match: self.net.is_some(),
+                lobby_lines: &self.lobby_lines,
+                themes: &Theme::NAMES,
+                gamepad_note: self.input.gilrs_error.as_deref(),
+            };
+            self.front.draw(&mut self.renderer, &self.settings, &ctx, !self.attract, &mut self.line);
+        }
+        let frame = match self.surface.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                let size = self.window.inner_size();
+                self.surface.resize(&self.gpu, size.width, size.height);
+                return;
+            }
+            _ => return,
+        };
+        let view = frame.texture.create_view(&Default::default());
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        self.renderer.render(&self.gpu.device, &self.gpu.queue, &mut enc, &view, &self.world, &self.visuals, alpha);
+        self.gpu.queue.submit([enc.finish()]);
+        if let Some(t) = self.renderer.timer.as_mut() {
+            t.after_submit();
+            self.perf.gpu_ms = t.poll(&self.gpu.device);
+        }
+        self.window.pre_present_notify();
+        self.gpu.queue.present(frame);
+    }
+
+    // ------------------------------------------------------------ menus -> game
+
+    fn command(&mut self, c: Cmd) {
+        if !matches!(c, Cmd::Apply) {
+            println!("menu: {c:?}");
+        }
+        match c {
+            Cmd::Quick(src) => self.start_local(vec![Control::from_source(src), Control::Bot], None, 5),
+            Cmd::StartLocal => {
+                let l = self.front.local.clone();
+                let controls: Vec<Control> = l
+                    .slots
+                    .iter()
+                    .filter_map(|s| match s {
+                        SlotChoice::Off => None,
+                        SlotChoice::Keyboard => Some(Control::Keyboard),
+                        SlotChoice::Pad(p) => Some(Control::Pad(*p)),
+                        SlotChoice::Bot => Some(Control::Bot),
+                    })
+                    .collect();
+                let map = self.mods.map_names().get(l.map).cloned();
+                self.start_local(controls, map, l.rounds);
+            }
+            Cmd::HostUdp { port, players } => self.host_udp(port, players),
+            Cmd::JoinUdp(addr) => self.join_udp(addr),
+            Cmd::SteamHost(players) => self.steam_host(players),
+            Cmd::SteamJoin(id) => {
+                self.glue.join(id, self.mods.set.hash);
+                self.lobby_lines = vec![format!("JOINING STEAM LOBBY {id}...")];
+                self.front.open(Screen::Lobby);
+            }
+            Cmd::NetSim => {
+                let link = netplay::parse_link("80,30,8").expect("valid link");
+                self.start_netsim(2, link);
+            }
+            Cmd::CancelLobby => {
+                self.udp = None;
+                self.glue.leave();
+                if self.front.screen() == Some(Screen::Lobby) {
+                    self.front.reset_to(Screen::Online);
+                }
+                self.audio.ui(ss_audio::SoundId::UiBack);
+            }
+            Cmd::Resume => self.input.keys.release(),
+            Cmd::QuitToMenu => self.enter_attract(),
+            Cmd::Quit => self.quit = true,
+            Cmd::Apply => self.apply_settings(),
+            Cmd::Save => {
+                self.apply_settings();
+                if let Err(e) = self.settings.save() {
+                    self.perf.toast(format!("COULD NOT SAVE SETTINGS: {}", e.to_uppercase()));
+                }
+            }
+            Cmd::ReloadMods => {
+                self.reload_mods();
+                self.enter_attract();
+                self.front.open(Screen::Mods);
+                self.perf.toast(format!("MODS RELOADED ({} problem(s))", self.mods.problems.len()));
+            }
+        }
+    }
+
+    fn reload_mods(&mut self) {
+        let dirs = self.glue.p.workshop_dirs();
+        self.mods = load_mods_with(&self.args, &dirs);
+        self.mod_lines = self.mods.lines();
+    }
+
+    /// Settings -> audio, renderer, window.
+    pub fn apply_settings(&mut self) {
+        let s = self.settings.clone();
+        self.audio.set_volumes(s.volumes());
+        if let Some(q) = Quality::parse(&s.quality)
+            && q != self.renderer.vfx.quality
+        {
+            self.renderer.vfx.set_quality(q);
+        }
+        if let Some(t) = Theme::by_name(&s.theme)
+            && t != self.renderer.theme
+        {
+            self.renderer.set_theme(&self.gpu.queue, &self.world, t);
+        }
+        let fs = self.window.fullscreen().is_some();
+        if fs != s.fullscreen {
+            self.window.set_fullscreen(s.fullscreen.then_some(winit::window::Fullscreen::Borderless(None)));
+        }
+        let mode = if s.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+        if self.surface.config.present_mode != mode {
+            self.surface.config.present_mode = mode;
+            self.surface.surface.configure(&self.gpu.device, &self.surface.config);
+        }
+        self.apply_comfort();
+        if Style::colorblind() != s.colorblind {
+            Style::set_colorblind(s.colorblind);
+            self.renderer.refresh_owner_colors(&self.gpu.queue, &self.world);
+            self.visuals.refresh_colors();
+        }
+    }
+
+    fn apply_comfort(&mut self) {
+        let (shake, flash) = (self.settings.shake as f32 / 100.0, self.settings.flashes as f32 / 100.0);
+        self.renderer.vfx.set_comfort(shake, flash);
+        self.renderer.flash_scale = 0.2 + 0.8 * flash;
+    }
+
+    /// The menu with a bot-vs-bot demo match behind it.
+    pub fn enter_attract(&mut self) {
+        self.net = None;
+        self.udp = None;
+        self.glue.leave();
+        self.glue.untrack();
+        self.front.reset_to(Screen::Main);
+        self.reset_demo();
+    }
+
+    /// A fresh bot-vs-bot demo world (the menu stays as it is).
+    fn reset_demo(&mut self) {
+        self.world = make_world_spec(&self.args, &mut self.mods, 2, random_seed(), None, false, false);
+        self.controls = vec![Control::Bot; 2];
+        self.me = 0;
+        self.attract = true;
+        self.after_new_world();
+    }
+
+    fn after_new_world(&mut self) {
+        self.timestep = FixedTimestep::default();
+        self.bots = (0..4).map(|i| Bot::new(random_seed() ^ (i + 1))).collect();
+        self.audio.stop_all();
+        self.audio.set_arena(self.world.map.size.x);
+        self.cues.reset();
+        self.input.keys.release();
+        self.hp_last = [0.0; 4];
+        self.alive_last = [false; 4];
+        self.rebuild_renderer();
+    }
+
+    fn fair(&self) -> bool {
+        let a = &self.args;
+        a.stress.is_none() && !a.vfx_editor && a.particles.is_none() && a.cards.iter().all(|c| c.is_empty()) && a.law.is_none()
+    }
+
+    pub fn start_local(&mut self, controls: Vec<Control>, map: Option<String>, rounds: u32) {
+        let controls: Vec<Control> = controls.into_iter().take(4).collect();
+        let mut controls = controls;
+        while controls.len() < 2 {
+            controls.push(Control::Bot);
+        }
+        let n = controls.len() as u8;
+        self.net = None;
+        self.udp = None;
+        self.world = make_world_spec(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), false, false);
+        self.world.rounds_to_win = rounds.max(1);
+        self.me = controls.iter().position(|c| *c != Control::Bot).unwrap_or(0);
+        self.controls = controls;
+        self.attract = false;
+        self.front.close();
+        self.after_new_world();
+        self.glue.untrack();
+        if self.fair() && self.controls.iter().any(|c| *c != Control::Bot) {
+            self.glue.track(&self.world, self.me, false, ss_sim::cards::CardPool::builtin().len());
+        }
+        let humans = self.controls.iter().filter(|c| **c != Control::Bot).count();
+        self.perf.toast(format!("{} PLAYERS, {humans} HUMAN: FIRST TO {}", n, self.world.rounds_to_win));
+    }
+
+    fn start_netsim(&mut self, players: u8, link: ss_net::transport::Link) {
+        let seed = random_seed();
+        let world = make_world_spec(&self.args, &mut self.mods, players, seed, None, true, false);
+        let remote = (1..players).map(|_| make_world_spec(&self.args, &mut self.mods, players, seed, None, true, false)).collect();
+        self.net = Some(netplay::NetPlay::simulated(players, link, self.args.net_delay, remote, &world));
+        self.world = world;
+        self.me = 0;
+        self.controls = vec![self.primary, Control::Bot];
+        self.attract = false;
+        self.front.close();
+        self.after_new_world();
+        self.perf.toast("NETCODE DEMO: BOT OVER 80 MS / 30 MS JITTER / 8% LOSS".into());
+    }
+
+    fn host_udp(&mut self, port: u16, players: u8) {
+        let mut setup = Setup {
+            seed: if self.args.seed_set { self.args.seed } else { random_seed() },
+            players,
+            input_delay: self.args.net_delay,
+            map: self.args.map.clone().unwrap_or_else(|| "Foundry".into()),
+            initial_checksum: 0,
+        };
+        setup.initial_checksum = make_world_spec(&self.args, &mut self.mods, players, setup.seed, Some(&setup.map), true, false).checksum();
+        match Host::new(&format!("0.0.0.0:{port}"), setup.clone(), self.mods.set.hash) {
+            Ok(h) => {
+                println!("hosting on {} for {players} players", h.local_addr());
+                self.udp = Some(UdpLobby::Host { host: Some(h), setup, port, players });
+                self.lobby_lines = vec![format!("HOSTING ON PORT {port}")];
+                self.front.open(Screen::Lobby);
+            }
+            Err(e) => self.perf.toast(format!("CANNOT LISTEN ON PORT {port}: {e}").to_uppercase()),
+        }
+    }
+
+    pub fn join_udp(&mut self, addr: String) {
+        match Client::connect(&addr, self.mods.set.hash) {
+            Ok(c) => {
+                println!("joining {addr}...");
+                self.udp = Some(UdpLobby::Join { client: Some(c), addr: addr.clone(), started: Instant::now() });
+                self.lobby_lines = vec![format!("JOINING {addr}...")];
+                if self.front.screen() != Some(Screen::Lobby) {
+                    self.front.open(Screen::Lobby);
+                }
+            }
+            Err(e) => self.perf.toast(format!("CANNOT CONNECT TO {addr}: {e}").to_uppercase()),
+        }
+    }
+
+    fn poll_udp(&mut self) {
+        let Some(l) = self.udp.as_mut() else { return };
+        let mut done: Option<NetBoot> = None;
+        let mut fail: Option<String> = None;
+        match l {
+            UdpLobby::Host { host, setup, port, players } => {
+                let h = host.as_mut().expect("present until finished");
+                match h.poll() {
+                    HostStatus::Waiting { joined, needed } => {
+                        let mut v = vec![format!("HOSTING FOR {players} PLAYERS ON PORT {port}"), format!("{joined} / {needed} JOINED")];
+                        if let Some(ip) = lan_ip() {
+                            v.push(format!("FRIENDS JOIN: {ip}:{port}"));
+                        }
+                        v.extend(h.rejected.iter().rev().take(3).map(|r| format!("! REFUSED: {r}")));
+                        self.lobby_lines = v;
+                    }
+                    HostStatus::Ready => {
+                        let (t, me) = host.take().expect("present").finish();
+                        done = Some((Box::new(t), me, setup.clone()));
+                    }
+                    HostStatus::Failed(e) => fail = Some(e),
+                }
+            }
+            UdpLobby::Join { client, addr, started } => {
+                let c = client.as_mut().expect("present until finished");
+                match c.poll() {
+                    ClientStatus::Welcomed(i, setup) => {
+                        self.lobby_lines =
+                            vec![format!("WELCOME: YOU ARE PLAYER {} OF {}", i + 1, setup.players), "CHECKING MATCH DATA...".into()];
+                        let sum = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false)
+                            .checksum();
+                        if let Err(e) = c.confirm(sum) {
+                            fail = Some(e);
+                        }
+                    }
+                    ClientStatus::Rejected(why) => fail = Some(format!("refused: {why}")),
+                    ClientStatus::Ready => match client.take().and_then(|c| c.finish()) {
+                        Some((t, me, setup)) => done = Some((Box::new(t), me, setup)),
+                        None => fail = Some("lobby ended without a roster".into()),
+                    },
+                    ClientStatus::Connecting | ClientStatus::Waiting => {
+                        if started.elapsed().as_secs() > 60 {
+                            fail = Some("timed out waiting for the host".into());
+                        } else {
+                            self.lobby_lines = vec![format!("JOINING {addr}..."), "WAITING FOR THE HOST".into()];
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = fail {
+            eprintln!("netplay: {e}");
+            self.udp = None;
+            self.lobby_lines = vec![format!("! {e}")];
+            self.perf.toast(format!("NETPLAY: {e}").to_uppercase());
+        } else if let Some((t, me, setup)) = done {
+            self.udp = None;
+            self.start_online(t, me, &setup);
+        }
+    }
+
+    fn steam_host(&mut self, players: u8) {
+        if !self.glue.p.online_services() {
+            self.perf.toast("STEAM IS NOT RUNNING".into());
+            return;
+        }
+        // Practice against a bot until friends arrive; the online match starts then.
+        let primary = self.primary;
+        self.start_local(vec![primary, Control::Bot], None, 5);
+        let a = &self.args;
+        let mut setup = Setup {
+            seed: if a.seed_set { a.seed } else { random_seed() },
+            players,
+            input_delay: a.net_delay,
+            map: a.map.clone().unwrap_or_else(|| "Foundry".into()),
+            initial_checksum: 0,
+        };
+        setup.initial_checksum =
+            make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false).checksum();
+        let ws = self.mods.set.workshop_ids();
+        if let Err(e) = self.glue.host(setup, self.mods.set.hash, ws) {
+            eprintln!("{e}");
+            self.perf.toast(e.to_uppercase());
+        }
+    }
+
+    fn handle_request(&mut self, r: platform_glue::Request) {
+        use platform_glue::Request;
+        match r {
+            Request::Toast(t) => self.perf.toast(t),
+            Request::Check(setup) => {
+                let sum = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false).checksum();
+                if let Err(e) = self.glue.confirm(sum) {
+                    self.perf.toast(format!("CAN'T JOIN: {}", e.to_uppercase()));
+                }
+            }
+            Request::Start { transport, me, setup } => self.start_online(transport, me, &setup),
+            Request::ReloadMods { lobby } => {
+                self.reload_mods();
+                let in_menu = self.attract;
+                self.world = make_world_spec(&self.args, &mut self.mods, 2, random_seed(), None, false, false);
+                self.after_new_world();
+                if !in_menu {
+                    self.front.close();
+                }
+                self.glue.rejoin(lobby, self.mods.set.hash);
+                self.perf.toast("WORKSHOP MODS INSTALLED: REJOINING".into());
+            }
+        }
+    }
+
+    /// Switch to the online match a lobby just started.
+    pub fn start_online(&mut self, transport: Box<dyn ss_net::Transport>, me: u8, setup: &Setup) {
+        let world = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false);
+        self.net = Some(netplay::NetPlay::from_transport(transport, me, setup, &world));
+        self.world = world;
+        self.me = me as usize;
+        let mut controls = vec![Control::Bot; setup.players as usize];
+        controls[self.me] = if self.args.bots { Control::Bot } else { self.primary };
+        self.controls = controls;
+        self.attract = false;
+        self.front.close();
+        self.after_new_world();
+        self.glue.untrack();
+        if self.fair() && !self.args.bots {
+            self.glue.track(&self.world, self.me, true, ss_sim::cards::CardPool::builtin().len());
+        }
+        self.perf.toast(format!("ONLINE MATCH: YOU ARE PLAYER {}", me + 1));
+    }
+
+    /// The renderer holds map geometry and arena-sized VFX state: rebuild it for a new world.
+    fn rebuild_renderer(&mut self) {
+        let size = self.window.inner_size();
+        let theme = self.renderer.theme;
+        let quality = self.renderer.vfx.quality;
+        let mut r = Renderer::new_with_quality(
+            &self.gpu.device,
+            &self.gpu.queue,
+            self.surface.config.format,
+            size.width.max(1),
+            size.height.max(1),
+            &self.world,
+            quality,
+        );
+        r.set_theme(&self.gpu.queue, &self.world, theme);
+        self.mods.apply_renderer(&mut r, &self.gpu.device, &self.gpu.queue, &self.world);
+        r.timer = self.renderer.timer.take();
+        r.vfx.set_soak(self.args.particles);
+        self.renderer = r;
+        self.apply_comfort();
+        if self.args.reduced {
+            self.renderer.vfx.set_reduced(true);
+        }
+        self.visuals = Visuals::new();
+        self.arch_version = u32::MAX;
+    }
+}
+
+/// This machine's LAN address (no packet is sent: UDP `connect` only picks a route).
+fn lan_ip() -> Option<std::net::IpAddr> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+}
+
+pub struct App {
+    pub args: Args,
+    pub game: Option<Game>,
+    pub net_boot: Option<NetBoot>,
+    pub platform: Option<Box<dyn ss_platform::Platform>>,
+    pub settings: Settings,
+}
+
+impl App {
+    /// Start straight into a match (command-line options) instead of the menu.
+    fn direct(&self, platform: &dyn ss_platform::Platform) -> bool {
+        let a = &self.args;
+        a.play
+            || a.bots
+            || a.stress.is_some()
+            || a.net.is_some()
+            || a.steam_host.is_some()
+            || a.steam_join.is_some()
+            || platform.launch_lobby().is_some()
+            || a.vfx_editor
+            || a.particles.is_some()
+            || a.cards.iter().any(|c| !c.is_empty())
+            || a.law.is_some()
+            || a.map.is_some()
+            || (a.quit_after.is_some() && !a.menu)
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.game.is_some() {
+            return;
+        }
+        let platform = self.platform.take().unwrap_or_else(|| Box::<ss_platform::Offline>::default());
+        let direct = self.direct(&*platform) && !self.args.menu;
+        let settings = self.settings.clone();
+        let mut attrs = Window::default_attributes().with_title("Stackshot").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0));
+        // Steam Deck, --fullscreen or the setting: borderless fullscreen at the native resolution.
+        if self.args.fullscreen || settings.fullscreen || platform.steam_deck() {
+            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
+        let window = Arc::new(el.create_window(attrs).expect("create window"));
+        let instance = Gpu::instance(Some(Box::new(el.owned_display_handle())));
+        let surface = WindowSurface::create(&instance, window.clone()).expect("surface");
+        let gpu = pollster::block_on(Gpu::new(instance, Some(&surface))).expect("gpu");
+        let size = window.inner_size();
+        let surface = WindowSurface::configure(&gpu, surface, size.width, size.height, self.args.vsync).expect("configure surface");
+        let mut mods = load_mods_with(&self.args, &platform.workshop_dirs());
+        let (world, net, me) = crate::build_match(&self.args, &mut mods, self.net_boot.take());
+        let mut renderer =
+            Renderer::new_with_quality(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world, self.args.quality);
+        renderer.set_theme(&gpu.queue, &world, self.args.theme);
+        mods.apply_renderer(&mut renderer, &gpu.device, &gpu.queue, &world);
+        for p in &mods.problems {
+            eprintln!("mod problem: {p}");
+        }
+        renderer.vfx.set_soak(self.args.particles);
+        for k in &self.args.vfx_off {
+            renderer.vfx.toggle(*k);
+        }
+        if gpu.timestamps {
+            renderer.timer = Some(ss_render::timer::GpuTimer::new(&gpu.device, &gpu.queue));
+        }
+        let adapter = gpu.adapter_name();
+        println!("adapter: {adapter}, surface {:?} {:?}", surface.config.format, surface.config.present_mode);
+        let mut audio = if self.args.mute { ss_audio::Audio::null() } else { ss_audio::Audio::open() };
+        audio.set_arena(world.map.size.x);
+        println!("audio: {}", audio.description);
+        let input = Input::new();
+        println!("input: {} controller(s){}", input.pads.len(), input.gilrs_error.as_ref().map_or(String::new(), |e| format!(" ({e})")));
+        let n = world.players.len();
+        let human = if self.args.bots { Control::Bot } else { Control::Keyboard };
+        let mut controls = vec![Control::Bot; n];
+        controls[me.min(n - 1)] = human;
+        let mut game = Game {
+            window,
+            gpu,
+            surface,
+            renderer,
+            world,
+            visuals: Visuals::new(),
+            bots: (0..4).map(|i| Bot::new(self.args.seed ^ (i + 1))).collect(),
+            net,
+            me,
+            controls,
+            primary: Control::Keyboard,
+            timestep: FixedTimestep::default(),
+            input,
+            perf: hud::PerfStats::default(),
+            menu: hud::MenuAnim::default(),
+            front: Front::new(&settings),
+            settings,
+            attract: false,
+            quit: false,
+            arch_version: u32::MAX,
+            show_perf: self.args.stress.is_some(),
+            last: Instant::now(),
+            started: Instant::now(),
+            frames: 0,
+            line: String::with_capacity(1024),
+            adapter,
+            flash_events: Vec::with_capacity(4096),
+            legacy_flashes: self.args.legacy_flashes,
+            mod_lines: mods.lines(),
+            mods,
+            dev: self.args.dev,
+            editor: None,
+            shift: false,
+            glue: platform_glue::Glue::new(platform),
+            requests: Vec::new(),
+            args: self.args.clone(),
+            audio,
+            cues: sound::Cues::default(),
+            udp: None,
+            lobby_lines: Vec::new(),
+            pads: Vec::new(),
+            hp_last: [0.0; 4],
+            alive_last: [false; 4],
+        };
+        game.apply_settings();
+        if self.args.reduced {
+            game.renderer.vfx.set_reduced(true);
+        }
+        if !direct {
+            game.enter_attract();
+        } else {
+            let a = &self.args;
+            if game.fair() && !a.bots && a.net.is_none() {
+                game.glue.track(&game.world, game.me, false, ss_sim::cards::CardPool::builtin().len());
+            }
+            match &a.net {
+                Some(netplay::NetMode::Host { port, players }) => {
+                    let (port, players) = (*port, *players);
+                    game.enter_attract();
+                    game.host_udp(port, players);
+                }
+                Some(netplay::NetMode::Join { addr }) => {
+                    let addr = addr.clone();
+                    game.enter_attract();
+                    game.join_udp(addr);
+                }
+                _ => {}
+            }
+            if let Some(players) = a.steam_host {
+                game.steam_host(players);
+            } else if let Some(id) = a.steam_join.or_else(|| game.glue.p.launch_lobby()) {
+                game.enter_attract();
+                game.command(Cmd::SteamJoin(id));
+            }
+        }
+        if self.args.vfx_editor {
+            game.editor = Some(editor::Editor::new(&game.renderer, self.args.vfx_out.clone()));
+            game.show_perf = false;
+        }
+        self.game = Some(game);
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(g) = self.game.as_mut() else { return };
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Focused(false) => g.input.keys.release(),
+            WindowEvent::Resized(s) => {
+                g.surface.resize(&g.gpu, s.width, s.height);
+                g.renderer.resize(&g.gpu.device, s.width.max(1), s.height.max(1));
+            }
+            WindowEvent::RedrawRequested => {
+                g.frame();
+                if g.quit {
+                    if let Err(e) = g.settings.save() {
+                        eprintln!("settings: {e}");
+                    }
+                    el.exit();
+                    return;
+                }
+                if let Some(q) = self.args.quit_after {
+                    let secs = g.started.elapsed().as_secs_f32();
+                    if secs >= q {
+                        println!(
+                            "ran {:.1}s: {} frames ({:.1} fps avg), sim {:.3} ms/tick, gpu {}, projectiles {}, score {}, menu {:?}",
+                            secs,
+                            g.frames,
+                            g.frames as f32 / secs,
+                            g.perf.sim_ms,
+                            g.perf.gpu_ms.map_or("n/a".to_string(), |v| format!("{v:.2} ms")),
+                            g.world.projectiles.len(),
+                            g.world.players.iter().map(|p| p.score.to_string()).collect::<Vec<_>>().join("-"),
+                            g.front.screen(),
+                        );
+                        el.exit();
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                g.input.keys.cursor = glam::Vec2::new(position.x as f32, position.y as f32);
+                g.input.mouse_moved = true;
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let down = state == ElementState::Pressed;
+                if g.front.active() {
+                    if down && button == MouseButton::Left {
+                        g.input.clicked = true;
+                    }
+                    return;
+                }
+                match button {
+                    MouseButton::Left => g.input.keys.fire = down,
+                    MouseButton::Right => g.input.keys.block = down,
+                    _ => {}
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => g.shift = m.state().shift_key(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                let down = event.state == ElementState::Pressed;
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                if g.front.active() {
+                    // Menus: letters type into a focused text field instead of navigating.
+                    let typing = g.front.text_focus
+                        && !matches!(
+                            code,
+                            KeyCode::ArrowUp
+                                | KeyCode::ArrowDown
+                                | KeyCode::ArrowLeft
+                                | KeyCode::ArrowRight
+                                | KeyCode::Enter
+                                | KeyCode::NumpadEnter
+                                | KeyCode::Escape
+                                | KeyCode::Backspace
+                        );
+                    if typing {
+                        if down && let Some(t) = &event.text {
+                            g.input.typed.push_str(t);
+                        }
+                    } else if down {
+                        g.input.key(code, true);
+                    }
+                    return;
+                }
+                if let Some(ed) = g.editor.as_mut()
+                    && down
+                    && !matches!(code, KeyCode::Escape | KeyCode::F3 | KeyCode::F4 | KeyCode::F5)
+                {
+                    ed.key(&mut g.renderer, &g.gpu.queue, code, g.shift);
+                    return;
+                }
+                let k = &mut g.input.keys;
+                match code {
+                    KeyCode::KeyA | KeyCode::ArrowLeft => k.left = down,
+                    KeyCode::KeyD | KeyCode::ArrowRight => k.right = down,
+                    KeyCode::KeyW | KeyCode::Space | KeyCode::ArrowUp => k.jump = down,
+                    KeyCode::KeyS => k.block = down,
+                    KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::KeyE => k.ability = down,
+                    KeyCode::F3 if down && !event.repeat => g.show_perf = !g.show_perf,
+                    KeyCode::KeyT if down && !event.repeat => {
+                        let next = g.renderer.theme.next();
+                        g.renderer.set_theme(&g.gpu.queue, &g.world, next);
+                        g.settings.theme = next.name.to_string();
+                    }
+                    KeyCode::F4 if down && !event.repeat => {
+                        let q = g.renderer.vfx.cycle_quality();
+                        g.settings.quality = q.name().to_string();
+                        g.perf.toast(format!("VFX QUALITY: {}", q.name().to_uppercase()));
+                    }
+                    KeyCode::F5 if down && !event.repeat => {
+                        let on = !g.renderer.vfx.reduced();
+                        if on {
+                            g.renderer.vfx.set_reduced(true);
+                        } else {
+                            g.renderer.vfx.set_comfort(1.0, 1.0);
+                        }
+                        g.perf.toast(format!("REDUCED SHAKE/FLASH: {}", if on { "ON" } else { "OFF" }));
+                    }
+                    KeyCode::F6 | KeyCode::F7 | KeyCode::F8 | KeyCode::F9 if down && !event.repeat => {
+                        let (kind, name) = match code {
+                            KeyCode::F6 => (SliderKind::Decals, "DECALS"),
+                            KeyCode::F7 => (SliderKind::Lights, "LIGHTS"),
+                            KeyCode::F8 => (SliderKind::Distortion, "DISTORTION"),
+                            _ => (SliderKind::Particles, "PARTICLES"),
+                        };
+                        let v = g.renderer.vfx.toggle(kind);
+                        g.perf.toast(format!("{name}: {}", if v > 0.0 { "ON" } else { "OFF" }));
+                    }
+                    KeyCode::Escape if down && !event.repeat => g.input.push(Source::Keyboard, Action::Back),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(g) = &self.game {
+            g.window.request_redraw();
+        }
+    }
+}

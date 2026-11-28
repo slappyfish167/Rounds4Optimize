@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use ss_net::lobby::{Client, ClientStatus, Host, HostStatus, SIM_VERSION, Setup};
+use ss_net::lobby::Setup;
 use ss_net::transport::Link;
 use ss_net::{Config, Session, SimNet, State, Transport};
 use ss_sim::bot::Bot;
@@ -186,68 +186,4 @@ pub fn parse_link(s: &str) -> Option<Link> {
     let loss: f32 = it.next().map_or(Some(0.0), |v| v.trim().trim_end_matches('%').parse().ok())?;
     let loss = if loss > 1.0 { loss / 100.0 } else { loss };
     Some(Link { latency_ms, jitter_ms, loss: loss.clamp(0.0, 0.9), dup: 0.02 })
-}
-
-/// Blocking lobby for `--host` / `--join` (console feedback; Ctrl-C cancels).
-/// Returns the transport, our player index and the shared setup.
-pub fn lobby(
-    mode: &NetMode,
-    mod_hash: u64,
-    make_setup: &dyn Fn() -> Setup,
-    check: &mut dyn FnMut(&Setup) -> u64,
-) -> Result<(Box<dyn Transport>, u8, Setup), String> {
-    match mode {
-        NetMode::Host { port, players } => {
-            let mut setup = make_setup();
-            setup.players = *players;
-            setup.initial_checksum = check(&setup);
-            let mut host =
-                Host::new(&format!("0.0.0.0:{port}"), setup.clone(), mod_hash).map_err(|e| format!("cannot listen on port {port}: {e}"))?;
-            println!("hosting on {} for {} players (sim v{SIM_VERSION}, mod hash {mod_hash:016x}); waiting...", host.local_addr(), players);
-            let mut last = usize::MAX;
-            let mut shown = 0;
-            loop {
-                match host.poll() {
-                    HostStatus::Waiting { joined, needed } => {
-                        if joined != last {
-                            println!("  {joined}/{needed} players joined");
-                            last = joined;
-                        }
-                    }
-                    HostStatus::Ready => break,
-                    HostStatus::Failed(e) => return Err(e),
-                }
-                for r in host.rejected.iter().skip(shown) {
-                    println!("  refused: {r}");
-                }
-                shown = host.rejected.len();
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            let (t, me) = host.finish();
-            Ok((Box::new(t), me, setup))
-        }
-        NetMode::Join { addr } => {
-            let mut c = Client::connect(addr, mod_hash).map_err(|e| format!("cannot connect to {addr}: {e}"))?;
-            println!("joining {addr} (sim v{SIM_VERSION}, mod hash {mod_hash:016x})...");
-            let t0 = Instant::now();
-            loop {
-                match c.poll() {
-                    ClientStatus::Welcomed(i, setup) => {
-                        println!("  welcome: you are player {}, {} players, map {:?}", i + 1, setup.players, setup.map);
-                        c.confirm(check(&setup))?;
-                    }
-                    ClientStatus::Rejected(why) => return Err(format!("refused: {why}")),
-                    ClientStatus::Ready => break,
-                    ClientStatus::Connecting | ClientStatus::Waiting => {}
-                }
-                if t0.elapsed().as_secs() > 60 {
-                    return Err("timed out waiting for the host".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            let (t, me, setup) = c.finish().ok_or("lobby ended without a roster")?;
-            Ok((Box::new(t), me, setup))
-        }
-        NetMode::Sim { .. } => Err("not a network lobby".into()),
-    }
 }

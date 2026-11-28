@@ -29,7 +29,29 @@ impl Style {
     pub const INK: u32 = 0x0A0D1A;
     /// Player / owner colours: hot pink, cyan, lime, amber.
     pub const OWNERS: [u32; 4] = [0xFF3D7F, 0x3DF5FF, 0xB6FF3D, 0xFFB23D];
+    /// Colourblind-safe owner colours, after the Okabe-Ito set (orange, sky blue,
+    /// yellow, reddish purple), brightened for a dark backdrop. They differ in
+    /// lightness as well as hue, so they stay apart under protan, deutan and tritan
+    /// vision and in greyscale.
+    pub const OWNERS_COLORBLIND: [u32; 4] = [0xFF8A1F, 0x4DB8FF, 0xF6EE5A, 0xD77FC6];
+
+    /// The active owner palette (see [`Style::set_colorblind`]).
+    pub fn owners() -> [u32; 4] {
+        if COLORBLIND.load(std::sync::atomic::Ordering::Relaxed) { Self::OWNERS_COLORBLIND } else { Self::OWNERS }
+    }
+
+    /// Switch the owner palette. Cosmetic only; the renderer must refresh its
+    /// palette afterwards (`Renderer::refresh_owner_colors`).
+    pub fn set_colorblind(on: bool) {
+        COLORBLIND.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn colorblind() -> bool {
+        COLORBLIND.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
+
+static COLORBLIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Pre-blob-pass name, kept so older call sites keep compiling.
 pub type NeonInk = Style;
@@ -97,6 +119,7 @@ impl Theme {
     };
 
     pub const ALL: [Theme; 3] = [Self::SLATE_PINK, Self::ICE, Self::SAND];
+    pub const NAMES: [&'static str; 3] = [Self::SLATE_PINK.name, Self::ICE.name, Self::SAND.name];
     pub const DEFAULT: Theme = Self::SLATE_PINK;
 
     pub fn by_name(name: &str) -> Option<Theme> {

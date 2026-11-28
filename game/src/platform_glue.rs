@@ -68,12 +68,6 @@ impl Glue {
         self.tracker = Some(t);
     }
 
-    pub fn retarget(&mut self, world: &World, me: usize, online: bool) {
-        if let Some(t) = self.tracker.as_mut() {
-            t.rebase(world, me, online);
-        }
-    }
-
     pub fn overlay_active(&self) -> bool {
         self.overlay
     }
@@ -93,6 +87,20 @@ impl Glue {
         self.p.leave_lobby();
         self.p.join_lobby(lobby);
         self.flow = Some(LobbyFlow::client(mod_hash));
+    }
+
+    /// Leave / cancel any Steam lobby (back to the menu).
+    pub fn leave(&mut self) {
+        if self.flow.take().is_some() || self.lobby_line.is_some() {
+            self.p.leave_lobby();
+        }
+        self.lobby_line = None;
+        self.workshop_wait = None;
+    }
+
+    /// Stop counting achievements (menu demo, debug matches).
+    pub fn untrack(&mut self) {
+        self.tracker = None;
     }
 
     /// After a Workshop-triggered mod reload.

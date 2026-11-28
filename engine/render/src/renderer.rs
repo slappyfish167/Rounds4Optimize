@@ -133,6 +133,8 @@ struct Targets {
 pub struct Renderer {
     pub output_format: wgpu::TextureFormat,
     pub post: PostSettings,
+    /// Accessibility: strength of the white flash on damaged players (0..1).
+    pub flash_scale: f32,
     /// Map skin; change with [`Renderer::set_theme`].
     pub theme: Theme,
     pub stats: RenderStats,
@@ -525,7 +527,7 @@ impl Renderer {
 
         // VFX: particle pool, decals, lights, distortion.
         let mut vfx = Vfx::new(quality);
-        let owner_rgb: Vec<[f32; 3]> = Style::OWNERS
+        let owner_rgb: Vec<[f32; 3]> = Style::owners()
             .iter()
             .map(|c| {
                 let l = hex(*c);
@@ -553,6 +555,7 @@ impl Renderer {
         Self {
             output_format,
             post: PostSettings::default(),
+            flash_scale: 1.0,
             stats: RenderStats::default(),
             globals_buf,
             palette_buf,
@@ -679,7 +682,7 @@ impl Renderer {
 
     fn build_palette(world: &World, theme: &Theme, trail_scale: f32, styles: &[u32]) -> Palette {
         let mut owner = [[1.0; 4]; 8];
-        for (i, c) in Style::OWNERS.iter().enumerate() {
+        for (i, c) in Style::owners().iter().enumerate() {
             owner[i] = hex(*c);
             owner[i + 4] = hex(*c);
         }
@@ -730,6 +733,19 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&Self::build_palette(world, &self.theme, self.trail_scale, &self.style_hashes)),
         );
+    }
+
+    /// Re-read the owner palette (after `Style::set_colorblind`): bullets, VFX, players.
+    pub fn refresh_owner_colors(&mut self, queue: &wgpu::Queue, world: &World) {
+        let owner_rgb: Vec<[f32; 3]> = Style::owners()
+            .iter()
+            .map(|c| {
+                let l = hex(*c);
+                [l[0], l[1], l[2]]
+            })
+            .collect();
+        self.vfx.set_owner_colors(&owner_rgb);
+        self.refresh_palette(queue, world);
     }
 
     /// Re-skin the map (blocks, backdrop, light) by data.
@@ -994,12 +1010,12 @@ impl Renderer {
             let a = &vis.players[pl.index as usize & 3];
             let pos = pl.prev.lerp(pl.pos, alpha);
             let sc = a.scale();
-            let col = hex(Style::OWNERS[pl.index as usize & 3]);
+            let col = hex(Style::owners()[pl.index as usize & 3]);
             let block_cd = (pl.block_cooldown / pl.tuning.block_cooldown.max(0.01)).clamp(0.0, 1.0);
             players[np] = PlayerInst {
                 a: [pos.x, pos.y, sc.x, sc.y],
                 b: [pl.aim.x, pl.aim.y, a.lean, a.recoil],
-                c: [col[0], col[1], col[2], a.hit_flash],
+                c: [col[0], col[1], col[2], a.hit_flash * self.flash_scale],
                 d: [(pl.hp / pl.max_hp).clamp(0.0, 1.0), a.shield, a.blink, block_cd],
             };
             np += 1;

@@ -69,7 +69,7 @@ impl Default for Visuals {
 
 impl Visuals {
     pub fn new() -> Self {
-        let owner_colors = Style::OWNERS.map(|c| {
+        let owner_colors = Style::owners().map(|c| {
             let l = hex(c);
             [l[0], l[1], l[2]]
         });
@@ -83,6 +83,14 @@ impl Visuals {
             rng: 0x9E37_79B9,
             dropped: 0,
         }
+    }
+
+    /// Re-read the owner palette (colourblind mode switch).
+    pub fn refresh_colors(&mut self) {
+        self.owner_colors = Style::owners().map(|c| {
+            let l = hex(c);
+            [l[0], l[1], l[2]]
+        });
     }
 
     fn rand(&mut self) -> f32 {

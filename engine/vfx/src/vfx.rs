@@ -141,6 +141,7 @@ pub struct Vfx {
     pub dedupe: EventDedupe,
     pub stats: VfxStats,
     reduced: bool,
+    comfort: Reduced,
     emitters: Vec<EmitterDef>,
     effects: Vec<EffectDef>,
     /// Named (mod) effects for `VisualKind::Custom`: (name hash, name, def).
@@ -195,6 +196,7 @@ impl Vfx {
             dedupe: EventDedupe::new(4096),
             stats: VfxStats::default(),
             reduced: false,
+            comfort: Reduced::OFF,
             emitters: default_emitters(),
             effects: default_effects(),
             custom: Vec::new(),
@@ -282,6 +284,7 @@ impl Vfx {
     pub fn set_reduced(&mut self, on: bool) {
         self.reduced = on;
         let r = if on { Reduced::ON } else { Reduced::OFF };
+        self.comfort = r;
         self.apply_juice_scales(r);
     }
 
@@ -289,8 +292,24 @@ impl Vfx {
         self.reduced
     }
 
+    /// Accessibility sliders (0..1 each): `shake` scales screen shake and camera
+    /// punch (hit-stop is off below 0.5); `flash` scales chromatic pulses,
+    /// distortion and light flashes. (1, 1) is the full effect; `set_reduced(true)`
+    /// is a preset of these.
+    pub fn set_comfort(&mut self, shake: f32, flash: f32) {
+        let (s, f) = (shake.clamp(0.0, 1.0), flash.clamp(0.0, 1.0));
+        self.comfort = Reduced { shake: s, punch: s, pulse: f, distortion: 0.15 + 0.85 * f, lights: 0.3 + 0.7 * f, hitstop: s >= 0.5 };
+        self.reduced = s < 1.0 || f < 1.0;
+        let r = self.comfort;
+        self.apply_juice_scales(r);
+    }
+
+    pub fn comfort(&self) -> Reduced {
+        self.comfort
+    }
+
     fn reduced_params(&self) -> Reduced {
-        if self.reduced { Reduced::ON } else { Reduced::OFF }
+        self.comfort
     }
 
     fn apply_juice_scales(&mut self, r: Reduced) {
@@ -921,6 +940,26 @@ mod tests {
         b.consume(&[ev(VisualKind::Kill, 1, 34.0)]);
         assert!(b.juice.trauma() < normal * 0.5);
         assert!(!b.hitstop_active());
+    }
+
+    #[test]
+    fn comfort_sliders_scale_shake_and_flashes() {
+        let kill = [ev(VisualKind::Kill, 1, 34.0)];
+        let mut full = Vfx::new(Quality::High);
+        full.consume(&kill);
+        let mut none = Vfx::new(Quality::High);
+        none.set_comfort(0.0, 0.0);
+        none.consume(&kill);
+        assert!(none.juice.trauma() < full.juice.trauma() * 0.05, "no shake");
+        assert!(!none.hitstop_active());
+        assert!(none.comfort().pulse == 0.0 && none.comfort().lights < 0.5);
+        let mut half = Vfx::new(Quality::High);
+        half.set_comfort(0.5, 1.0);
+        half.consume(&kill);
+        assert!(half.juice.trauma() < full.juice.trauma() && half.juice.trauma() > none.juice.trauma());
+        // Back to full strength restores the defaults.
+        half.set_comfort(1.0, 1.0);
+        assert!(!half.reduced());
     }
 
     #[test]

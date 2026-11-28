@@ -58,6 +58,25 @@ impl PerfStats {
     }
 }
 
+/// Accessibility / mode options for the HUD.
+#[derive(Clone, Copy)]
+pub struct HudOpts {
+    /// Text size multiplier (1, 1.5, 2).
+    pub scale: f32,
+    /// "P1".."P4" tags above players.
+    pub tags: bool,
+    /// Attract demo behind the menu: no scores, no pick/vote screens.
+    pub hidden: bool,
+    /// Mod problems (shown in red even with the overlay off).
+    pub mod_problems: usize,
+}
+
+impl Default for HudOpts {
+    fn default() -> Self {
+        Self { scale: 1.0, tags: false, hidden: false, mod_problems: 0 }
+    }
+}
+
 /// Cosmetic menu animation state (hover easing).
 #[derive(Default)]
 pub struct MenuAnim {
@@ -77,7 +96,7 @@ impl MenuAnim {
 const NAMES: [&str; 4] = ["PINK", "CYAN", "LIME", "AMBER"];
 
 fn owner(i: usize) -> [f32; 4] {
-    hex(Style::OWNERS[i & 3])
+    hex(Style::owners()[i & 3])
 }
 
 fn parse_hex(s: &str) -> [f32; 4] {
@@ -283,13 +302,32 @@ pub fn build(
     adapter: &str,
     mods: &[String],
     line: &mut String,
+    opts: HudOpts,
 ) {
     let (w, h) = r.size();
     let (wf, hf) = (w as f32, h as f32);
-    let ui = (hf / 540.0).max(1.0).round();
+    let ui = ((hf / 540.0).max(1.0).round() * opts.scale).round();
     let u = (hf / 540.0).max(0.6);
     r.text.clear();
     r.extras.ui.clear();
+    if opts.hidden {
+        menu.ease(None, dt);
+        if show_perf {
+            overlay(r, world, perf, adapter, mods, line, ui, hf);
+        }
+        return;
+    }
+    if opts.tags && matches!(world.phase, RoundPhase::Fighting | RoundPhase::Ending { .. }) {
+        for p in world.players.iter().filter(|p| p.alive) {
+            let pos = p.prev.lerp(p.pos, alpha) + Vec2::new(0.0, 1.45);
+            let sp = r.world_to_screen(world, pos);
+            line.clear();
+            let _ = write!(line, "P{}", p.index + 1);
+            let tw = TextBatch::width(line, ui);
+            r.text.draw(sp.x - tw * 0.5 + ui, sp.y + ui, ui, [0.0, 0.0, 0.0, 0.7], line);
+            r.text.draw(sp.x - tw * 0.5, sp.y, ui, owner(p.index as usize), line);
+        }
+    }
 
     // Scores, round, active law.
     if world.players.len() >= 2 {
@@ -377,7 +415,7 @@ pub fn build(
             if n == 4 {
                 centered(r, 62.0 * ui, ui, [1.0, 0.85, 0.4, 1.0], "UNDERDOG: 4 CHOICES");
             }
-            centered(r, 72.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], "A/D choose    SPACE / CLICK take");
+            centered(r, 72.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], "A/D or STICK choose    SPACE / CLICK / (A) take");
         }
         RoundPhase::Voting(vs) => {
             backdrop(r, 0.72);
@@ -439,18 +477,23 @@ pub fn build(
     }
     if !show_perf {
         // Always surface mod problems, even with the overlay off.
-        if mods.len() > 1 {
+        if opts.mod_problems > 0 {
             line.clear();
-            let _ = write!(line, "{} mod problem(s): F3 for details", mods.len() - 1);
+            let _ = write!(line, "{} mod problem(s): F3 for details", opts.mod_problems);
             let mw = TextBatch::width(line, ui);
             r.text.draw(wf - mw - 12.0 * ui, 22.0 * ui, ui, [1.0, 0.4, 0.4, 1.0], line);
         }
         return;
     }
+    overlay(r, world, perf, adapter, mods, line, ui, hf);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overlay(r: &mut Renderer, world: &World, perf: &PerfStats, adapter: &str, mods: &[String], line: &mut String, ui: f32, hf: f32) {
     let st = r.stats;
     let ws = world.stats;
     line.clear();
-    let _ = writeln!(line, "STACKSHOT  M5   [F3] overlay  [F4] quality [F5] reduced [F6-9] toggles");
+    let _ = writeln!(line, "STACKSHOT  M7   [F3] overlay  [F4] quality [F5] reduced [F6-9] toggles");
     let _ = writeln!(line, "{adapter}");
     let _ = writeln!(line, "fps {:>6.1}   frame {:>6.2} ms", perf.fps, perf.frame_ms);
     let _ = writeln!(line, "sim {:>6.3} ms/tick  x{} ticks", perf.sim_ms, perf.sim_ticks);
