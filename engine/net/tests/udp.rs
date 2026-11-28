@@ -9,11 +9,12 @@ use ss_sim::bot::Bot;
 use ss_sim::{SimConfig, World};
 
 fn world(setup: &Setup) -> World {
-    World::new(SimConfig { seed: setup.seed, players: setup.players, ..Default::default() })
+    World::new(SimConfig { seed: setup.seed, players: setup.players, ruleset: setup.ruleset, ..Default::default() })
 }
 
 fn setup() -> (Setup, u64) {
-    let mut s = Setup { seed: 4242, players: 2, input_delay: 3, map: "Foundry".into(), initial_checksum: 0 };
+    let ruleset = ss_sim::Ruleset { rounds_to_win: 3, ..Default::default() };
+    let mut s = Setup { seed: 4242, players: 2, input_delay: 3, map: "Foundry".into(), ruleset, initial_checksum: 0 };
     s.initial_checksum = world(&s).checksum();
     (s, 0xFEED_FACE_CAFE_BEEF)
 }

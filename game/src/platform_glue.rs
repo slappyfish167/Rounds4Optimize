@@ -31,6 +31,8 @@ pub struct Glue {
     tracker: Option<Tracker>,
     flow: Option<LobbyFlow>,
     lobby_line: Option<String>,
+    /// Read-only summary of the lobby's match rules (host's rules; clients can't edit them).
+    rules_lines: Vec<String>,
     lobby_members: (usize, usize),
     invited: bool,
     /// Waiting for Workshop downloads before retrying a lobby.
@@ -49,6 +51,7 @@ impl Glue {
             tracker: None,
             flow: None,
             lobby_line: None,
+            rules_lines: Vec::new(),
             lobby_members: (0, 0),
             invited: false,
             workshop_wait: None,
@@ -74,6 +77,7 @@ impl Glue {
 
     /// Host a lobby; friends are invited through the overlay.
     pub fn host(&mut self, setup: Setup, mod_hash: u64, workshop: Vec<u64>) -> Result<(), String> {
+        self.rules_lines = crate::frontend::rules_summary(&setup.ruleset);
         if !self.p.online_services() {
             return Err("hosting a Steam lobby needs the Steam client running (and a `--features steam` build)".into());
         }
@@ -196,10 +200,14 @@ impl Glue {
                 let hint = if flow.is_host() { "  SHIFT+TAB TO INVITE FRIENDS" } else { "  WAITING FOR THE HOST" };
                 self.lobby_line = Some(format!("LOBBY {members}/{needed}{hint}"));
             }
-            FlowStatus::NeedsCheck(setup) => out.push(Request::Check(setup)),
+            FlowStatus::NeedsCheck(setup) => {
+                self.rules_lines = crate::frontend::rules_summary(&setup.ruleset);
+                out.push(Request::Check(setup));
+            }
             FlowStatus::Started { roster, me, setup } => {
                 self.flow = None;
                 self.lobby_line = None;
+                self.rules_lines.clear();
                 match self.p.transport(&roster) {
                     Some(transport) => out.push(Request::Start { transport, me, setup }),
                     None => out.push(Request::Toast("NO NETWORK TRANSPORT".into())),
@@ -208,6 +216,7 @@ impl Glue {
             FlowStatus::Refused { reason, workshop } => {
                 self.flow = None;
                 self.lobby_line = None;
+                self.rules_lines.clear();
                 if !workshop.is_empty() && self.p.online_services() && reason.contains("mod set") {
                     out.push(Request::Toast("DOWNLOADING THE HOST'S WORKSHOP MODS...".into()));
                     self.p.subscribe_workshop(&workshop);
@@ -251,6 +260,7 @@ impl Glue {
         )];
         if let Some(l) = &self.lobby_line {
             v.push(l.clone());
+            v.extend(self.rules_lines.iter().cloned());
         }
         if self.workshop_wait.is_some() {
             v.push("workshop: downloading the host's mods...".into());

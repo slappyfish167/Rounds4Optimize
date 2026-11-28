@@ -2513,6 +2513,11 @@ impl World {
                 h.u32(c as u32);
             }
         }
+        // The rules (constant per match, so this mostly guards the initial-state check).
+        let rules = self.ruleset.encode();
+        for c in rules.chunks_exact(4) {
+            h.u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
         // Menu state and statuses the fight checksum above doesn't otherwise see.
         match self.phase {
             RoundPhase::Picking(ps) => {
