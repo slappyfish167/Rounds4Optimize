@@ -1,0 +1,120 @@
+# Cards: categories, the draft filter, and card batch 2
+
+Status: implemented on branch `cards-categories` (sim version 3).
+
+## Categories
+
+Every card has one **primary category** and up to three optional secondary **tags**. The set is fixed (an enum in the sim, `ss_sim::cards::Category`). Its declaration order is the bit order of the filter bitmask, so new categories may only be appended.
+
+| category | meaning | core cards |
+|---|---|---|
+| `Offense` | raw damage, fire rate, kill pressure | 10 |
+| `Defense` | HP, block, parry, sustain | 13 |
+| `Mobility` | run speed, jumps, repositioning | 6 |
+| `Projectile` | how bullets fly: bounces, homing, splits, gravity, range | 8 |
+| `Utility` | ammo, reloads, status effects, control, economy | 8 |
+| `Chaos` | wild, swingy, board-flooding effects | 6 |
+| `Ability` | base abilities and ability modifiers (the Ability Slot) | 16 |
+
+Rules:
+
+* `category` is a card field in RON (`category: Chaos`). **Every core card declares it** (a unit test enforces this). Base abilities and ability modifiers must be `Ability`, and nothing else may be.
+* **Default (decided here):** the field is optional for mod cards, so mods written for API 1.0 keep loading. A missing category defaults deterministically from the card kind: `BaseAbility`/`AbilityModifier` become `Ability`, everything else becomes `Utility`. An unknown name is a load error (the mod is disabled and the error shows in the overlay), and so is a tag that repeats the primary category, a duplicate tag or more than three tags. Mod API bumped to 1.1.0 (additive).
+* **Tags are display only.** The draft filter looks at the primary category only, so "Chaos off" never removes a card whose primary category is something else. This keeps the toggles predictable: every card sits under exactly one header in the menu.
+
+Assignment notes for the existing pool: parry cards are `Defense` (their payoff is often offensive, so they carry `Offense`/`Utility` tags). `Equalizer` and `Frostbite` are `Utility` (control). `Fireworks` and `Chain Letter` are `Chaos`.
+
+## Draft filter (`CardFilter`)
+
+`ss_sim::CardFilter { disabled_categories: u16, disabled_cards: Vec<String> }` lives in `engine/sim/src/card_filter.rs`. It is self-contained so the game-mode `Ruleset` can embed it later as its `banned_cards` (plus a category mask).
+
+* Passed in through `SimConfig.card_filter`. `World::new` resolves it once to per-index flags on the `CardPool` (`CardPool::set_filter`). `CardPool::eligible` returns false for filtered cards, so `start_pick` never offers one. `CardPool::extend` and `World::replace_cards` (mod hot reload) resolve it again against the new indices.
+* Unknown ids are ignored, the same way on every peer (all peers load the same pool, which the mod-set hash proves).
+* **Checksum:** `World::checksum` hashes `CardPool::filter_digest()` (category bits plus the resolved disabled indices). That makes the filter part of the initial-state check, so a client with a different filter is refused at join. The filter can't change mid-match, so it is **not** in rollback snapshots.
+* **Empty pool:** if the filter leaves no cards on, `begin_drafts` skips the pick phase and goes straight to the law vote or the next round. If cards remain but none is eligible for a picker (for example only ability modifiers are on and the picker has no ability), that picker is skipped without an offer (existing `start_pick` behaviour).
+* Debug `--cards0/1` and `give_card` ignore the filter on purpose (tests and debugging).
+* **Wire format:** card ids travel as FNV-1a hashes (`name_hash`) to keep the UDP `Welcome` inside one 2 KB datagram: `u16 categories, u16 n, n × u32`. A received entry is stored as `"#xxxxxxxx"` and matches the card whose id hashes to it. A filter keeps at most `MAX_FILTER_CARDS = 384` ids (sorted, first ones kept). Steam lobbies carry the same data as text in the `cards` key (`CardFilter::to_text` / `from_text`).
+
+### Menu
+
+`CARD POOL: …` on the Local screen and the Online screen (it applies to games you host) opens the card-pool screen:
+
+* `ENABLE ALL` clears the filter. **`RESET` (decided here) undoes the changes made since the screen was opened.** There is no saved default, since the default is "everything on".
+* One `== CATEGORY (n) ==` toggle row per category, each followed by its cards (`NAME [RARITY]`, ON/OFF). Cards in a disabled category are greyed out and show `CATEGORY OFF`, and keyboard/pad navigation skips them.
+* Long screens scroll: the view follows the cursor, with "MORE ABOVE/BELOW" markers. Short screens keep the old shrink-to-fit behaviour.
+* The filter isn't saved between sessions (**default**; the game-mode presets will cover saving). Quick Match, the attract demo and the Steam practice match always use the full pool.
+
+## New primitive: `Recoil { speed }`
+
+Pushes the holder along `-aim` by `speed` m/s (added to velocity). The result is capped at `MAX_RECOIL_SPEED = 32` m/s, unless the holder was already moving faster, in which case recoil can't add to that speed. Frozen or dead holders are not pushed. It only touches the holder's own velocity, which is snapshotted state, so it is deterministic and rollback-safe, and it costs no allocation. Mobility had only one card and no "on X, move" primitive. Recoil gives mobility cards a trigger-driven move without a new status timer.
+
+Considered and **not** added (would need a bigger primitive): a temporary self speed buff ("Haste", needs a new player status field), piercing bullets (projectile/collision change), and on-jump/on-land triggers (new event kinds).
+
+## Card batch 2 (17 cards)
+
+Rarity budget follows the existing pool: Common = one clear upside with a modest cost, Uncommon = a build-defining effect or two upsides with a real cost, Rare = an effect that changes how rounds play. The pool had thin Mobility (1), Chaos (2) and Utility (4) categories, so most new cards fill those.
+
+### Mobility
+
+**Featherweight** (`core:featherweight`), Mobility, Common
+`+15% move speed, +10% jump, −10% Max HP`. Intent: a cheap, plain mobility pick like Spring Heels, paid for with HP. Counter: burst damage (Heavy Payload, Pop Rocks) punishes the lower HP.
+
+**Cloud Hopper** (`core:cloud_hopper`), Mobility, Uncommon
+`+2 air jumps, −5% jump`. Intent: air control for dodging and vertical play. Uncommon because two air jumps stack quickly with Spring Heels. Counter: homing (Seeker Swarm), Static Leash zaps, splash (Mortar Mood).
+
+**Recoil Jets** (`core:recoil_jets`), Mobility (tag Chaos), Uncommon
+`On fire: recoil 9 m/s; −10% fire rate`. Intent: aim down and fire to hover or rocket-jump, and kite by firing at the enemy. The upside grows with fire rate, but the speed cap bounds it. Counter: being pushed backwards while shooting forwards makes chasing hard, so play aggressive. It is also unreliable near walls.
+
+**Sidestep** (`core:sidestep`), Mobility (tag Defense), Common
+`On guard: recoil 13 m/s`. Intent: starting a block hops you back, away from your aim, so you can defend and reposition in one move. Counter: block-baiting, and explosions that reach past the hop.
+
+**Run and Gun** (`core:run_and_gun`), Mobility (tag Utility), Common
+`+25% move speed, +8° spread, −15% reload time`. Intent: a pick for players who keep moving, at the cost of accuracy. Counter: range builds (Laser Line, Marksman) win at a distance.
+
+### Chaos
+
+**Loose Cannon** (`core:loose_cannon`), Chaos (tag Projectile), Uncommon
+`+2 bullets, +70° spread, +2 bounces, −40% damage, +50% knockback`. Intent: a messy wall of bouncing shots. Hard to aim, it gets value from the room. Counter: Thick Skin and block, because each pellet is weak.
+
+**Minelayer** (`core:minelayer`), Chaos (tag Offense), Uncommon
+`On fire: 1.2 s fuse at the muzzle (1.8 m, 14 dmg); −15% fire rate`. Intent: area denial. Every shot drops a mine where you stood. Fuses share the global 64-fuse cap. Counter: stay out of the holder's path. Nullify Pulse and Shockwave Clear erase mines, and blocks and parries stop explosions.
+
+**Up Is Down** (`core:up_is_down`), Chaos (tag Projectile), Common
+`+(−0.7) bullet gravity (bullets fall up), +1 bounce, +15% damage`. Intent: shots arc upwards, so you can hit players on higher platforms from below. It combines oddly with Mortar Mood (up-mortars) and is cancelled by Laser Line. Counter: get above the holder's arc, or below them.
+
+**Event Horizon** (`core:event_horizon`), Chaos (tag Projectile), Rare
+`On fizzle: 1.2 s gravity well (2.8 m, strength 35); −20% range`. Intent: dead bullets leave small attractors that bend *every* bullet nearby, yours and theirs. Swingy, so it is Rare. Fields share the 32-field cap. Counter: the wells also pull your own bullets in, so the opponent can use them too. Nullify Pulse erases wells.
+
+### Utility
+
+**Scavenger** (`core:scavenger`), Utility (tag Defense), Uncommon
+`On kill: heal 20% Max HP, refill magazine, reset block`. Intent: rewards closing out fights in 3–4 player games. Counter: in 1v1 a kill ends the round, so it does less there. That is acceptable for an Uncommon.
+
+**Tar Rounds** (`core:tar_rounds`), Utility, Common
+`On hit: slow 25% 1 s. On bounce: slow zone 1.6 m for 1.5 s; −10% bullet speed`. Intent: a weaker Frostbite with board control from ricochets. Counter: mobility cards, and Phase Dash.
+
+**Tactical Reload** (`core:tactical_reload`), Utility (tag Defense), Common
+`On block: +2 bullets in the magazine; −10% reload time`. Intent: rewards blocking with faster return fire, so blocking has an offensive payoff. Counter: don't feed it blocks. Use unblockable lasers (Phantom Counter) and burn.
+
+**Smoke Screen** (`core:smoke_screen`), Utility (tag Defense), Uncommon
+`On guard: bullet-slow field 2.6 m for 1.2 s`. Intent: guard creates a bubble that bullets crawl through, so the holder can step out of a spray. It is like Afterimage, but triggered by guard instead of an ability. Counter: slowed bullets still land if you wait. Explosions and lasers ignore the field.
+
+### Offense
+
+**Marksman** (`core:marksman`), Offense (tag Projectile), Uncommon
+`+60% damage, −30% fire rate, +40% bullet speed, −50% spread`. Intent: rewards precise aim. It is the opposite of Scatterbrain and Hair Trigger. Counter: block and parry (each shot is worth more to stop), and mobility.
+
+**Double Tap** (`core:double_tap`), Offense, Common
+`+1 bullet, +4° spread, −30% damage`. Intent: a small DPS gain (2 × 0.7 = 1.4×) for a Common, and more on-hit triggers per shot. Counter: Thick Skin, block.
+
+**Point Blank** (`core:point_blank`), Offense, Common
+`+45% damage, −55% range, +60% knockback`. Intent: a close-range build. It pairs with mobility cards. Counter: keep your distance. Range builds win at a distance.
+
+**Executioner** (`core:executioner`), Offense, Rare
+`On kill: next shot +80% damage and +30% size, refill magazine`. Intent: snowballs in free-for-all matches with three or more players. The charge is capped by the existing `ChargeShot` limits (×5 damage, ×2 size). Counter: Equalizer (Rare) disables the leader's strongest card. In 1v1 a kill ends the round.
+
+## Balance defaults and open items
+
+* All numbers above are first-pass values. They have not been playtested with humans. Bots draft them, and the full test suite plays matches with them.
+* Category sizes after the batch: Mobility 6, Chaos 6, Utility 8. Defense (13) is still the largest generic category because of the parry cards. Future batches should favour Projectile and Chaos.
+* Open: whether disabled-category cards should still be grantable through a future `starting_cards` ruleset field (the game-mode work). Today the filter only gates drafts.

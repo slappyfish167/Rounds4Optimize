@@ -14,7 +14,7 @@ use ss_render::color::{Style, Theme};
 use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
 use ss_sim::bot::Bot;
 use ss_sim::events::VisualEvent;
-use ss_sim::{PlayerInput, World};
+use ss_sim::{CardFilter, PlayerInput, World};
 use ss_vfx::{Quality, SliderKind};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -26,7 +26,8 @@ use crate::frontend::{Cmd, Ctx, Front, Screen, SlotChoice};
 use crate::input::{Action, Input, Source};
 use crate::settings::Settings;
 use crate::{
-    Args, NetBoot, Sinks, editor, feed_visuals, hud, load_mods_with, make_world_spec, mods, netplay, platform_glue, random_seed, sound,
+    Args, NetBoot, Sinks, editor, feed_visuals, hud, load_mods_with, make_world_filtered, make_world_spec, mods, netplay, platform_glue,
+    random_seed, sound,
 };
 
 /// Who drives a sim player on this machine.
@@ -388,7 +389,7 @@ impl Game {
             println!("menu: {c:?}");
         }
         match c {
-            Cmd::Quick(src) => self.start_local(vec![Control::from_source(src), Control::Bot], None, 5),
+            Cmd::Quick(src) => self.start_local(vec![Control::from_source(src), Control::Bot], None, 5, &CardFilter::default()),
             Cmd::StartLocal => {
                 let l = self.front.local.clone();
                 let controls: Vec<Control> = l
@@ -402,7 +403,8 @@ impl Game {
                     })
                     .collect();
                 let map = self.mods.map_names().get(l.map).cloned();
-                self.start_local(controls, map, l.rounds);
+                let filter = self.front.card_filter.clone();
+                self.start_local(controls, map, l.rounds, &filter);
             }
             Cmd::HostUdp { port, players } => self.host_udp(port, players),
             Cmd::JoinUdp(addr) => self.join_udp(addr),
@@ -447,6 +449,7 @@ impl Game {
         let dirs = self.glue.p.workshop_dirs();
         self.mods = load_mods_with(&self.args, &dirs);
         self.mod_lines = self.mods.lines();
+        self.front.set_card_catalog(&self.mods.set.cards);
     }
 
     /// Settings -> audio, renderer, window.
@@ -522,7 +525,7 @@ impl Game {
         a.stress.is_none() && !a.vfx_editor && a.particles.is_none() && a.cards.iter().all(|c| c.is_empty()) && a.law.is_none()
     }
 
-    pub fn start_local(&mut self, controls: Vec<Control>, map: Option<String>, rounds: u32) {
+    pub fn start_local(&mut self, controls: Vec<Control>, map: Option<String>, rounds: u32, card_filter: &CardFilter) {
         let controls: Vec<Control> = controls.into_iter().take(4).collect();
         let mut controls = controls;
         while controls.len() < 2 {
@@ -531,7 +534,7 @@ impl Game {
         let n = controls.len() as u8;
         self.net = None;
         self.udp = None;
-        self.world = make_world_spec(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), false, false);
+        self.world = make_world_filtered(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), false, false, card_filter);
         self.world.rounds_to_win = rounds.max(1);
         self.me = controls.iter().position(|c| *c != Control::Bot).unwrap_or(0);
         self.controls = controls;
@@ -543,7 +546,8 @@ impl Game {
             self.glue.track(&self.world, self.me, false, ss_sim::cards::CardPool::builtin().len());
         }
         let humans = self.controls.iter().filter(|c| **c != Control::Bot).count();
-        self.perf.toast(format!("{} PLAYERS, {humans} HUMAN: FIRST TO {}", n, self.world.rounds_to_win));
+        let cards = if card_filter.is_empty() { String::new() } else { format!(", {}", card_filter.summary()) };
+        self.perf.toast(format!("{} PLAYERS, {humans} HUMAN: FIRST TO {}{cards}", n, self.world.rounds_to_win));
     }
 
     fn start_netsim(&mut self, players: u8, link: ss_net::transport::Link) {
@@ -567,8 +571,9 @@ impl Game {
             input_delay: self.args.net_delay,
             map: self.args.map.clone().unwrap_or_else(|| "Foundry".into()),
             initial_checksum: 0,
+            card_filter: self.front.card_filter.clone(),
         };
-        setup.initial_checksum = make_world_spec(&self.args, &mut self.mods, players, setup.seed, Some(&setup.map), true, false).checksum();
+        setup.initial_checksum = self.setup_world(&setup).checksum();
         match Host::new(&format!("0.0.0.0:{port}"), setup.clone(), self.mods.set.hash) {
             Ok(h) => {
                 println!("hosting on {} for {players} players", h.local_addr());
@@ -623,8 +628,17 @@ impl Game {
                     ClientStatus::Welcomed(i, setup) => {
                         self.lobby_lines =
                             vec![format!("WELCOME: YOU ARE PLAYER {} OF {}", i + 1, setup.players), "CHECKING MATCH DATA...".into()];
-                        let sum = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false)
-                            .checksum();
+                        let sum = make_world_filtered(
+                            &self.args,
+                            &mut self.mods,
+                            setup.players,
+                            setup.seed,
+                            Some(&setup.map),
+                            true,
+                            false,
+                            &setup.card_filter,
+                        )
+                        .checksum();
                         if let Err(e) = c.confirm(sum) {
                             fail = Some(e);
                         }
@@ -662,7 +676,7 @@ impl Game {
         }
         // Practice against a bot until friends arrive; the online match starts then.
         let primary = self.primary;
-        self.start_local(vec![primary, Control::Bot], None, 5);
+        self.start_local(vec![primary, Control::Bot], None, 5, &CardFilter::default());
         let a = &self.args;
         let mut setup = Setup {
             seed: if a.seed_set { a.seed } else { random_seed() },
@@ -670,9 +684,9 @@ impl Game {
             input_delay: a.net_delay,
             map: a.map.clone().unwrap_or_else(|| "Foundry".into()),
             initial_checksum: 0,
+            card_filter: self.front.card_filter.clone(),
         };
-        setup.initial_checksum =
-            make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false).checksum();
+        setup.initial_checksum = self.setup_world(&setup).checksum();
         let ws = self.mods.set.workshop_ids();
         if let Err(e) = self.glue.host(setup, self.mods.set.hash, ws) {
             eprintln!("{e}");
@@ -685,7 +699,7 @@ impl Game {
         match r {
             Request::Toast(t) => self.perf.toast(t),
             Request::Check(setup) => {
-                let sum = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false).checksum();
+                let sum = self.setup_world(&setup).checksum();
                 if let Err(e) = self.glue.confirm(sum) {
                     self.perf.toast(format!("CAN'T JOIN: {}", e.to_uppercase()));
                 }
@@ -706,8 +720,13 @@ impl Game {
     }
 
     /// Switch to the online match a lobby just started.
+    /// The online match world a lobby `Setup` describes (host and clients alike).
+    fn setup_world(&mut self, setup: &Setup) -> World {
+        make_world_filtered(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false, &setup.card_filter)
+    }
+
     pub fn start_online(&mut self, transport: Box<dyn ss_net::Transport>, me: u8, setup: &Setup) {
-        let world = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), true, false);
+        let world = self.setup_world(setup);
         self.net = Some(netplay::NetPlay::from_transport(transport, me, setup, &world));
         self.world = world;
         self.me = me as usize;
@@ -883,6 +902,7 @@ impl ApplicationHandler for App {
             alive_last: [false; 4],
         };
         game.apply_settings();
+        game.front.set_card_catalog(&game.mods.set.cards);
         if self.args.reduced {
             game.renderer.vfx.set_reduced(true);
         }

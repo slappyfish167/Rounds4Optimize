@@ -358,6 +358,21 @@ pub(crate) fn make_world_spec(
     net: bool,
     debug: bool,
 ) -> World {
+    make_world_filtered(args, mods, players, seed, map_name, net, debug, &ss_sim::CardFilter::default())
+}
+
+/// [`make_world_spec`] with the host's draft filter (custom games, netplay `Setup`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_world_filtered(
+    args: &Args,
+    mods: &mut mods::ModRuntime,
+    players: u8,
+    seed: u64,
+    map_name: Option<&str>,
+    net: bool,
+    debug: bool,
+    card_filter: &ss_sim::CardFilter,
+) -> World {
     let debug = debug && !net;
     let map = match map_name {
         Some(name) => mods.map_named(name).unwrap_or_else(|| {
@@ -372,6 +387,7 @@ pub(crate) fn make_world_spec(
         stress: if !debug { None } else { args.stress.map(|target| StressConfig { target, rate: 4_000, invulnerable: true }) },
         cards: mods.set.cards.clone(),
         map,
+        card_filter: card_filter.clone(),
         ..Default::default()
     });
     mods.attach(&mut w);
@@ -414,7 +430,7 @@ pub(crate) fn build_match(args: &Args, mods: &mut mods::ModRuntime, boot: Option
             (world, Some(net), 0)
         }
         (Some(_), Some((transport, me, setup))) => {
-            let world = make_world_spec(args, mods, setup.players, setup.seed, Some(&setup.map), true, false);
+            let world = make_world_filtered(args, mods, setup.players, setup.seed, Some(&setup.map), true, false, &setup.card_filter);
             let net = netplay::NetPlay::from_transport(transport, me, &setup, &world);
             (world, Some(net), me as usize)
         }

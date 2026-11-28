@@ -265,7 +265,11 @@ Palette tokens: owner colours `#FF3D7F #3DF5FF #B6FF3D #FFB23D`, ink `#0A0D1A`, 
 
 - **Data flow**: `CardPool` (RON, sorted by id) → per-player `Loadout::compile(cards, base, law)` → gun / movement / HP /
   per-player projectile archetype (`player_arch(i)`) / flattened `(On, Action)` triggers with a bitmask. Recompiled on picks, at round
-  start (laws, bounty standing) and by Equalizer.
+  start (laws, bounty standing) and by Equalizer. Stat modifiers fold in card-id order so stacking is bit-exactly order-independent;
+  triggers keep pick order.
+- **Categories and the draft filter** (see `docs/CARDS.md`): every card has a primary `Category`. `SimConfig.card_filter`
+  (`CardFilter`: category bitmask + card ids) is resolved once into per-index flags on the `CardPool`; `CardPool::eligible` rejects
+  filtered cards, an all-off pool skips drafts, and the resolved filter is hashed into `World::checksum` (initial-state check).
 - **Events → triggers**: every sim event carries `actor`, `arch`, `dir`, `depth`. `run_triggers` walks last tick's deferred events then
   this tick's queue by index (FIFO; actions may append). Projectile events only fire the holder's own archetype; effect damage uses
   `EFFECT_SOURCE` and never re-triggers On-Hit. Depth ≥ `max_depth` stops a chain; exceeding `triggers_per_tick` defers whole events.

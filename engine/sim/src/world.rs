@@ -165,11 +165,22 @@ pub struct SimConfig {
     pub stress: Option<StressConfig>,
     pub cards: CardPool,
     pub map: Map,
+    /// Cards / categories the host switched off for this match (fixed for the
+    /// whole match; resolved against `cards` at world build).
+    pub card_filter: crate::card_filter::CardFilter,
 }
 
 impl Default for SimConfig {
     fn default() -> Self {
-        Self { seed: 0x5eed, players: 2, budgets: Budgets::default(), stress: None, cards: CardPool::builtin(), map: Map::foundry() }
+        Self {
+            seed: 0x5eed,
+            players: 2,
+            budgets: Budgets::default(),
+            stress: None,
+            cards: CardPool::builtin(),
+            map: Map::foundry(),
+            card_filter: Default::default(),
+        }
     }
 }
 
@@ -312,6 +323,8 @@ pub struct World {
 impl World {
     pub fn new(cfg: SimConfig) -> Self {
         let map = cfg.map;
+        let mut cards = cfg.cards;
+        cards.set_filter(cfg.card_filter);
         let mut rng = Pcg32::new(cfg.seed, 1);
         let np = cfg.players.clamp(1, 4) as usize;
         let players = (0..np).map(|i| Player::new(i as u8, map.spawns[i])).collect::<Vec<_>>();
@@ -343,7 +356,7 @@ impl World {
             round: 1,
             round_ticks: 0,
             stats: TickStats::default(),
-            cards: cfg.cards,
+            cards,
             loadouts: Vec::with_capacity(np),
             career: vec![Career::default(); np],
             disabled: vec![None; np],
@@ -1735,6 +1748,13 @@ impl World {
                 p.aoe_immune = p.aoe_immune.max(seconds);
             }
             Action::Equalize { seconds } => self.equalize(a, seconds),
+            Action::Recoil { speed } => {
+                let p = &mut self.players[a];
+                if p.alive && p.freeze_timer <= 0.0 {
+                    let v = p.vel - dmath::normalize_or(p.aim, Vec2::X) * speed.min(crate::cards::MAX_RECOIL_SPEED);
+                    p.vel = v.clamp_length_max(crate::cards::MAX_RECOIL_SPEED.max(p.vel.length()));
+                }
+            }
             Action::Script { name, param } => {
                 if self.script_host.is_none() {
                     return;
@@ -1902,7 +1922,9 @@ impl World {
 
     /// Swap in a new card pool (mod hot reload): held cards are remapped by id,
     /// cards that no longer exist are dropped, loadouts recompiled.
-    pub fn replace_cards(&mut self, pool: CardPool) {
+    pub fn replace_cards(&mut self, mut pool: CardPool) {
+        // The match's draft filter carries over to the new pool.
+        pool.set_filter(self.cards.filter().clone());
         for p in &mut self.players {
             let ids: Vec<String> = p.cards.iter().filter_map(|&c| self.cards.get(c).map(|c| c.id.clone())).collect();
             p.cards = ids.iter().filter_map(|id| pool.index_of(id)).collect();
@@ -1990,7 +2012,8 @@ impl World {
                 queue |= 1 << p.index;
             }
         }
-        if self.cards.is_empty() || queue == 0 {
+        // Nothing to draft (empty pool, or the host's filter switched every card off).
+        if self.cards.enabled_count() == 0 || queue == 0 {
             self.after_picks();
         } else {
             self.start_pick(queue);
@@ -2335,6 +2358,9 @@ impl World {
             h.u64(d.map_or(u64::MAX, |(slot, secs)| (slot as u64) << 32 | secs.to_bits() as u64));
         }
         h.u64(self.loadout_digest());
+        // The draft filter never changes mid-match; hashing it makes it part of the
+        // initial-state check, so a client with a different filter is refused.
+        h.u64(self.cards.filter_digest());
         for d in &self.deployables {
             h.f32s(&[d.pos.x, d.pos.y, d.hp, d.timer]);
         }

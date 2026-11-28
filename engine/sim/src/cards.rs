@@ -253,6 +253,10 @@ pub enum Action {
     AoeImmunity { seconds: f32 },
     /// Disable the strongest card of the leading opponent for `seconds`.
     Equalize { seconds: f32 },
+    /// Push the holder away from where they aim by `speed` m/s (added to their
+    /// velocity; the result is capped at [`MAX_RECOIL_SPEED`]). Aim down and fire
+    /// to hop. Only moves the holder, so it can't be used to shove others.
+    Recoil { speed: f32 },
     /// Run a mod's WASM script: `name` is `"modid:script"`. Batched once per tick per mod.
     Script {
         #[serde(deserialize_with = "de_script")]
@@ -278,6 +282,11 @@ pub struct ScriptRef {
 
 fn one() -> f32 {
     1.0
+}
+
+/// `category: Chaos` (written bare, not `Some(Chaos)`).
+fn de_category<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Category>, D::Error> {
+    Category::deserialize(d).map(Some)
 }
 
 fn de_name_hash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
@@ -352,6 +361,7 @@ impl Action {
             Action::ChargeShot { damage_mul, .. } => format!("next shot +{:.0}%", (damage_mul - 1.0) * 100.0),
             Action::AoeImmunity { seconds } => format!("{seconds:.1}s blast immunity"),
             Action::Equalize { seconds } => format!("disable leader's best card {seconds:.0}s"),
+            Action::Recoil { speed } => format!("recoil {speed:.0} m/s"),
             Action::Script { .. } => "scripted effect".to_string(),
             Action::Vfx { .. } => String::new(),
         }
@@ -393,6 +403,70 @@ pub enum CardKind {
     /// Eligible only once the player holds an ability (with this tag, if given).
     AbilityModifier(Option<AbilityTag>),
 }
+
+/// A card's primary category: what it is mostly *for*. Used by the draft
+/// filter (hosts can switch whole categories off) and the card-pool menu.
+/// The set is fixed; the declaration order is the bit order of
+/// [`crate::card_filter::CardFilter::disabled_categories`], so **append only**.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Category {
+    /// Raw damage, fire rate and kill pressure.
+    Offense,
+    /// HP, blocking, parrying and sustain.
+    Defense,
+    /// Movement: speed, jumps, repositioning.
+    Mobility,
+    /// Changes how bullets fly: bounces, homing, splits, gravity, range.
+    Projectile,
+    /// Ammo, reloads, status effects, control and economy.
+    Utility,
+    /// Wild, swingy, board-flooding effects.
+    Chaos,
+    /// Base abilities and ability modifiers (the Ability Slot).
+    Ability,
+}
+
+impl Category {
+    pub const ALL: [Category; 7] = [
+        Category::Offense,
+        Category::Defense,
+        Category::Mobility,
+        Category::Projectile,
+        Category::Utility,
+        Category::Chaos,
+        Category::Ability,
+    ];
+    /// Bitmask with every category set.
+    pub const MASK_ALL: u16 = (1 << Self::ALL.len()) - 1;
+
+    pub const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Offense => "Offense",
+            Category::Defense => "Defense",
+            Category::Mobility => "Mobility",
+            Category::Projectile => "Projectile",
+            Category::Utility => "Utility",
+            Category::Chaos => "Chaos",
+            Category::Ability => "Ability",
+        }
+    }
+
+    /// The category a card gets when its file doesn't declare one: the Ability
+    /// Slot kinds are `Ability`, everything else `Utility`.
+    pub fn default_for(kind: CardKind) -> Category {
+        match kind {
+            CardKind::Generic => Category::Utility,
+            CardKind::BaseAbility(_) | CardKind::AbilityModifier(_) => Category::Ability,
+        }
+    }
+}
+
+/// Most secondary tags a card may carry.
+pub const MAX_TAGS: usize = 3;
 
 /// Procedural card icons (drawn by the renderer; no texture assets needed).
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -442,6 +516,14 @@ pub struct Card {
     pub kind: CardKind,
     #[serde(default)]
     pub rarity: Rarity,
+    /// Primary category. Optional in RON for backwards compatibility: when it
+    /// is missing, [`Category::default_for`] the card's kind applies. Read it
+    /// through [`Card::category`].
+    #[serde(default, deserialize_with = "de_category")]
+    pub category: Option<Category>,
+    /// Secondary categories (display only; the draft filter uses the primary).
+    #[serde(default)]
+    pub tags: Vec<Category>,
     /// Flavour line shown under the stats.
     #[serde(default)]
     pub text: String,
@@ -454,6 +536,11 @@ pub struct Card {
 }
 
 impl Card {
+    /// The primary category (declared, or the deterministic default for its kind).
+    pub fn category(&self) -> Category {
+        self.category.unwrap_or_else(|| Category::default_for(self.kind))
+    }
+
     /// One line per modifier / trigger, with a polarity for colouring:
     /// +1 good, -1 bad, 0 neutral/info.
     pub fn lines(&self) -> Vec<(String, i8)> {
@@ -534,6 +621,10 @@ impl std::error::Error for CardError {}
 #[derive(Clone, Debug, Default)]
 pub struct CardPool {
     pub cards: Vec<Card>,
+    /// The draft filter applied to this pool (see [`CardPool::set_filter`]).
+    filter: crate::card_filter::CardFilter,
+    /// Per card index: switched off by `filter` (empty = nothing is off).
+    off: Vec<bool>,
 }
 
 pub const CORE_CARDS_RON: &str = include_str!("../../../assets/cards/core.ron");
@@ -545,7 +636,7 @@ impl CardPool {
     }
 
     pub fn from_ron(src: &str) -> Result<Self, CardError> {
-        let mut pool = Self { cards: Vec::new() };
+        let mut pool = Self::default();
         pool.extend(parse_cards(src)?)?;
         Ok(pool)
     }
@@ -563,7 +654,49 @@ impl CardPool {
         if self.cards.len() > u16::MAX as usize {
             return Err(CardError("too many cards".into()));
         }
+        // Indices moved: resolve the filter again.
+        let f = std::mem::take(&mut self.filter);
+        self.set_filter(f);
         Ok(())
+    }
+
+    /// Apply a draft filter: resolves its card ids to indices of this pool.
+    /// Ids that aren't in the pool are ignored (on every peer alike, since they
+    /// all load the same pool). Normalises the filter first.
+    pub fn set_filter(&mut self, mut filter: crate::card_filter::CardFilter) {
+        filter.normalize();
+        self.off.clear();
+        if !filter.is_empty() {
+            self.off.extend(self.cards.iter().map(|c| filter.disables(c)));
+        }
+        self.filter = filter;
+    }
+
+    /// The filter this pool drafts under.
+    pub fn filter(&self) -> &crate::card_filter::CardFilter {
+        &self.filter
+    }
+
+    /// Is card `i` switched off by the filter?
+    pub fn is_filtered(&self, i: u16) -> bool {
+        self.off.get(i as usize).copied().unwrap_or(false)
+    }
+
+    /// Cards the filter leaves on.
+    pub fn enabled_count(&self) -> usize {
+        self.cards.len() - self.off.iter().filter(|o| **o).count()
+    }
+
+    /// Digest of the resolved filter (part of the world checksum, so peers with a
+    /// different filter refuse the match at the initial-state check).
+    pub fn filter_digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ self.filter.disabled_categories as u64;
+        for (i, &off) in self.off.iter().enumerate() {
+            if off {
+                h = (h ^ (i as u64 + 1)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
     }
 
     pub fn index_of(&self, id: &str) -> Option<u16> {
@@ -583,7 +716,11 @@ impl CardPool {
     }
 
     /// Draft gating (see the design doc): may a player with `ability` be offered card `i`?
+    /// Cards switched off by the filter are never eligible.
     pub fn eligible(&self, i: u16, ability: Option<AbilityKind>) -> bool {
+        if self.is_filtered(i) {
+            return false;
+        }
         match self.cards[i as usize].kind {
             CardKind::Generic => true,
             CardKind::BaseAbility(_) => ability.is_none(),
@@ -597,6 +734,17 @@ fn validate(c: &Card) -> Result<(), CardError> {
     let bad = |m: &str| Err(CardError(format!("card {}: {m}", c.id)));
     if c.id.is_empty() || c.name.is_empty() {
         return bad("empty id or name");
+    }
+    if c.tags.len() > MAX_TAGS {
+        return bad(&format!("at most {MAX_TAGS} tags"));
+    }
+    for (k, t) in c.tags.iter().enumerate() {
+        if *t == c.category() {
+            return bad(&format!("tag {t:?} repeats the primary category"));
+        }
+        if c.tags[..k].contains(t) {
+            return bad(&format!("duplicate tag {t:?}"));
+        }
     }
     for m in &c.stats {
         let v = match *m {
@@ -629,6 +777,7 @@ fn validate(c: &Card) -> Result<(), CardError> {
                     std::slice::from_ref(seconds)
                 }
                 Action::Laser { damage_frac } => std::slice::from_ref(damage_frac),
+                Action::Recoil { speed } => std::slice::from_ref(speed),
                 Action::ChargeShot { damage_mul, size_mul } => &[*damage_mul, *size_mul],
                 Action::Reload { .. } | Action::ClearEnemyProjectiles => &[],
                 Action::Script { param, .. } => {
@@ -662,6 +811,9 @@ pub const SIZE_MAX: f32 = 1.2;
 /// Explosion radius.
 pub const AOE_KNEE: f32 = 3.0;
 pub const AOE_MAX: f32 = 7.0;
+
+/// Largest speed (m/s) a [`Action::Recoil`] can leave its holder with.
+pub const MAX_RECOIL_SPEED: f32 = 32.0;
 
 /// Max triggers per player (bounded so trigger dispatch is O(1)-ish per event).
 pub const MAX_TRIGGERS: usize = 64;
@@ -720,17 +872,23 @@ impl Loadout {
             {
                 ability = Some(a);
             }
-            for m in &c.stats {
-                match *m {
-                    Modifier::Add(s, v) => add[s as usize] += v,
-                    Modifier::Mul(s, v) => mul[s as usize] *= v,
-                }
-            }
             for t in &c.triggers {
                 for a in &t.actions {
                     if triggers.len() < MAX_TRIGGERS {
                         triggers.push((t.on, *a));
                     }
+                }
+            }
+        }
+        // Fold stat modifiers in card-id order: float sums/products depend on
+        // order, and stacking must be exactly order-independent.
+        let mut by_id: Vec<&Card> = cards.to_vec();
+        by_id.sort_by(|a, b| a.id.cmp(&b.id));
+        for c in &by_id {
+            for m in &c.stats {
+                match *m {
+                    Modifier::Add(s, v) => add[s as usize] += v,
+                    Modifier::Mul(s, v) => mul[s as usize] *= v,
                 }
             }
         }
@@ -877,6 +1035,68 @@ mod tests {
         assert!(CardPool::from_ron(dup).is_err());
         let nan = r#"(cards: [(id: "x:y", name: "Y", stats: [Add(Damage, inf)])])"#;
         assert!(CardPool::from_ron(nan).is_err());
+    }
+
+    #[test]
+    fn every_core_card_declares_a_category() {
+        let p = CardPool::builtin();
+        for c in &p.cards {
+            assert!(c.category.is_some(), "{} has no category", c.id);
+            let abil = matches!(c.kind, CardKind::BaseAbility(_) | CardKind::AbilityModifier(_));
+            assert_eq!(abil, c.category() == Category::Ability, "{}: Ability category iff ability kind", c.id);
+        }
+        // No category is empty in the core set.
+        for cat in Category::ALL {
+            assert!(p.cards.iter().filter(|c| c.category() == cat).count() >= 4, "{cat:?} is thin");
+        }
+    }
+
+    #[test]
+    fn category_defaults_and_validation() {
+        let c: Card = ron::from_str(r#"(id: "a:b", name: "B")"#).unwrap();
+        assert_eq!(c.category(), Category::Utility);
+        let c: Card = ron::from_str(r#"(id: "a:b", name: "B", kind: AbilityModifier(None))"#).unwrap();
+        assert_eq!(c.category(), Category::Ability);
+        let ok = r#"(cards: [(id: "x:y", name: "Y", category: Chaos, tags: [Offense, Mobility])])"#;
+        assert_eq!(parse_cards(ok).unwrap()[0].category(), Category::Chaos);
+        for bad in [
+            r#"(cards: [(id: "x:y", name: "Y", category: Spicy)])"#,
+            r#"(cards: [(id: "x:y", name: "Y", category: Chaos, tags: [Chaos])])"#,
+            r#"(cards: [(id: "x:y", name: "Y", category: Chaos, tags: [Offense, Offense])])"#,
+            r#"(cards: [(id: "x:y", name: "Y", tags: [Offense, Defense, Mobility, Projectile])])"#,
+        ] {
+            assert!(parse_cards(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn filter_gates_eligibility() {
+        use crate::card_filter::CardFilter;
+        let mut p = CardPool::builtin();
+        let n = p.len();
+        let berserk = p.index_of("core:berserker").unwrap();
+        let dash = p.index_of("ability:phase_dash").unwrap();
+        assert!(p.eligible(berserk, None) && p.eligible(dash, None));
+        let mut f = CardFilter::default();
+        f.set_card("core:berserker", false);
+        f.set_category(Category::Ability, false);
+        p.set_filter(f.clone());
+        assert!(!p.eligible(berserk, None) && !p.eligible(dash, None));
+        let abilities = p.cards.iter().filter(|c| c.category() == Category::Ability).count();
+        assert_eq!(p.enabled_count(), n - abilities - 1);
+        // Adding cards re-resolves the filter against the new indices.
+        p.extend(parse_cards(r#"(cards: [(id: "aaa:first", name: "First", category: Offense)])"#).unwrap()).unwrap();
+        assert!(!p.eligible(p.index_of("core:berserker").unwrap(), None));
+        assert!(p.eligible(p.index_of("aaa:first").unwrap(), None));
+        p.set_filter(CardFilter::default());
+        assert_eq!(p.enabled_count(), p.len());
+    }
+
+    #[test]
+    fn recoil_validates() {
+        assert!(parse_cards(r#"(cards: [(id: "x:y", name: "Y", triggers: [(on: Fire, actions: [Recoil(speed: -1.0)])])])"#).is_err());
+        let c = &parse_cards(r#"(cards: [(id: "x:y", name: "Y", triggers: [(on: Fire, actions: [Recoil(speed: 9.0)])])])"#).unwrap()[0];
+        assert_eq!(c.lines()[0].0, "On fire: recoil 9 m/s");
     }
 
     #[test]

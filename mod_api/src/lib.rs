@@ -36,7 +36,7 @@ use bytemuck::{Pod, Zeroable};
 /// Binary ABI version (the record layouts and exports above).
 pub const ABI_VERSION: i32 = 1;
 /// Semver of the mod API; mods declare `api = "^1.0"` in `mod.toml`.
-pub const API_SEMVER: &str = "1.0.0";
+pub const API_SEMVER: &str = "1.1.0";
 /// I/O buffer size.
 pub const IO_BYTES: usize = 64 * 1024;
 /// Where the guest writes commands.

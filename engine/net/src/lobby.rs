@@ -18,11 +18,14 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use ss_sim::CardFilter;
+use ss_sim::card_filter::MAX_FILTER_CARDS;
+
 use crate::transport::UdpTransport;
 use crate::wire::{Kind, Reader, Writer};
 
 /// Bump when sim behaviour changes in a way that breaks lockstep with older builds.
-pub const SIM_VERSION: u32 = 2;
+pub const SIM_VERSION: u32 = 3;
 
 /// Match parameters chosen by the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +36,30 @@ pub struct Setup {
     pub map: String,
     /// Checksum of the host's initial world (verified by every client).
     pub initial_checksum: u64,
+    /// Cards / categories the host switched off. Card ids travel as hashes, so a
+    /// client's copy holds `"#xxxxxxxx"` entries; it resolves to the same cards.
+    pub card_filter: CardFilter,
+}
+
+fn put_filter(w: &mut Writer, f: &CardFilter) {
+    let hashes = f.wire_hashes();
+    w.u16(f.disabled_categories).u16(hashes.len() as u16);
+    for h in hashes {
+        w.u32(h);
+    }
+}
+
+fn get_filter(r: &mut Reader) -> Option<CardFilter> {
+    let cats = r.u16()?;
+    let n = r.u16()? as usize;
+    if n > MAX_FILTER_CARDS {
+        return None;
+    }
+    let mut hashes = Vec::with_capacity(n);
+    for _ in 0..n {
+        hashes.push(r.u32()?);
+    }
+    Some(CardFilter::from_wire(cats, &hashes))
 }
 
 pub fn encode_ready(out: &mut Vec<u8>) {
@@ -205,14 +232,9 @@ impl Host {
             }
         };
         let s = &self.setup;
-        Writer::new(&mut self.out)
-            .header(Kind::Welcome)
-            .u8(idx as u8 + 1)
-            .u8(s.players)
-            .u64(s.seed)
-            .u32(s.input_delay)
-            .str(&s.map)
-            .u64(s.initial_checksum);
+        let mut w = Writer::new(&mut self.out);
+        w.header(Kind::Welcome).u8(idx as u8 + 1).u8(s.players).u64(s.seed).u32(s.input_delay).str(&s.map).u64(s.initial_checksum);
+        put_filter(&mut w, &s.card_filter);
         self.sock.send_to(from, &self.out);
     }
 
@@ -281,14 +303,14 @@ impl Client {
             let mut r = Reader::new(&buf);
             match r.header() {
                 Some(Kind::Welcome) => {
-                    if let (Some(idx), Some(players), Some(seed), Some(delay), Some(map), Some(sum)) =
-                        (r.u8(), r.u8(), r.u64(), r.u32(), r.str(), r.u64())
+                    if let (Some(idx), Some(players), Some(seed), Some(delay), Some(map), Some(sum), Some(card_filter)) =
+                        (r.u8(), r.u8(), r.u64(), r.u32(), r.str(), r.u64(), get_filter(&mut r))
                         && (2..=4).contains(&players)
                         && idx < players
                         && idx > 0
                         && self.welcomed.is_none()
                     {
-                        self.welcomed = Some((idx, Setup { seed, players, input_delay: delay, map, initial_checksum: sum }));
+                        self.welcomed = Some((idx, Setup { seed, players, input_delay: delay, map, initial_checksum: sum, card_filter }));
                     }
                 }
                 Some(Kind::Start) => {

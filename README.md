@@ -6,6 +6,7 @@ It's built for **massive performance and stability** (bullet hell that never cra
 - [`PROMPT.md`](PROMPT.md): the full project brief.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): the design (tick pipeline, storage, budgets, degradation, render graph, mod API, determinism).
 - [`MODDING.md`](MODDING.md): how to make a mod (cards, maps, VFX, bullet shaders, WASM scripts).
+- [`docs/CARDS.md`](docs/CARDS.md): card categories, the host card-pool filter, and design notes for the second card batch.
 - [`NETCODE.md`](NETCODE.md): rollback netplay (lobby, prediction, rollback, desync detection, tests, soak).
 - [`STEAM.md`](STEAM.md): Steamworks integration (lobbies + relay networking, achievements, rich presence, Workshop, Deck, packaging, partner-site checklist).
 

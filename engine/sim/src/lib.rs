@@ -8,6 +8,7 @@
 
 pub mod abilities;
 pub mod bot;
+pub mod card_filter;
 pub mod cards;
 pub mod entities;
 pub mod events;
@@ -19,5 +20,6 @@ pub mod script;
 pub mod spatial;
 pub mod world;
 
+pub use card_filter::CardFilter;
 pub use player::{PlayerInput, button};
 pub use world::{SimConfig, StressConfig, World};

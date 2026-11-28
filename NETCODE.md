@@ -20,7 +20,8 @@ no port forwarding (see STEAM.md).
 
 1. **Lobby** (`lobby.rs`). The client sends `Join{sim_version, mod_hash}`. The host refuses on a mismatch with a readable reason
    ("install the same mods"). The host answers with the setup (seed, players, input delay, map, **initial state checksum**). The client builds
-   the world from that setup and compares the checksum: it covers the seed, map, card pool, mods and every sim constant, so a wrong
+   the world from that setup and compares the checksum: it covers the seed, map, card pool, the host's draft filter (`Setup.card_filter`:
+   disabled categories plus disabled card ids, sent as id hashes), mods and every sim constant, so a wrong
    build or data set is refused before the match starts instead of desyncing in it. Start is retransmitted until every client
    acknowledges it.
 2. **Inputs.** Each peer simulates frame `f` and sends its input for frame `f + delay`. Frame `f` = the step from tick `f` to `f + 1`, so

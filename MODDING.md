@@ -39,7 +39,7 @@ new WASM host is built, the projectile shader is recompiled with the new styles.
 id = "my_mod"              # [a-z0-9_], unique. Everything the mod defines is named "my_mod:..."
 name = "My Mod"
 version = "1.2.0"          # semver
-api = "^1.0"               # mod API requirement (current API: 1.0.0)
+api = "^1.0"               # mod API requirement (current API: 1.1.0)
 description = "..."        # optional
 authors = ["you"]          # optional
 load_after = ["other_mod"] # optional ordering hint (ignored if that mod is absent)
@@ -64,6 +64,8 @@ icon and card kind. Ids **must** start with `my_mod:`. A mod can't replace or de
     (
       id: "my_mod:storm",
       name: "Storm",
+      category: Projectile,                 // primary category (see below)
+      tags: [Chaos],                        // optional secondary categories (display only)
       rarity: Uncommon,                     // Common (default), Uncommon, Rare
       text: "Bounces split into sparks.",
       stats: [Add(Bounces, 2.0), Mul(BulletSpeed, 1.2)],
@@ -78,9 +80,15 @@ icon and card kind. Ids **must** start with `my_mod:`. A mod can't replace or de
 )
 ```
 
+* **`category`**: one of `Offense`, `Defense`, `Mobility`, `Projectile`, `Utility`, `Chaos`, `Ability`. Declare it on every card.
+  Hosts can switch whole categories (or single cards) out of drafts, and the card-pool menu groups cards by it. If it is missing, the
+  card gets a default: `Ability` for `BaseAbility`/`AbilityModifier` kinds, `Utility` for everything else. An unknown category is a load
+  error. `tags` (at most 3, no duplicates, not repeating the primary) are shown in the menu only; the draft filter uses the primary
+  category. Ability-kind cards should use `Ability`. See [`docs/CARDS.md`](docs/CARDS.md) for what each category means.
 * **Triggers** (`on:`): `Fire`, `Hit`, `Bounce`, `Kill`, `Block`, `Expire`, `Ability`, `Parry`, `Guard`, `RoundStart`.
 * **Built-in actions**: `Split`, `Ring`, `Explode`, `Zap`, `Heal`, `Slow`, `Burn`, `Bolt`, `Reload`, `ReduceCooldown`, `Fuse`, `Field`,
-  `Freeze`, `ClearEnemyProjectiles`, `Laser`, `ChargeShot`, `AoeImmunity`, `Equalize` (see `core.ron` for parameters).
+  `Freeze`, `ClearEnemyProjectiles`, `Laser`, `ChargeShot`, `AoeImmunity`, `Equalize`, `Recoil` (API 1.1; see `core.ron` for
+  parameters).
 * **`Vfx(name, magnitude)`**: purely cosmetic; plays a named effect from any loaded mod's `vfx/` at the event.
 * **`Script(name, param)`**: queued and delivered to that mod's WASM module (below). `param` is passed through untouched.
 * **`bullet_style`**: a shader from `shaders/` drawn for this player's bullets (the last card picked with a style wins).
@@ -286,7 +294,8 @@ and modules importing anything else are rejected.
 
 ## API versioning
 
-* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.0.0`).
+* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.1.0`). 1.1 added card `category`/`tags` and the
+  `Recoil` action.
 * Additive changes (new commands, new card actions, new optional fields) bump the minor version. Old mods keep working.
 * Record layout or export changes bump the major version and `ss_api_version`.
 

@@ -37,5 +37,5 @@ fn golden_checksums() {
     assert_eq!(got, (GOLDEN_DUEL, GOLDEN_CROWD), "sim output changed (or this platform is not bit-identical)");
 }
 
-const GOLDEN_DUEL: u64 = 0xbd06d810df3a2f7c;
-const GOLDEN_CROWD: u64 = 0x43937d225dd734d9;
+const GOLDEN_DUEL: u64 = 0x1d3af5f1185524b0;
+const GOLDEN_CROWD: u64 = 0xf177f385134e21ac;
