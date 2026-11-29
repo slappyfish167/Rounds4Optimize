@@ -31,6 +31,8 @@ png = "0.17"
 font8x8 = "0.3"
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
+# std::time::Instant / SystemTime that also work in the browser (re-exports std natively).
+web-time = "1"
 
 [profile.release]
 debug = 1
@@ -39,3 +41,9 @@ lto = "thin"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The browser build (tools/web/build.sh): release without debug info, which would bloat the download.
+[profile.web]
+inherits = "release"
+debug = false
+strip = "debuginfo"

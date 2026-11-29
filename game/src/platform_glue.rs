@@ -1,7 +1,7 @@
 //! Game-side glue for platform services (Steam or offline): lobby flow, invites,
 //! Workshop retry, achievements/stats, rich presence and the overlay pause.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use ss_net::lobby::Setup;
 use ss_platform::achievements::{Action, Tracker};
@@ -56,7 +56,7 @@ impl Glue {
             invited: false,
             workshop_wait: None,
             overlay: false,
-            last_presence: Instant::now() - std::time::Duration::from_secs(5),
+            last_presence: Instant::now().checked_sub(std::time::Duration::from_secs(5)).unwrap_or_else(Instant::now),
             last_store: Instant::now(),
             actions: Vec::with_capacity(32),
             unlocked_now: Vec::new(),

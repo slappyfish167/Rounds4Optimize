@@ -19,7 +19,8 @@
 //! Everything here only *produces* inputs; the sim sees `PlayerInput`s, which
 //! are recorded and sent over the network like keyboard input.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use glam::Vec2;
@@ -111,6 +112,8 @@ pub struct Input {
     gilrs: Option<Gilrs>,
     pub pads: Vec<Pad>,
     pub keys: Keys,
+    /// On-screen twin sticks and buttons.
+    pub touch: crate::touch::Touch,
     actions: Vec<(Source, Action)>,
     /// Text typed this frame (menus with a text field).
     pub typed: String,
@@ -135,6 +138,7 @@ impl Input {
             gilrs,
             pads: Vec::new(),
             keys: Keys::default(),
+            touch: Default::default(),
             actions: Vec::with_capacity(32),
             typed: String::new(),
             rumbles: Vec::new(),

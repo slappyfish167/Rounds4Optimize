@@ -295,7 +295,7 @@ fn vs_ui(@builtin(vertex_index) vi: u32, i: XIn) -> XOut {
     if (kind == 1u) {
         sx = max(abs(cos(i.c.y * PI)), 0.02);
     }
-    let pad = select(1.0, 1.25, kind == 1u || kind == 3u);
+    let pad = select(1.0, 1.25, kind == 1u || kind == 3u || kind == 5u);
     o.local = q * i.a.zw * pad;
     let px = i.a.xy + vec2<f32>(o.local.x * sx, -o.local.y);
     o.clip = vec4<f32>(px.x * G.screen.z * 2.0 - 1.0, 1.0 - px.y * G.screen.w * 2.0, 0.0, 1.0);
@@ -563,6 +563,12 @@ fn fs_ui(i: XOut) -> @location(0) vec4<f32> {
             let ring = smoothstep(2.0, 0.5, abs(dist + 1.5));
             o = blend(o, P.outline.rgb, aa_fill(dist - 1.5, aa));
             o = blend(o, i.b.rgb, max(aa_fill(dist, aa) * voted, ring));
+        }
+        case 5u: {
+            // Touch control disc: translucent fill, soft ring just inside the edge.
+            let d = length(p) - hs.x;
+            o = blend(o, i.b.rgb, aa_fill(d, aa) * i.b.a);
+            o = blend(o, i.d.rgb, smoothstep(2.5, 0.5, abs(d + 2.0)) * i.d.a);
         }
         default: {}
     }

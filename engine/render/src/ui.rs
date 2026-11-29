@@ -50,6 +50,8 @@ pub mod uik {
     pub const BLOB: f32 = 2.0;
     pub const PANEL: f32 = 3.0;
     pub const MARKER: f32 = 4.0;
+    /// Translucent disc with a ring (touch controls): `b` fill rgba, `d` ring rgba, `a.z` radius.
+    pub const DISC: f32 = 5.0;
 }
 
 /// Screen-space UI instances, filled by the HUD each frame.

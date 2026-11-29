@@ -16,7 +16,8 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use ss_sim::CardFilter;
 use ss_sim::card_filter::MAX_FILTER_CARDS;

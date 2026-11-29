@@ -267,6 +267,10 @@ fn vs_projectile(@builtin(vertex_index) vi: u32, inst: ProjIn) -> ProjOut {
 
 @fragment
 fn fs_projectile(i: ProjOut) -> @location(0) vec4<f32> {
+    // Screen-space derivatives must be taken in uniform control flow (WebGPU enforces it), so
+    // measure the capsule edge before any style branch, discard or early return below.
+    let hx0 = max(i.shape.x - 1.0, 0.0);
+    let edge_aa = fwidth(length(vec2<f32>(i.uv.x - clamp(i.uv.x, -hx0, hx0), i.uv.y)) - 1.0);
     if (i.style > 0u) {
         // Mod bullet style (validated snippet, see mod_shaders.rs).
         if (length(i.uv) > halo_extent() + 2.0) {
@@ -303,7 +307,7 @@ fn fs_projectile(i: ProjOut) -> @location(0) vec4<f32> {
 
     // Capsule body: crisp edge, white-hot nose and centre stripe.
     let bd = dd - 1.0;
-    let aa = max(fwidth(bd), 0.02);
+    let aa = max(edge_aa, 0.02);
     let body = 1.0 - smoothstep(-aa, aa, bd);
     let nose = smoothstep(hx - 0.1, hx + 0.9, i.uv.x) * smoothstep(0.0, 0.3, hx);
     let stripe = smoothstep(0.55, 0.0, abs(i.uv.y)) * 0.4;

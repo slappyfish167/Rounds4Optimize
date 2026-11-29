@@ -4,6 +4,7 @@
 //!
 //! All of these are cosmetic or input-side; none of them can reach the sim.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,40 @@ impl Default for Settings {
     }
 }
 
+/// Saved files (`settings.ron`, `rulesets.ron`): in the config directory natively, in the browser's
+/// localStorage on the web.
+pub fn read_saved(name: &str) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::web::storage_get(name)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::read_to_string(config_dir()?.join(name)).ok()
+    }
+}
+
+pub fn write_saved(name: &str, text: &str) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::web::storage_set(name, text)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let p = config_dir().ok_or("no config directory")?.join(name);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&p, text).map_err(|e| e.to_string())
+    }
+}
+
+/// A settings file has been saved before (first run detection).
+pub fn has_saved(name: &str) -> bool {
+    read_saved(name).is_some()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn config_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("STACKSHOT_CONFIG_DIR") {
         return Some(PathBuf::from(d));
@@ -78,17 +113,14 @@ pub fn config_dir() -> Option<PathBuf> {
 
 /// Saved match-rules presets: `rulesets.ron` next to `settings.ron`.
 pub mod presets {
-    use super::config_dir;
+    use super::{read_saved, write_saved};
     use crate::frontend::{MAX_PRESETS, NamedRules};
 
-    pub fn path() -> Option<std::path::PathBuf> {
-        config_dir().map(|d| d.join("rulesets.ron"))
-    }
+    const FILE: &str = "rulesets.ron";
 
     /// Load (validated); a missing or broken file gives none.
     pub fn load() -> Vec<NamedRules> {
-        let Some(p) = path() else { return Vec::new() };
-        let Ok(s) = std::fs::read_to_string(&p) else { return Vec::new() };
+        let Some(s) = read_saved(FILE) else { return Vec::new() };
         match ron::from_str::<Vec<NamedRules>>(&s) {
             Ok(mut v) => {
                 v.truncate(MAX_PRESETS);
@@ -98,47 +130,36 @@ pub mod presets {
                 v
             }
             Err(e) => {
-                eprintln!("rules presets: {} is invalid ({e}); ignoring it", p.display());
+                eprintln!("rules presets: {FILE} is invalid ({e}); ignoring it");
                 Vec::new()
             }
         }
     }
 
     pub fn save(v: &[NamedRules]) -> Result<(), String> {
-        let p = path().ok_or("no config directory")?;
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
         let s = ron::ser::to_string_pretty(v, ron::ser::PrettyConfig::default()).map_err(|e| e.to_string())?;
-        std::fs::write(&p, s).map_err(|e| e.to_string())
+        write_saved(FILE, &s)
     }
 }
 
 impl Settings {
-    pub fn path() -> Option<PathBuf> {
-        config_dir().map(|d| d.join("settings.ron"))
-    }
+    pub const FILE: &'static str = "settings.ron";
 
     /// Load, or defaults (a broken file is reported and replaced on the next save).
     pub fn load() -> Self {
-        let Some(p) = Self::path() else { return Self::default() };
-        match std::fs::read_to_string(&p) {
-            Ok(s) => ron::from_str(&s).unwrap_or_else(|e| {
-                eprintln!("settings: {} is invalid ({e}); using defaults", p.display());
+        match read_saved(Self::FILE) {
+            Some(s) => ron::from_str(&s).unwrap_or_else(|e| {
+                eprintln!("settings: {} is invalid ({e}); using defaults", Self::FILE);
                 Self::default()
             }),
-            Err(_) => Self::default(),
+            None => Self::default(),
         }
         .sanitized()
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let p = Self::path().ok_or("no config directory")?;
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
         let s = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()).map_err(|e| e.to_string())?;
-        std::fs::write(&p, s).map_err(|e| e.to_string())
+        write_saved(Self::FILE, &s)
     }
 
     pub fn sanitized(mut self) -> Self {

@@ -1,11 +1,11 @@
 //! Mod runtime for the game binary: load, apply to sim + renderer, hot reload.
 
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
+use web_time::Instant;
 
 use ss_mods::ModSet;
 use ss_render::Renderer;
-use ss_script::WasmHost;
 use ss_sim::World;
 use ss_sim::cards::CardPool;
 use ss_sim::map::Map;
@@ -76,7 +76,18 @@ impl ModRuntime {
         std::iter::once("Foundry".to_string()).chain(self.set.maps.iter().map(|m| m.name.clone())).collect()
     }
 
+    /// Mod scripts run in wasmtime, which isn't available in the browser build.
+    #[cfg(target_arch = "wasm32")]
     fn script_host(&mut self) -> Option<Box<dyn ss_sim::script::ScriptHost>> {
+        if !self.set.scripts.is_empty() {
+            self.problems.push("mod scripts are not supported in the browser build".into());
+        }
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn script_host(&mut self) -> Option<Box<dyn ss_sim::script::ScriptHost>> {
+        use ss_script::WasmHost;
         if self.set.scripts.is_empty() {
             return None;
         }

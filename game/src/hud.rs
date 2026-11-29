@@ -69,11 +69,13 @@ pub struct HudOpts {
     pub hidden: bool,
     /// Mod problems (shown in red even with the overlay off).
     pub mod_problems: usize,
+    /// Touchscreen: hints say "tap" instead of naming keys.
+    pub touch: bool,
 }
 
 impl Default for HudOpts {
     fn default() -> Self {
-        Self { scale: 1.0, tags: false, hidden: false, mod_problems: 0 }
+        Self { scale: 1.0, tags: false, hidden: false, mod_problems: 0, touch: false }
     }
 }
 
@@ -488,6 +490,28 @@ fn slot_x(i: usize, n: usize, w: f32, u: f32) -> f32 {
     w * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * gap
 }
 
+/// Vertical centre of the pick screen's cards: normally 47% down, but kept below the class line when large
+/// text (`ui`) on a small screen would otherwise run into the cards.
+fn pick_card_y(hf: f32, u: f32, ui: f32) -> f32 {
+    (hf * 0.47).max(128.0 * u + 92.0 * ui + 4.0)
+}
+
+/// The card (or law) under a tap at `p` on the card-pick / law-vote screens, for a `w` x `h` frame
+/// drawn with HUD text scale `hud_scale` (1, 1.5, 2).
+pub fn pick_slot_at(world: &World, w: f32, h: f32, hud_scale: f32, p: Vec2) -> Option<usize> {
+    let u = (h / 540.0).max(0.6);
+    let (n, cy) = match world.phase {
+        RoundPhase::Picking(ps) => (ps.n_offers as usize, pick_card_y(h, u, (h / 540.0 * hud_scale).round().max(1.0))),
+        RoundPhase::Voting(vs) => (vs.n_options as usize, h * 0.47),
+        _ => return None,
+    };
+    (0..n).find(|&i| {
+        let d = (p - Vec2::new(slot_x(i, n, w, u), cy)).abs();
+        // A little slop: cards lift and grow while hovered.
+        d.x <= 100.0 * u * 1.08 && d.y <= 128.0 * u * 1.08
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     r: &mut Renderer,
@@ -725,7 +749,7 @@ pub fn build(
                 let is_chosen = ps.chosen == Some(i as u8);
                 let fade = if ps.chosen.is_some() && !is_chosen { 1.0 - reveal } else { 1.0 };
                 let chosen = if is_chosen { reveal.clamp(0.2, 1.0) } else { 0.0 };
-                let cy = hf * 0.47 + if ps.chosen.is_some() && !is_chosen { reveal * 40.0 * u } else { 0.0 };
+                let cy = pick_card_y(hf, u, ui) + if ps.chosen.is_some() && !is_chosen { reveal * 40.0 * u } else { 0.0 };
                 draw_card(
                     r,
                     &face,
@@ -748,7 +772,8 @@ pub fn build(
             } else if ps.shared > 0 {
                 centered(r, 62.0 * ui, ui, [0.7, 0.85, 1.0, 1.0], "SHARED POOL: TAKEN CARDS ARE GONE");
             }
-            centered(r, 72.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], "A/D or STICK choose    SPACE / CLICK / (A) take");
+            let how = if opts.touch { "TAP A CARD TO TAKE IT" } else { "A/D or STICK choose    SPACE / CLICK / (A) take" };
+            centered(r, 72.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], how);
             // The picker's classes (class cards held), which decide the class cards offered.
             let counts = world.cards.class_counts(&world.players[picker].cards);
             let joined: Vec<(String, [f32; 4])> = ss_sim::cards::CardClass::ALL
@@ -805,7 +830,7 @@ pub fn build(
             centered(r, 40.0 * ui, ui * 2.0, [1.0, 0.75, 0.55, 1.0], "VOTE THE NEXT ARENA LAW");
             line.clear();
             let left = VOTE_TIME.saturating_sub(vs.ticks) / 120;
-            let _ = write!(line, "{left}s    ties go to the trailing player    A/D + SPACE");
+            let _ = write!(line, "{left}s    ties go to the trailing player    {}", if opts.touch { "TAP TO VOTE" } else { "A/D + SPACE" });
             centered(r, 62.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], line);
         }
         RoundPhase::MatchOver { winner, .. } => {
@@ -951,6 +976,36 @@ mod tests {
         for (i, a) in all.iter().enumerate() {
             assert!(all[i + 1..].iter().all(|b| b != a));
         }
+    }
+
+    #[test]
+    fn taps_find_the_card_under_the_finger() {
+        use ss_sim::SimConfig;
+        let mut w = World::new(SimConfig { seed: 3, ..Default::default() });
+        let (fw, fh) = (2400.0, 1080.0);
+        assert_eq!(pick_slot_at(&w, fw, fh, 1.0, Vec2::new(fw * 0.5, fh * 0.47)), None, "no pick screen, no cards");
+        let mut bots = [ss_sim::bot::Bot::new(1), ss_sim::bot::Bot::new(2)];
+        for _ in 0..120 * 60 * 5 {
+            if matches!(w.phase, RoundPhase::Picking(_)) {
+                break;
+            }
+            let inputs = [bots[0].think(&w, 0), bots[1].think(&w, 1)];
+            w.step(&inputs);
+            w.visuals.clear();
+        }
+        let RoundPhase::Picking(ps) = w.phase else { panic!("expected a pick") };
+        let n = ps.n_offers as usize;
+        let u = fh / 540.0;
+        for scale in [1.0, 1.5, 2.0] {
+            let cy = pick_card_y(fh, u, (u * scale).round().max(1.0));
+            for i in 0..n {
+                assert_eq!(pick_slot_at(&w, fw, fh, scale, Vec2::new(slot_x(i, n, fw, u), cy)), Some(i));
+            }
+        }
+        assert_eq!(pick_slot_at(&w, fw, fh, 1.0, Vec2::new(5.0, 5.0)), None, "the backdrop is not a card");
+        // Large text on a small screen pushes the cards down instead of overlapping the class line.
+        assert!(pick_card_y(393.0, 0.73, 2.0) > 393.0 * 0.47);
+        assert_eq!(pick_card_y(1080.0, 2.0, 2.0), 1080.0 * 0.47, "normal text keeps the classic layout");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! gamepad or a bot; online, our player is the device that last drove the menu.
 
 use std::sync::Arc;
-use std::time::Instant;
+use web_time::Instant;
 
 use ss_core::time::FixedTimestep;
 use ss_net::lobby::{Client, ClientStatus, Host, HostStatus, Route, Setup, check_players};
@@ -17,14 +17,15 @@ use ss_sim::events::VisualEvent;
 use ss_sim::{CardFilter, MAX_PLAYERS, PlayerInput, World};
 use ss_vfx::{Quality, SliderKind};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::frontend::{Cmd, Ctx, Front, Screen, SlotChoice};
 use crate::input::{Action, Input, Source};
 use crate::settings::Settings;
+use crate::touch::{Layout, Swipe};
 use crate::{
     Args, NetBoot, Sinks, editor, feed_visuals, hud, load_mods_with, make_world_filtered, make_world_spec, mods, netplay, platform_glue,
     random_seed, sound,
@@ -68,6 +69,17 @@ pub struct Game {
     window: Arc<Window>,
     gpu: Gpu,
     surface: WindowSurface,
+    /// Fraction of the window's pixels the game renders at (the browser upscales the rest).
+    render_scale: f32,
+    /// Browsers only start audio after a tap: the device is opened on the first one.
+    audio_pending: bool,
+    /// `--offscreen`: the target frames are drawn into instead of the window's surface.
+    offscreen: Option<wgpu::Texture>,
+    /// Offscreen frames submitted but not yet finished (there is no present to throttle them).
+    offscreen_inflight: Arc<std::sync::atomic::AtomicU32>,
+    /// A card (or law) the player tapped: the sim only knows left / right / take, so we step to it.
+    pick_target: Option<usize>,
+    pick_flip: bool,
     renderer: Renderer,
     world: World,
     visuals: Visuals,
@@ -113,8 +125,22 @@ pub struct Game {
 }
 
 impl Game {
+    /// Follow the window's size even if a resize event was missed (the browser fires them lazily, and
+    /// the first one can land before the game exists).
+    fn sync_size(&mut self) {
+        let (w, h) = self.target_size(self.window.inner_size());
+        if (w, h) != (self.surface.config.width, self.surface.config.height) {
+            self.surface.resize(&self.gpu, w, h);
+            self.renderer.resize(&self.gpu.device, w, h);
+            if self.offscreen.is_some() {
+                self.offscreen = Some(Self::make_offscreen(&self.gpu.device, self.surface.config.format, w, h));
+            }
+        }
+    }
+
     pub fn frame(&mut self) {
         ss_core::zone!("frame");
+        self.sync_size();
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f64();
         self.last = now;
@@ -124,10 +150,16 @@ impl Game {
         for note in self.input.poll() {
             self.perf.toast(note);
         }
+        if self.input.touch.take_pause() {
+            self.input.push(Source::Mouse, Action::Pause);
+        }
+        if self.front.active() && self.input.touch.holding() {
+            self.input.touch.release_all();
+        }
         self.pads = self.input.pads.iter().map(|p| (p.id, p.name.clone())).collect();
         let actions = self.input.take_actions();
-        if !actions.is_empty() && std::env::var_os("STACKSHOT_TRACE_INPUT").is_some() {
-            eprintln!("actions {actions:?} screen {:?}", self.front.screen());
+        if !actions.is_empty() && (self.args.trace_input || std::env::var_os("STACKSHOT_TRACE_INPUT").is_some()) {
+            warn!("actions {actions:?} screen {:?}", self.front.screen());
         }
         if let Some(&(src, _)) = actions.last()
             && self.front.active()
@@ -149,6 +181,7 @@ impl Game {
                 lobby_lines: &self.lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: self.input.gilrs_error.as_deref(),
+                touch: self.input.touch.enabled,
             };
             let cmds = self.front.update(&actions, &typed, mouse, &mut self.settings, &ctx, dt as f32);
             for c in cmds {
@@ -226,7 +259,20 @@ impl Game {
         match c {
             Control::Bot => self.bots[i].think(&self.world, i),
             _ if menu_open => PlayerInput::default(),
-            Control::Keyboard => self.input.keys.to_input(&self.world, &self.renderer, i),
+            Control::Keyboard => {
+                let base = self.input.keys.to_input(&self.world, &self.renderer, i);
+                if !self.input.touch.enabled {
+                    return base;
+                }
+                let lay = Layout::new(self.renderer.size());
+                let assist = self.settings.aim_assist as f32 / 100.0;
+                let merged = self.input.touch.merge(base, &self.world, i, &lay, assist);
+                let out = self.touch_pick(i, merged);
+                if self.args.trace_input && self.world.tick.is_multiple_of(30) && (out.move_x != 0 || out.buttons != 0) {
+                    log!("touch input: move {} buttons {:#06b} aim {}", out.move_x, out.buttons, out.aim);
+                }
+                out
+            }
             Control::Pad(p) => {
                 let assist = self.settings.aim_assist as f32 / 100.0;
                 self.input.pad_input(p, &self.world, i, assist)
@@ -332,6 +378,7 @@ impl Game {
             tags: self.settings.player_tags && !self.attract,
             hidden: self.attract,
             mod_problems: self.mods.problems.len(),
+            touch: self.input.touch.enabled,
         };
         hud::build(
             &mut self.renderer,
@@ -361,43 +408,84 @@ impl Game {
                 lobby_lines: &self.lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: self.input.gilrs_error.as_deref(),
+                touch: self.input.touch.enabled,
             };
             self.front.draw(&mut self.renderer, &self.settings, &ctx, !self.attract, &mut self.line);
         }
-        let acquire = {
-            ss_core::zone!("render: acquire surface");
-            self.surface.surface.get_current_texture()
-        };
-        let frame = match acquire {
-            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                let size = self.window.inner_size();
-                self.surface.resize(&self.gpu, size.width, size.height);
+        if self.touch_playing() {
+            let lay = Layout::new(self.renderer.size());
+            self.input.touch.draw(&mut self.renderer, &lay);
+        }
+        // `--offscreen` (debugging, test rigs that can't present a canvas): render into a plain texture.
+        let frame = if self.offscreen.is_some() {
+            if self.offscreen_inflight.load(std::sync::atomic::Ordering::Relaxed) >= 2 {
                 return;
             }
-            _ => return,
+            None
+        } else {
+            let acquire = {
+                ss_core::zone!("render: acquire surface");
+                self.surface.surface.get_current_texture()
+            };
+            match acquire {
+                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    let (w, h) = self.target_size(self.window.inner_size());
+                    self.surface.resize(&self.gpu, w, h);
+                    return;
+                }
+                _ => return,
+            }
         };
-        let view = frame.texture.create_view(&Default::default());
+        let view = match (&frame, &self.offscreen) {
+            (Some(f), _) => f.texture.create_view(&Default::default()),
+            (None, Some(t)) => t.create_view(&Default::default()),
+            (None, None) => return,
+        };
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         self.renderer.render(&self.gpu.device, &self.gpu.queue, &mut enc, &view, &self.world, &self.visuals, alpha);
         {
             ss_core::zone!("render: submit");
             self.gpu.queue.submit([enc.finish()]);
         }
+        if self.offscreen.is_some() {
+            use std::sync::atomic::Ordering::Relaxed;
+            let inflight = self.offscreen_inflight.clone();
+            inflight.fetch_add(1, Relaxed);
+            self.gpu.queue.on_submitted_work_done(move || {
+                inflight.fetch_sub(1, Relaxed);
+            });
+        }
         if let Some(t) = self.renderer.timer.as_mut() {
             t.after_submit();
             self.perf.gpu_ms = t.poll(&self.gpu.device);
         }
-        self.window.pre_present_notify();
-        ss_core::zone!("render: present");
-        self.gpu.queue.present(frame);
+        if let Some(frame) = frame {
+            self.window.pre_present_notify();
+            ss_core::zone!("render: present");
+            self.gpu.queue.present(frame);
+        }
+    }
+
+    /// The `--offscreen` render target for a `w` x `h` frame.
+    fn make_offscreen(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
     }
 
     // ------------------------------------------------------------ menus -> game
 
     fn command(&mut self, c: Cmd) {
         if !matches!(c, Cmd::Apply) {
-            println!("menu: {c:?}");
+            log!("menu: {c:?}");
         }
         match c {
             Cmd::Quick(src) => {
@@ -484,9 +572,13 @@ impl Game {
         {
             self.renderer.set_theme(&self.gpu.queue, &self.world, t);
         }
-        let fs = self.window.fullscreen().is_some();
-        if fs != s.fullscreen {
-            self.window.set_fullscreen(s.fullscreen.then_some(winit::window::Fullscreen::Borderless(None)));
+        // The browser build goes fullscreen from the page (a tap), not from a setting.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let fs = self.window.fullscreen().is_some();
+            if fs != s.fullscreen {
+                self.window.set_fullscreen(s.fullscreen.then_some(winit::window::Fullscreen::Borderless(None)));
+            }
         }
         let mode = if s.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
         if self.surface.config.present_mode != mode {
@@ -599,7 +691,7 @@ impl Game {
 
     fn host_udp(&mut self, port: u16, players: u8) {
         if let Err(why) = check_players(players, Route::Udp) {
-            eprintln!("cannot host: {why}");
+            warn!("cannot host: {why}");
             self.perf.toast(why.to_uppercase());
             return;
         }
@@ -615,7 +707,7 @@ impl Game {
         setup.initial_checksum = self.setup_world(&setup).checksum();
         match Host::new(&format!("0.0.0.0:{port}"), setup.clone(), self.mods.set.hash) {
             Ok(h) => {
-                println!("hosting on {} for {players} players", h.local_addr());
+                log!("hosting on {} for {players} players", h.local_addr());
                 self.udp = Some(UdpLobby::Host { host: Some(h), setup, port, players });
                 self.lobby_lines = vec![format!("HOSTING ON PORT {port}")];
                 self.front.open(Screen::Lobby);
@@ -627,7 +719,7 @@ impl Game {
     pub fn join_udp(&mut self, addr: String) {
         match Client::connect(&addr, self.mods.set.hash) {
             Ok(c) => {
-                println!("joining {addr}...");
+                log!("joining {addr}...");
                 self.udp = Some(UdpLobby::Join { client: Some(c), addr: addr.clone(), started: Instant::now(), rules: None });
                 self.lobby_lines = vec![format!("JOINING {addr}...")];
                 if self.front.screen() != Some(Screen::Lobby) {
@@ -698,7 +790,7 @@ impl Game {
             }
         }
         if let Some(e) = fail {
-            eprintln!("netplay: {e}");
+            warn!("netplay: {e}");
             self.udp = None;
             self.lobby_lines = vec![format!("! {e}")];
             self.perf.toast(format!("NETPLAY: {e}").to_uppercase());
@@ -733,7 +825,7 @@ impl Game {
         setup.initial_checksum = self.setup_world(&setup).checksum();
         let ws = self.mods.set.workshop_ids();
         if let Err(e) = self.glue.host(setup, self.mods.set.hash, ws) {
-            eprintln!("{e}");
+            warn!("{e}");
             self.perf.toast(e.to_uppercase());
         }
     }
@@ -789,7 +881,9 @@ impl Game {
 
     /// The renderer holds map geometry and arena-sized VFX state: rebuild it for a new world.
     fn rebuild_renderer(&mut self) {
-        let size = self.window.inner_size();
+        #[cfg(target_arch = "wasm32")]
+        log!("rebuilding the renderer (wasm heap {} MiB)", crate::web::heap_mib());
+        let size = winit::dpi::PhysicalSize::new(self.surface.config.width, self.surface.config.height);
         let theme = self.renderer.theme;
         let quality = self.renderer.vfx.quality;
         let mut r = Renderer::new_with_quality(
@@ -815,6 +909,156 @@ impl Game {
     }
 }
 
+impl Game {
+    /// Size the game renders at for a window of `size` physical pixels.
+    fn target_size(&self, size: winit::dpi::PhysicalSize<u32>) -> (u32, u32) {
+        scaled(size, self.render_scale)
+    }
+
+    /// A pointer position in window pixels -> render pixels.
+    fn pointer(&self, p: winit::dpi::PhysicalPosition<f64>) -> glam::Vec2 {
+        glam::Vec2::new(p.x as f32, p.y as f32) * self.render_scale
+    }
+
+    /// Open the audio device on the first user gesture (browsers refuse to play before one).
+    fn gesture(&mut self) {
+        if self.audio_pending {
+            self.audio_pending = false;
+            self.audio = ss_audio::Audio::open();
+            self.audio.set_arena(self.world.map.size.x);
+            self.audio.set_volumes(self.settings.volumes());
+            log!("audio: {}", self.audio.description);
+        }
+    }
+
+    /// Are the on-screen controls live: a touch device in a running fight?
+    pub fn touch_playing(&self) -> bool {
+        self.input.touch.enabled
+            && !self.front.active()
+            && !self.attract
+            && self.editor.is_none()
+            && matches!(self.world.phase, ss_sim::world::RoundPhase::Fighting | ss_sim::world::RoundPhase::Ending { .. })
+            && self.controls.get(self.me).is_some_and(|c| *c == Control::Keyboard)
+    }
+
+    fn on_touch(&mut self, t: winit::event::Touch) {
+        let pos = self.pointer(t.location);
+        let lay = Layout::new(self.renderer.size());
+        let id = t.id;
+        if self.args.trace_input {
+            log!("touch {:?} id {id} at ({:.0}, {:.0}) of {}x{}", t.phase, pos.x, pos.y, lay.w, lay.h);
+        }
+        match t.phase {
+            TouchPhase::Started => {
+                self.gesture();
+                self.input.touch.enabled = true;
+                self.input.touch.prefer = true;
+                if self.front.active() {
+                    // Menus: hover where the finger lands; a tap clicks on release, a drag scrolls.
+                    self.input.keys.cursor = pos;
+                    self.input.mouse_moved = true;
+                    *self.input.touch.swipe_mut() = Some(Swipe::new(id, pos));
+                } else if matches!(self.world.phase, ss_sim::world::RoundPhase::Picking(_) | ss_sim::world::RoundPhase::Voting(_)) {
+                    self.pick_target = crate::hud::pick_slot_at(&self.world, lay.w, lay.h, self.settings.hud_mult(), pos);
+                } else {
+                    self.input.touch.start(id, pos, &lay);
+                }
+            }
+            TouchPhase::Moved => {
+                let step = lay.h * 0.1;
+                if let Some(sw) = self.input.touch.swipe_mut().as_mut().filter(|s| s.id == id) {
+                    for a in sw.drag(pos, step) {
+                        self.input.push(Source::Mouse, a);
+                    }
+                } else {
+                    self.input.touch.moved(id, pos);
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let cancelled = t.phase == TouchPhase::Cancelled;
+                if let Some(sw) = self.input.touch.swipe_mut().take_if(|s| s.id == id) {
+                    if !sw.dragged && !cancelled {
+                        self.input.keys.cursor = sw.start;
+                        self.input.mouse_moved = true;
+                        self.input.clicked = true;
+                    }
+                } else {
+                    self.input.touch.end(id, cancelled);
+                }
+            }
+        }
+    }
+
+    /// Turn a tapped card into inputs: step the cursor to it (alternating press / release so the sim
+    /// sees each step), then press take until the pick or vote registers.
+    fn touch_pick(&mut self, i: usize, mut input: PlayerInput) -> PlayerInput {
+        use ss_sim::world::RoundPhase;
+        let Some(target) = self.pick_target else { return input };
+        let (cursor, n, done) = match self.world.phase {
+            RoundPhase::Picking(ps) if ps.picker as usize == i => (ps.cursor as usize, ps.n_offers as usize, ps.chosen.is_some()),
+            RoundPhase::Voting(vs) if i < vs.votes.len() => (vs.cursors[i] as usize, vs.n_options as usize, vs.votes[i] != u8::MAX),
+            _ => {
+                self.pick_target = None;
+                return input;
+            }
+        };
+        if done || target >= n {
+            self.pick_target = None;
+            return input;
+        }
+        self.pick_flip = !self.pick_flip;
+        if cursor != target {
+            input.move_x = self.pick_flip as i8;
+        } else if self.pick_flip {
+            input.buttons |= ss_sim::button::FIRE;
+        }
+        input
+    }
+}
+
+fn scaled(size: winit::dpi::PhysicalSize<u32>, scale: f32) -> (u32, u32) {
+    (((size.width as f32 * scale).round() as u32).max(1), ((size.height as f32 * scale).round() as u32).max(1))
+}
+
+/// How much of the window's resolution to render at. Phones have 3x pixel ratios and weak GPUs: cap the
+/// height (the browser scales the canvas up). `--render-scale` overrides it.
+fn pick_render_scale(args: &Args, size: winit::dpi::PhysicalSize<u32>, touch: bool) -> f32 {
+    if let Some(s) = args.render_scale {
+        return s.clamp(0.25, 1.0);
+    }
+    if cfg!(not(target_arch = "wasm32")) {
+        return 1.0;
+    }
+    let cap = if touch { 720.0 } else { 1440.0 };
+    (cap / size.height.max(1) as f32).min(1.0)
+}
+
+/// The primary pointer is a touchscreen (a phone or tablet in the browser).
+pub fn is_touch_device() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::web::is_touch_device()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// A GPU that finished starting up (asynchronously in the browser).
+pub struct Ready {
+    window: Arc<Window>,
+    gpu: Gpu,
+    surface: wgpu::Surface<'static>,
+}
+
+/// Only the browser build sends these (its GPU starts asynchronously).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub enum UserEvent {
+    Gpu(Box<Ready>),
+    Failed(String),
+}
+
 /// This machine's LAN address (no packet is sent: UDP `connect` only picks a route).
 fn lan_ip() -> Option<std::net::IpAddr> {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -828,9 +1072,17 @@ pub struct App {
     pub net_boot: Option<NetBoot>,
     pub platform: Option<Box<dyn ss_platform::Platform>>,
     pub settings: Settings,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub proxy: EventLoopProxy<UserEvent>,
+    /// The window exists and the GPU is starting (browsers can't block on it).
+    starting: bool,
 }
 
 impl App {
+    pub fn new(args: Args, platform: Box<dyn ss_platform::Platform>, settings: Settings, proxy: EventLoopProxy<UserEvent>) -> Self {
+        Self { args, game: None, net_boot: None, platform: Some(platform), settings, proxy, starting: false }
+    }
+
     /// Start straight into a match (command-line options) instead of the menu.
     fn direct(&self, platform: &dyn ss_platform::Platform) -> bool {
         let a = &self.args;
@@ -848,40 +1100,32 @@ impl App {
             || a.map.is_some()
             || (a.quit_after.is_some() && !a.menu)
     }
-}
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.game.is_some() {
-            return;
-        }
+    /// The window and its surface exist; build everything else once the GPU is up.
+    fn finish(&mut self, ready: Ready) {
+        let Ready { window, gpu, surface } = ready;
         let platform = self.platform.take().unwrap_or_else(|| Box::<ss_platform::Offline>::default());
         let direct = self.direct(&*platform) && !self.args.menu;
-        // Handheld screen: start with large text unless the player already chose.
-        if platform.steam_deck() && Settings::path().is_none_or(|p| !p.exists()) && self.settings.hud_scale == 0 {
-            self.settings.hud_scale = 1;
-        }
         let settings = self.settings.clone();
-        let mut attrs = Window::default_attributes().with_title("Stackshot").with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0));
-        // Steam Deck, --fullscreen or the setting: borderless fullscreen at the native resolution.
-        if self.args.fullscreen || settings.fullscreen || platform.steam_deck() {
-            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
-        }
-        let window = Arc::new(el.create_window(attrs).expect("create window"));
-        let instance = Gpu::instance(Some(Box::new(el.owned_display_handle())));
-        let surface = WindowSurface::create(&instance, window.clone()).expect("surface");
-        let gpu = pollster::block_on(Gpu::new(instance, Some(&surface))).expect("gpu");
         let size = window.inner_size();
-        let surface = WindowSurface::configure(&gpu, surface, size.width, size.height, self.args.vsync).expect("configure surface");
+        let touch = is_touch_device();
+        let render_scale = pick_render_scale(&self.args, size, touch);
+        let (rw, rh) = scaled(size, render_scale);
+        #[cfg(target_arch = "wasm32")]
+        gpu.device.set_device_lost_callback(|reason, msg| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                crate::web::fail(&format!("The GPU stopped responding ({msg}). Reload the page to continue."));
+            }
+        });
+        let surface = WindowSurface::configure(&gpu, surface, rw, rh, self.args.vsync).expect("configure surface");
         let mut mods = load_mods_with(&self.args, &platform.workshop_dirs());
         crate::resolve_mode_query(&mut self.args, &mods);
         let (world, net, me) = crate::build_match(&self.args, &mut mods, self.net_boot.take());
-        let mut renderer =
-            Renderer::new_with_quality(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world, self.args.quality);
+        let mut renderer = Renderer::new_with_quality(&gpu.device, &gpu.queue, surface.config.format, rw, rh, &world, self.args.quality);
         renderer.set_theme(&gpu.queue, &world, self.args.theme);
         mods.apply_renderer(&mut renderer, &gpu.device, &gpu.queue, &world);
         for p in &mods.problems {
-            eprintln!("mod problem: {p}");
+            warn!("mod problem: {p}");
         }
         renderer.vfx.set_soak(self.args.particles);
         for k in &self.args.vfx_off {
@@ -891,20 +1135,31 @@ impl ApplicationHandler for App {
             renderer.timer = Some(ss_render::timer::GpuTimer::new(&gpu.device, &gpu.queue));
         }
         let adapter = gpu.adapter_name();
-        println!("adapter: {adapter}, surface {:?} {:?}", surface.config.format, surface.config.present_mode);
-        let mut audio = if self.args.mute { ss_audio::Audio::null() } else { ss_audio::Audio::open() };
+        log!("adapter: {adapter}, surface {:?} {:?}", surface.config.format, surface.config.present_mode);
+        // Browsers only allow audio after a tap: start silent, open the device on the first gesture.
+        let audio_pending = cfg!(target_arch = "wasm32") && !self.args.mute;
+        let mut audio = if self.args.mute || audio_pending { ss_audio::Audio::null() } else { ss_audio::Audio::open() };
         audio.set_arena(world.map.size.x);
-        println!("audio: {}", audio.description);
-        let input = Input::new();
-        println!("input: {} controller(s){}", input.pads.len(), input.gilrs_error.as_ref().map_or(String::new(), |e| format!(" ({e})")));
+        log!("audio: {}", audio.description);
+        let mut input = Input::new();
+        input.touch.enabled = touch;
+        input.touch.prefer = touch;
+        log!("input: {} controller(s){}", input.pads.len(), input.gilrs_error.as_ref().map_or(String::new(), |e| format!(" ({e})")));
         let n = world.players.len();
         let human = if self.args.bots { Control::Bot } else { Control::Keyboard };
         let mut controls = vec![Control::Bot; n];
         controls[me.min(n - 1)] = human;
+        let offscreen = self.args.offscreen.then(|| Game::make_offscreen(&gpu.device, surface.config.format, rw, rh));
         let mut game = Game {
             window,
             gpu,
             surface,
+            render_scale,
+            offscreen,
+            offscreen_inflight: Arc::default(),
+            audio_pending,
+            pick_target: None,
+            pick_flip: false,
             renderer,
             world,
             visuals: Visuals::new(),
@@ -983,23 +1238,99 @@ impl ApplicationHandler for App {
             game.editor = Some(editor::Editor::new(&game.renderer, self.args.vfx_out.clone()));
             game.show_perf = false;
         }
+        #[cfg(target_arch = "wasm32")]
+        crate::web::ready();
         self.game = Some(game);
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.game.is_some() || self.starting {
+            return;
+        }
+        self.starting = true;
+        let deck = self.platform.as_ref().is_some_and(|p| p.steam_deck());
+        // Handheld screen: start with large text unless the player already chose.
+        if deck && !crate::settings::has_saved(Settings::FILE) && self.settings.hud_scale == 0 {
+            self.settings.hud_scale = 1;
+        }
+        let mut attrs = Window::default_attributes().with_title("Stackshot");
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The page's canvas fills the screen (CSS); winit follows its size.
+            use winit::platform::web::WindowAttributesExtWebSys;
+            attrs = attrs.with_canvas(crate::web::canvas()).with_prevent_default(true).with_focusable(true);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(1600.0, 900.0));
+            // Steam Deck, --fullscreen or the setting: borderless fullscreen at the native resolution.
+            if self.args.fullscreen || self.settings.fullscreen || deck {
+                attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+            }
+        }
+        let window = Arc::new(el.create_window(attrs).expect("create window"));
+        let instance = Gpu::instance(Some(Box::new(el.owned_display_handle())));
+        let surface = WindowSurface::create(&instance, window.clone()).expect("surface");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let gpu = pollster::block_on(Gpu::new(instance, Some(&surface))).expect("gpu");
+            self.finish(Ready { window, gpu, surface });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The browser can't block: request the adapter and device in a task, then continue in `user_event`.
+            let proxy = self.proxy.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let ev = match Gpu::new(instance, Some(&surface)).await {
+                    Ok(gpu) => UserEvent::Gpu(Box::new(Ready { window, gpu, surface })),
+                    Err(e) => UserEvent::Failed(e.to_string()),
+                };
+                let _ = proxy.send_event(ev);
+            });
+        }
+    }
+
+    fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
+        match ev {
+            UserEvent::Gpu(ready) => self.finish(*ready),
+            UserEvent::Failed(e) => {
+                warn!("gpu: {e}");
+                #[cfg(target_arch = "wasm32")]
+                crate::web::fail(&format!(
+                    "This browser can't run the game: {e}. It needs WebGPU (Chrome or Edge on Android, Safari 26 on iOS)."
+                ));
+            }
+        }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(g) = self.game.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Focused(false) => g.input.keys.release(),
-            WindowEvent::Resized(s) => {
-                g.surface.resize(&g.gpu, s.width, s.height);
-                g.renderer.resize(&g.gpu.device, s.width.max(1), s.height.max(1));
+            WindowEvent::Focused(false) => {
+                g.input.keys.release();
+                g.input.touch.release_all();
+                // Switching apps on a phone: don't leave a match running behind the home screen.
+                if g.input.touch.enabled && !g.attract && !g.front.active() && g.net.is_none() {
+                    g.front.open(Screen::Pause);
+                }
             }
+            WindowEvent::Resized(s) => {
+                let (w, h) = g.target_size(s);
+                g.surface.resize(&g.gpu, w, h);
+                g.renderer.resize(&g.gpu.device, w, h);
+                if g.offscreen.is_some() {
+                    g.offscreen = Some(Game::make_offscreen(&g.gpu.device, g.surface.config.format, w, h));
+                }
+            }
+            WindowEvent::Touch(t) => g.on_touch(t),
             WindowEvent::RedrawRequested => {
                 g.frame();
                 if g.quit {
                     if let Err(e) = g.settings.save() {
-                        eprintln!("settings: {e}");
+                        warn!("settings: {e}");
                     }
                     el.exit();
                     return;
@@ -1007,7 +1338,7 @@ impl ApplicationHandler for App {
                 if let Some(q) = self.args.quit_after {
                     let secs = g.started.elapsed().as_secs_f32();
                     if secs >= q {
-                        println!(
+                        log!(
                             "ran {:.1}s: {} frames ({:.1} fps avg), sim {:.3} ms/tick, gpu {}, projectiles {}, score {}, menu {:?}",
                             secs,
                             g.frames,
@@ -1023,11 +1354,14 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                g.input.keys.cursor = glam::Vec2::new(position.x as f32, position.y as f32);
+                g.input.keys.cursor = g.pointer(position);
                 g.input.mouse_moved = true;
+                g.input.touch.prefer = false;
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
+                g.gesture();
+                g.input.touch.prefer = false;
                 if g.front.active() {
                     if down && button == MouseButton::Left {
                         g.input.clicked = true;
@@ -1043,6 +1377,7 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(m) => g.shift = m.state().shift_key(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
+                g.gesture();
                 let PhysicalKey::Code(code) = event.physical_key else { return };
                 if g.front.active() {
                     // Menus: letters type into a focused text field instead of navigating.

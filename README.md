@@ -9,6 +9,7 @@ It's built for **massive performance and stability** (bullet hell that never cra
 - [`docs/CARDS.md`](docs/CARDS.md): card categories, the host card-pool filter, and design notes for the second card batch.
 - [`NETCODE.md`](NETCODE.md): rollback netplay (lobby, prediction, rollback, desync detection, tests, soak).
 - [`docs/GAMEMODES.md`](docs/GAMEMODES.md): game modes design and rollout (ruleset, Teams, timed rounds; Hill, Potato, Survival, Last Stand next).
+- [Phones and tablets](#phones-and-tablets-browser-build): the browser build with touch controls.
 - [`STEAM.md`](STEAM.md): Steamworks integration (lobbies + relay networking, achievements, rich presence, Workshop, Deck, packaging, partner-site checklist).
 
 **Status: M1–M7 done**: the ability-slot / parry / arena-law design additions, modding, rollback netplay, Steam, and M7 polish
@@ -45,7 +46,7 @@ Everything is original: the shapes, faces, palette and names are ours; the refer
 
 ## Run it
 
-Requires a Rust toolchain (stable, 1.85+) and a Vulkan, Metal or DX12 capable GPU.
+Requires a Rust toolchain (stable, 1.85+) and a Vulkan, Metal or DX12 capable GPU. For a phone, see [Phones and tablets](#phones-and-tablets-browser-build).
 
 ```sh
 cargo run --release                         # main menu: quick match, local 2-16 players, online, settings, mods
@@ -85,6 +86,52 @@ cargo run --release --features steam -- --workshop-upload mods/my_mod  # publish
 **Gamepad** (any standard pad; a Steam Deck through Steam Input's gamepad template): left stick / d-pad move · right stick aim
 (the last aim is kept) · `RT`/`RB` fire · `LT`/`B` tap = parry, hold = block · `A`/`LB` jump · `X`/`Y` ability · `Start` pause.
 In the card-pick and law-vote screens: `A`/`D` or the stick choose, `Space`/`LMB`/`A` confirm. Menus take keyboard, mouse and pads.
+
+## Phones and tablets (browser build)
+
+The game also runs in the browser, which is how it runs on a phone: WebGPU in Chrome / Edge on **Android** (Chrome 121+, Android 12+)
+and Safari 26+ on **iPhone / iPad**. The same Rust code compiles to WebAssembly (`wasm32-unknown-unknown`); `wgpu` talks WebGPU, audio goes
+through Web Audio, settings live in `localStorage`.
+
+**Get it on a phone.** WebGPU only works on `https://` pages (or `localhost`), so the easy way is GitHub Pages. In the repository set
+*Settings > Pages > Source* to **GitHub Actions**, then push to `main` or run the `web` workflow from the Actions tab; it builds the site
+and publishes it. Open the page URL on the phone. In the browser menu choose **Add to Home Screen** for a full-screen, app-style launch
+(on iPhone this is the only way to hide Safari's toolbars; Android goes fullscreen on the first tap by itself).
+
+**Build it yourself.**
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version <the wasm-bindgen version in Cargo.lock> --locked
+tools/web/build.sh          # builds dist/web (about 4 MB of wasm + a small page)
+tools/web/build.sh serve    # ...and serves http://localhost:8080 (works on this machine; a phone needs https)
+```
+
+**Touch controls** (landscape; drawn over the match, see `game/src/touch.rs`):
+
+| | |
+|---|---|
+| left thumb | floating stick: drag left / right to run, push **up to jump** (hold for height) |
+| right thumb | floating aim stick: it aims where you drag and **fires while pushed** (controller aim assist applies) |
+| `JUMP` / `BLOCK` / `SKILL` | buttons: BLOCK is tap = parry, hold = block; SKILL is your ability |
+| top right | pause |
+| menus, card pick, law vote | **tap** (a card is chosen by tapping it); drag to scroll a long list |
+
+Phones start with large text and the `medium` VFX preset, and render at most 720 lines tall (the browser scales the canvas up), so a 3x
+display doesn't cost 9x the pixels. Tune it from the page URL: `?quality=low|medium|high|insane`, `?render-scale=0.6`, or any other
+command-line option (`?play&players=4&mode=teams`). Switching apps pauses the match.
+
+**What the browser build leaves out:** online play (there are no UDP sockets or Steam in a page; it is local matches vs bots), mods
+(no mod folder to read, and mod scripts need wasmtime, which doesn't build for wasm), and the quit / fullscreen / vsync menu rows.
+The sim itself is unchanged and bit-identical to native (checked: a 50,000-bullet stress run gives the same checksum natively and in
+wasm); rayon falls back to one thread in the browser.
+
+**What is and isn't verified.** CI lints the wasm build; the touch state machine, card tap targeting and settings storage are unit
+tested; the wasm sim matches native bit for bit; in headless Chromium the page loads, creates the WebGPU device, compiles the shaders
+and pipelines it creates at start-up without validation errors, runs the frame loop, takes real touch events at the right coordinates, opens audio on the first
+tap and starts a match from a menu tap. **Not verified: pixels on a real phone** (the test machine's software GPU can't present
+WebGPU canvases, so frame rate and look on actual phone hardware are untested; if it is too slow, lower `?quality=` or `?render-scale=`).
+A native Android / iOS app isn't included: it needs the Android SDK / Xcode toolchains, which the build machine doesn't have.
 
 ## Test & benchmark
 

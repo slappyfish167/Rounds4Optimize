@@ -26,10 +26,31 @@
 //!   stackshot --play / --menu                       skip the menu (match vs bot) / force the menu
 //!   stackshot --mute                                no audio; --audio-dump out.wav mixes a headless run to a WAV
 //!   stackshot --shot m.png --screen main            headless: render a menu screen (main, local, online, settings, ...)
+//!   stackshot --touch / --render-scale 0.6          headless: draw the touch controls / render at a fraction of the window size
+//!   stackshot --trace-input / --offscreen           log touches and their inputs / draw into a texture (browser test rigs)
+//!   Browser build (tools/web): the same options come from the page URL, e.g. ?play&players=4&quality=low.
 //!
 //! Without match options the game opens on the main menu. Controls: A/D move, W/Space jump, mouse aim, LMB fire,
 //! RMB/S tap = parry / hold = block, Shift/E ability, Esc pause; gamepads: see input.rs. F3 overlay, T theme,
 //! F4 quality preset, F5 reduced shake/flash mode, F6-F9 toggle decals/lights/distortion/particles.
+
+/// `println!` / `eprintln!` that also work in the browser (they go to the developer console there).
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! log {
+    ($($t:tt)*) => { println!($($t)*) };
+}
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! warn {
+    ($($t:tt)*) => { eprintln!($($t)*) };
+}
+#[cfg(target_arch = "wasm32")]
+macro_rules! log {
+    ($($t:tt)*) => { $crate::web::log(&format!($($t)*)) };
+}
+#[cfg(target_arch = "wasm32")]
+macro_rules! warn {
+    ($($t:tt)*) => { $crate::web::warn(&format!($($t)*)) };
+}
 
 mod app;
 mod editor;
@@ -41,8 +62,11 @@ mod netplay;
 mod platform_glue;
 mod settings;
 mod sound;
+mod touch;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
-use std::time::Instant;
+use web_time::Instant;
 
 use ss_render::capture::Capture;
 use ss_render::color::{Style, Theme};
@@ -116,6 +140,26 @@ pub(crate) struct Args {
     hud_scale: u8,
     /// Match rules from `--mode` and friends (the host's rules in netplay).
     ruleset: ss_sim::Ruleset,
+    /// Render at this fraction of the window's resolution (browser builds pick one for phones).
+    render_scale: Option<f32>,
+    /// Headless: draw the touchscreen controls over the frame.
+    touch: bool,
+    /// Log touches and the inputs they produce (also `STACKSHOT_TRACE_INPUT`).
+    trace_input: bool,
+    /// Draw into an offscreen texture instead of the window (test rigs that can't present).
+    offscreen: bool,
+}
+
+/// Command-line options; in the browser they come from the page URL (`?play&players=4`).
+fn raw_args() -> Vec<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::args()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::args().skip(1).collect()
+    }
 }
 
 fn parse_args() -> Args {
@@ -167,8 +211,12 @@ fn parse_args() -> Args {
         tags: false,
         hud_scale: 0,
         ruleset: ss_sim::Ruleset::default(),
+        render_scale: None,
+        touch: false,
+        trace_input: false,
+        offscreen: false,
     };
-    let mut it = std::env::args().skip(1).peekable();
+    let mut it = raw_args().into_iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--bots" => a.bots = true,
@@ -179,6 +227,10 @@ fn parse_args() -> Args {
             "--play" => a.play = true,
             "--menu" => a.menu = true,
             "--screen" => a.screen = it.next(),
+            "--touch" => a.touch = true,
+            "--trace-input" => a.trace_input = true,
+            "--offscreen" => a.offscreen = true,
+            "--render-scale" => a.render_scale = it.next().and_then(|v| v.parse().ok()),
             "--colorblind" => a.colorblind = true,
             "--tags" => a.tags = true,
             "--hud-scale" => a.hud_scale = it.next().and_then(|v| v.parse().ok()).unwrap_or(1u8).min(2),
@@ -301,7 +353,7 @@ fn parse_args() -> Args {
             "--ff" => a.ruleset.friendly_fire_bullets = true,
             "--respawn" => a.ruleset.respawn_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5),
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(32).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(35).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             other => eprintln!("unknown argument: {other}"),
@@ -318,7 +370,7 @@ fn parse_args() -> Args {
         a.law = None;
         a.cards = [Vec::new(), Vec::new()];
         if !a.seed_set && matches!(a.net, Some(netplay::NetMode::Host { .. })) {
-            a.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64);
+            a.seed = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64);
         }
     }
     a
@@ -633,7 +685,8 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let mut lobby_lines = vec!["HOSTING FOR 2 PLAYERS ON PORT 7777".to_string(), "1 / 2 JOINED".into()];
     lobby_lines.extend(frontend::rules_summary(&args.ruleset));
     let demo = screen.is_some_and(|s| s != frontend::Screen::Pause);
-    let hud_opts = hud::HudOpts { scale: set.hud_mult(), tags: args.tags, hidden: demo, mod_problems: mods.problems.len() };
+    let hud_opts =
+        hud::HudOpts { scale: set.hud_mult(), tags: args.tags, hidden: demo, mod_problems: mods.problems.len(), touch: args.touch };
     let net_lines: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let capture = Capture::new(&gpu, w, h, format);
     let mut perf = hud::PerfStats::default();
@@ -713,10 +766,22 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
                 lobby_lines: &lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: None,
+                touch: args.touch,
             };
             let mut set = set.clone();
             front.update(&[], "", None, &mut set, &ctx, 1.0 / 60.0);
             front.draw(renderer, &set, &ctx, !demo, &mut line);
+        }
+        if args.touch && !front.active() {
+            // A sample of the touchscreen controls: a thumb on each stick.
+            let lay = touch::Layout::new((w, h));
+            let mut t = touch::Touch::default();
+            let u = lay.h;
+            t.start(1, glam::Vec2::new(0.3 * u, 0.75 * u), &lay);
+            t.moved(1, glam::Vec2::new(0.3 * u + 0.1 * u, 0.75 * u - 0.03 * u));
+            t.start(2, glam::Vec2::new(lay.w - 0.3 * u, 0.75 * u), &lay);
+            t.moved(2, glam::Vec2::new(lay.w - 0.3 * u - 0.08 * u, 0.75 * u - 0.08 * u));
+            t.draw(renderer, &lay);
         }
         let tr = Instant::now();
         let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -804,7 +869,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
 }
 
 pub(crate) fn random_seed() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64)
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64)
 }
 
 /// `--workshop-upload DIR`: validate the mod, then create / update its Workshop item.
@@ -864,6 +929,8 @@ fn workshop_upload(platform: &mut dyn ss_platform::Platform, dir: &std::path::Pa
 }
 
 fn main() {
+    #[cfg(target_arch = "wasm32")]
+    web::init();
     let args = parse_args();
     if let Some(path) = args.shot.clone() {
         if let Err(e) = headless_shot(&args, &path) {
@@ -882,12 +949,30 @@ fn main() {
     if let Some(dir) = args.workshop_upload.clone() {
         std::process::exit(workshop_upload(&mut *platform, &dir, &args.change_note));
     }
+    let first_run = !settings::has_saved(settings::Settings::FILE);
     let mut settings = settings::Settings::load();
+    if first_run && app::is_touch_device() {
+        // A phone: bigger text and a lighter VFX preset until the player chooses.
+        settings.hud_scale = 1;
+        settings.quality = "medium".into();
+    }
     let mut args = args;
     merge_settings(&mut args, &mut settings);
     ss_core::profile::start();
-    let event_loop = EventLoop::new().expect("event loop");
+    let event_loop = EventLoop::<app::UserEvent>::with_user_event().build().expect("event loop");
     // `--host` / `--join` run the lobby inside the window (the menu's lobby screen), like the menu does.
-    let mut app = app::App { args, game: None, net_boot: None, platform: Some(platform), settings };
+    let app = app::App::new(args, platform, settings, event_loop.create_proxy());
+    run(event_loop, app);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run(event_loop: EventLoop<app::UserEvent>, mut app: app::App) {
     event_loop.run_app(&mut app).expect("run app");
+}
+
+/// The browser drives the loop: `spawn_app` returns at once and the page keeps the game alive.
+#[cfg(target_arch = "wasm32")]
+fn run(event_loop: EventLoop<app::UserEvent>, app: app::App) {
+    use winit::platform::web::EventLoopExtWebSys;
+    event_loop.spawn_app(app);
 }
