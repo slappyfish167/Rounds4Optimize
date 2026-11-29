@@ -4,3 +4,4 @@
 /.claude/
 /dist/
 /tools/bench/bench_report_*.txt
+/tools/bench/bench_tmp/

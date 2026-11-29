@@ -29,7 +29,7 @@ else
 fi
 
 OUT="$HERE/bench_report_$(date +%Y%m%d_%H%M%S).txt"
-TMP="$(mktemp -d)"
+TMP="bench_tmp"; mkdir -p "$TMP"
 trap 'rm -rf "$TMP"' EXIT
 
 section() { { echo; echo "=================== $1"; } | tee -a "$OUT"; }

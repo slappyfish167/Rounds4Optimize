@@ -30,8 +30,9 @@ if (Test-Path (Join-Path $here 'stackshot.exe')) {
 }
 
 $out = Join-Path $here ("bench_report_{0}.txt" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
-$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("bench_" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmp | Out-Null
+# Relative path (the script runs from its own folder) so the report never contains the user's profile path.
+$tmp = 'bench_tmp'
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
 
 function Log([string]$s) { Write-Host $s; $s | Out-File -FilePath $out -Append -Encoding utf8 }
 function Section([string]$s) { Log ''; Log "=================== $s" }
@@ -77,5 +78,5 @@ Run (Join-Path $exbin 'soak.exe') @('50000','60','0.05',$soakSecs,'2')
 if (-not $Quick) { Run (Join-Path $exbin 'soak.exe') @('20000','60','0.05',$soakSecs,'2','16') }
 
 Section 'DONE'
-Log "Report written to: $out"
+Log ("Report written to: " + (Split-Path $out -Leaf) + " (in the same folder as run.bat)")
 Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
