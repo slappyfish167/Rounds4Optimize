@@ -59,9 +59,11 @@ pub const ABI_VERSION: i32 = 3;
 pub const MIN_ABI_VERSION: i32 = 1;
 /// Semver of the mod API; mods declare `api = "^1.0"` in `mod.toml`. 1.1 widened the
 /// world view to 16 players (binary ABI 2); 1.2 added card `category`/`tags` and the
-/// `Recoil` action; 1.3 added mod modes (`modes/*.ron`, binary ABI 3 directors).
+/// `Recoil` action; 1.3 added mod modes (`modes/*.ron`, binary ABI 3 directors); 1.4 added
+/// card classes (`class`, `class_entry`, `requires`, `unique`), the `Hurt` / `Reload` / `Jump`
+/// triggers and the `Haste` action.
 /// 1.0 modules keep working unchanged.
-pub const API_SEMVER: &str = "1.3.0";
+pub const API_SEMVER: &str = "1.4.0";
 /// I/O buffer size.
 pub const IO_BYTES: usize = 64 * 1024;
 /// Where the guest writes commands.
@@ -243,6 +245,12 @@ pub mod event {
     pub const PARRY: u32 = 7;
     pub const GUARD: u32 = 8;
     pub const ROUND_START: u32 = 9;
+    /// The holder took damage (`target` = attacker, `value` = damage). API 1.4.
+    pub const HURT: u32 = 10;
+    /// The holder's magazine refilled. API 1.4.
+    pub const RELOAD: u32 = 11;
+    /// The holder jumped. API 1.4.
+    pub const JUMP: u32 = 12;
     // --- mode-director events (`actor` = `ARENA`) ---
     /// A round started.
     pub const MODE_ROUND_START: u32 = 16;

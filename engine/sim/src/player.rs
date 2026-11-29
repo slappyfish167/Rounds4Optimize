@@ -183,6 +183,9 @@ pub struct Player {
     /// Movement slow 0..1 and its remaining time.
     pub slow: f32,
     pub slow_timer: f32,
+    /// Movement speed-up (0.5 = +50%) and its remaining time (`Haste` cards).
+    pub haste: f32,
+    pub haste_timer: f32,
     /// Damage over time, remaining time, and who applied it (kill credit).
     pub burn_dps: f32,
     pub burn_timer: f32,
@@ -224,6 +227,8 @@ pub struct PlayerTickOut {
     pub ability: bool,
     /// Phase Dash finished this tick.
     pub dash_ended: bool,
+    /// The magazine refilled this tick.
+    pub reloaded: bool,
 }
 
 impl Player {
@@ -273,6 +278,8 @@ impl Player {
             cards: Vec::new(),
             slow: 0.0,
             slow_timer: 0.0,
+            haste: 0.0,
+            haste_timer: 0.0,
             burn_dps: 0.0,
             burn_timer: 0.0,
             burn_by: u8::MAX,
@@ -313,6 +320,8 @@ impl Player {
         self.anchor_used = false;
         self.slow = 0.0;
         self.slow_timer = 0.0;
+        self.haste = 0.0;
+        self.haste_timer = 0.0;
         self.burn_dps = 0.0;
         self.burn_timer = 0.0;
         self.burn_by = u8::MAX;
@@ -379,6 +388,13 @@ impl Player {
             if self.reload_timer <= 0.0 {
                 self.reload_timer = 0.0;
                 self.ammo = self.gun.ammo_max;
+                out.reloaded = true;
+            }
+        }
+        if self.haste_timer > 0.0 {
+            self.haste_timer = (self.haste_timer - dt).max(0.0);
+            if self.haste_timer == 0.0 {
+                self.haste = 0.0;
             }
         }
         if self.slow_timer > 0.0 {
@@ -463,7 +479,10 @@ impl Player {
 
         // Horizontal.
         let mx = input.move_x.clamp(-1, 1) as f32;
-        let target = mx * t.run_speed * (1.0 - self.slow.clamp(0.0, 0.9));
+        let mut target = mx * t.run_speed * (1.0 - self.slow.clamp(0.0, 0.9));
+        if self.haste > 0.0 {
+            target *= 1.0 + self.haste;
+        }
         let accel = if self.grounded { t.ground_accel } else { t.air_accel };
         self.vel.x = approach(self.vel.x, target, accel * dt);
 

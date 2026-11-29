@@ -18,7 +18,8 @@ use ss_render::text::TextBatch;
 use ss_render::ui::{XInst, uik};
 use ss_sim::CardFilter;
 use ss_sim::MAX_PLAYERS;
-use ss_sim::cards::{CardPool, Category, Rarity};
+use ss_sim::card_filter::CardGroup;
+use ss_sim::cards::{CardPool, Rarity};
 use ss_sim::laws::Law;
 use ss_sim::ruleset::{DraftStyle, LawMode, Mode, RULESET_SLOTS, Ruleset, StartAbility, TeamAssign, TimeoutRule};
 use ss_vfx::Quality;
@@ -94,7 +95,9 @@ pub struct CardRow {
     pub id: String,
     pub name: String,
     pub rarity: Rarity,
-    pub category: Category,
+    pub group: CardGroup,
+    /// Class tier (0 = entry; universal cards 0).
+    pub tier: u8,
 }
 
 /// What the game must do.
@@ -186,8 +189,8 @@ enum Id {
     CardPool,
     CardsAll,
     CardsReset,
-    /// Index into `Category::ALL`.
-    Category(u8),
+    /// Index into `CardGroup::all()` (universal, then the classes).
+    Group(u8),
     /// Index into `Front::cards`.
     Card(u16),
 }
@@ -765,7 +768,7 @@ impl Front {
             Id::Colorblind => flip(&mut s.colorblind),
             Id::Tags => flip(&mut s.player_tags),
             Id::Rumble => flip(&mut s.rumble),
-            Id::Category(_) | Id::Card(_) => self.toggle_pool(id),
+            Id::Group(_) | Id::Card(_) => self.toggle_pool(id),
             _ => false,
         }
     }
@@ -1945,9 +1948,10 @@ impl Front {
         let mut rows: Vec<CardRow> = pool
             .cards
             .iter()
-            .map(|c| CardRow { id: c.id.clone(), name: c.name.clone(), rarity: c.rarity, category: c.category() })
+            .map(|c| CardRow { id: c.id.clone(), name: c.name.clone(), rarity: c.rarity, group: CardGroup::of(c), tier: c.tier() })
             .collect();
-        rows.sort_by(|a, b| (a.category, &a.name, &a.id).cmp(&(b.category, &b.name, &b.id)));
+        // By group, then class tier (entry first), then name.
+        rows.sort_by(|a, b| (a.group, a.tier, &a.name, &a.id).cmp(&(b.group, b.tier, &b.name, &b.id)));
         self.cards = rows;
     }
 
@@ -1957,7 +1961,7 @@ impl Front {
     }
 
     fn card_enabled(&self, c: &CardRow) -> bool {
-        self.card_filter.category_enabled(c.category) && !self.card_filter.card_listed(&c.id)
+        self.card_filter.group_enabled(c.group) && !self.card_filter.card_listed(&c.id)
     }
 
     fn card_pool_item(&self) -> Item {
@@ -1974,14 +1978,26 @@ impl Front {
     fn card_pool_items(&self) -> Vec<Item> {
         let on = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
         let mut v = vec![item(Id::CardsAll, "ENABLE ALL"), item(Id::CardsReset, "RESET (UNDO CHANGES)")];
-        for (k, cat) in Category::ALL.iter().enumerate() {
-            let n = self.cards.iter().filter(|c| c.category == *cat).count();
-            let cat_on = self.card_filter.category_enabled(*cat);
-            v.push(value(Id::Category(k as u8), &format!("== {} ({n}) ==", cat.label().to_uppercase()), on(cat_on)));
-            for (i, c) in self.cards.iter().enumerate().filter(|(_, c)| c.category == *cat) {
-                let label = format!("   {}  [{}]", c.name.to_uppercase(), rarity_name(c.rarity));
-                let shown = if cat_on { on(!self.card_filter.card_listed(&c.id)) } else { "CATEGORY OFF".to_string() };
-                v.push(Item { enabled: cat_on, ..value(Id::Card(i as u16), &label, shown) });
+        for (k, g) in CardGroup::all().enumerate() {
+            let n = self.cards.iter().filter(|c| c.group == g).count();
+            if n == 0 && g != CardGroup::Universal {
+                continue;
+            }
+            let g_on = self.card_filter.group_enabled(g);
+            let title = match g {
+                CardGroup::Universal => format!("== UNIVERSAL ({n}) =="),
+                CardGroup::Class(cl) => format!("== CLASS: {} ({n}) ==", cl.label().to_uppercase()),
+            };
+            v.push(value(Id::Group(k as u8), &title, on(g_on)));
+            for (i, c) in self.cards.iter().enumerate().filter(|(_, c)| c.group == g) {
+                let tier = match (g, c.tier) {
+                    (CardGroup::Universal, _) => String::new(),
+                    (_, 0) => " ENTRY".into(),
+                    (_, t) => format!(" T{t}"),
+                };
+                let label = format!("   {}  [{}{tier}]", c.name.to_uppercase(), rarity_name(c.rarity));
+                let shown = if g_on { on(!self.card_filter.card_listed(&c.id)) } else { "GROUP OFF".to_string() };
+                v.push(Item { enabled: g_on, ..value(Id::Card(i as u16), &label, shown) });
             }
         }
         v.push(item(Id::Back, "BACK"));
@@ -2000,19 +2016,19 @@ impl Front {
         v
     }
 
-    /// Flip a category or card; returns whether anything changed.
+    /// Flip a group or card; returns whether anything changed.
     fn toggle_pool(&mut self, id: Id) -> bool {
         match id {
-            Id::Category(k) => match Category::ALL.get(k as usize) {
-                Some(&c) => {
-                    let on = self.card_filter.category_enabled(c);
-                    self.card_filter.set_category(c, !on);
+            Id::Group(k) => match CardGroup::all().nth(k as usize) {
+                Some(g) => {
+                    let on = self.card_filter.group_enabled(g);
+                    self.card_filter.set_group(g, !on);
                     true
                 }
                 None => false,
             },
             Id::Card(i) => match self.cards.get(i as usize) {
-                Some(c) if self.card_filter.category_enabled(c.category) => {
+                Some(c) if self.card_filter.group_enabled(c.group) => {
                     let id = c.id.clone();
                     let on = !self.card_filter.card_listed(&id);
                     self.card_filter.set_card(&id, !on);
@@ -2412,7 +2428,7 @@ mod tests {
     }
 
     #[test]
-    fn card_pool_screen_toggles_categories_and_cards() {
+    fn card_pool_screen_toggles_groups_and_cards() {
         let c = ctx(&[], &[]);
         let mut set = Settings::default();
         let mut f = Front::new(&set);
@@ -2428,20 +2444,21 @@ mod tests {
         press(&mut f, &mut set, &c, k, Action::Confirm);
         assert_eq!(f.screen(), Some(Screen::CardPool));
         assert_eq!(f.enabled_cards(), total);
-        // Rows: ENABLE ALL, RESET, then "== OFFENSE ==".
+        // Rows: ENABLE ALL, RESET, then "== UNIVERSAL ==".
         press(&mut f, &mut set, &c, k, Action::Down);
         press(&mut f, &mut set, &c, k, Action::Down);
         press(&mut f, &mut set, &c, k, Action::Confirm);
-        assert!(!f.card_filter.category_enabled(Category::Offense));
-        let offense = pool.cards.iter().filter(|c| c.category() == Category::Offense).count();
+        assert!(!f.card_filter.group_enabled(CardGroup::Universal));
+        let offense = pool.cards.iter().filter(|c| c.class.is_none()).count();
         assert_eq!(f.enabled_cards(), total - offense);
-        // Offense card rows are greyed out: Down skips to the Defense header, then its first card.
+        // Universal card rows are greyed out: Down skips to the first class header, then its entry card.
         press(&mut f, &mut set, &c, k, Action::Down);
         press(&mut f, &mut set, &c, k, Action::Down);
         press(&mut f, &mut set, &c, k, Action::Right);
         assert_eq!(f.card_filter.disabled_cards.len(), 1);
         let off = &f.card_filter.disabled_cards[0];
-        assert_eq!(pool.cards[pool.index_of(off).unwrap() as usize].category(), Category::Defense);
+        let first = &pool.cards[pool.index_of(off).unwrap() as usize];
+        assert!(first.class == Some(ss_sim::cards::CardClass::Gunslinger) && first.class_entry, "{off}");
         assert_eq!(f.enabled_cards(), total - offense - 1);
         // Long list: the view scrolled to keep the cursor visible.
         for _ in 0..40 {
@@ -2453,7 +2470,7 @@ mod tests {
         f2.card_filter = f.card_filter.clone();
         f2.reset_to(Screen::Local);
         f2.activate(Id::CardPool, k, &mut set);
-        f2.card_filter.set_category(Category::Chaos, false);
+        f2.card_filter.set_group(CardGroup::Class(ss_sim::cards::CardClass::Pyromancer), false);
         f2.activate(Id::CardsReset, k, &mut set);
         assert_eq!(f2.card_filter, f.card_filter);
         f2.activate(Id::CardsAll, k, &mut set);

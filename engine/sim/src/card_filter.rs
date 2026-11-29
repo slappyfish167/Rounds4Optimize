@@ -1,7 +1,7 @@
-//! Host-chosen draft filter: switch whole card categories or single cards off
-//! for a custom game.
+//! Host-chosen draft filter: switch whole card groups (a class, or the universal
+//! cards) or single cards off for a custom game.
 //!
-//! [`CardFilter`] is plain, self-contained data (a category bitmask and a list
+//! [`CardFilter`] is plain, self-contained data (a group bitmask and a list
 //! of card ids) so it can be embedded in a bigger match ruleset, sent in a
 //! lobby setup and saved in a preset. The sim never reads it after the world is
 //! built: [`crate::cards::CardPool::set_filter`] resolves it to per-index flags
@@ -15,16 +15,53 @@
 //! and matches the card whose id hashes to it; peers have already proved they
 //! load the same card pool (mod-set hash), so both sides resolve the same indices.
 
-use crate::cards::{Card, Category};
+use crate::cards::{Card, CardClass};
+
+/// A filter group: one class, or every classless ("universal") card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CardGroup {
+    Universal,
+    Class(CardClass),
+}
+
+impl CardGroup {
+    /// Every group in menu order: universal first, then the classes.
+    pub fn all() -> impl Iterator<Item = CardGroup> {
+        std::iter::once(CardGroup::Universal).chain(CardClass::ALL.iter().map(|&c| CardGroup::Class(c)))
+    }
+
+    pub fn of(card: &Card) -> CardGroup {
+        card.class.map_or(CardGroup::Universal, CardGroup::Class)
+    }
+
+    /// Bit in [`CardFilter::disabled_groups`]: classes 0..=9 (their declaration
+    /// order), universal 15.
+    pub const fn bit(self) -> u16 {
+        match self {
+            CardGroup::Class(c) => 1 << c as u16,
+            CardGroup::Universal => 1 << 15,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CardGroup::Universal => "Universal",
+            CardGroup::Class(c) => c.label(),
+        }
+    }
+}
+
+/// Every valid group bit.
+pub const GROUP_MASK: u16 = (1 << 15) | ((1 << CardClass::COUNT) - 1);
 
 /// Most individually disabled cards a filter keeps (fits one lobby datagram).
 pub const MAX_FILTER_CARDS: usize = 384;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CardFilter {
-    /// Bit per [`Category`] (`Category::bit`): set = every card whose primary
-    /// category this is stays out of drafts.
-    pub disabled_categories: u16,
+    /// Bit per [`CardGroup`] (`CardGroup::bit`): set = every card of that class
+    /// (or every universal card) stays out of drafts.
+    pub disabled_groups: u16,
     /// Card ids that stay out of drafts, whatever their category. An entry can
     /// also be a wire hash (`"#"` + 8 hex digits). Unknown ids are ignored.
     pub disabled_cards: Vec<String>,
@@ -40,18 +77,18 @@ fn hash_of(entry: &str) -> u32 {
 impl CardFilter {
     /// Nothing is switched off.
     pub fn is_empty(&self) -> bool {
-        self.disabled_categories & Category::MASK_ALL == 0 && self.disabled_cards.is_empty()
+        self.disabled_groups & GROUP_MASK == 0 && self.disabled_cards.is_empty()
     }
 
-    pub fn category_enabled(&self, c: Category) -> bool {
-        self.disabled_categories & c.bit() == 0
+    pub fn group_enabled(&self, g: CardGroup) -> bool {
+        self.disabled_groups & g.bit() == 0
     }
 
-    pub fn set_category(&mut self, c: Category, enabled: bool) {
+    pub fn set_group(&mut self, g: CardGroup, enabled: bool) {
         if enabled {
-            self.disabled_categories &= !c.bit();
+            self.disabled_groups &= !g.bit();
         } else {
-            self.disabled_categories |= c.bit();
+            self.disabled_groups |= g.bit();
         }
     }
 
@@ -73,13 +110,13 @@ impl CardFilter {
 
     /// Does this filter keep `card` out of drafts?
     pub fn disables(&self, card: &Card) -> bool {
-        !self.category_enabled(card.category()) || self.card_listed(&card.id)
+        !self.group_enabled(CardGroup::of(card)) || self.card_listed(&card.id)
     }
 
-    /// Canonical form: known category bits only, ids sorted and deduplicated,
+    /// Canonical form: known group bits only, ids sorted and deduplicated,
     /// at most [`MAX_FILTER_CARDS`] ids (the first ones in sort order).
     pub fn normalize(&mut self) {
-        self.disabled_categories &= Category::MASK_ALL;
+        self.disabled_groups &= GROUP_MASK;
         self.disabled_cards.retain(|e| !e.is_empty());
         self.disabled_cards.sort();
         self.disabled_cards.dedup();
@@ -94,18 +131,17 @@ impl CardFilter {
     }
 
     /// Rebuild a filter received over the wire.
-    pub fn from_wire(disabled_categories: u16, hashes: &[u32]) -> Self {
-        let mut f =
-            Self { disabled_categories, disabled_cards: hashes.iter().take(MAX_FILTER_CARDS).map(|h| format!("#{h:08x}")).collect() };
+    pub fn from_wire(disabled_groups: u16, hashes: &[u32]) -> Self {
+        let mut f = Self { disabled_groups, disabled_cards: hashes.iter().take(MAX_FILTER_CARDS).map(|h| format!("#{h:08x}")).collect() };
         f.normalize();
         f
     }
 
-    /// Compact text form (`"<categories hex>:<hash>,<hash>..."`) for lobby
+    /// Compact text form (`"<groups hex>:<hash>,<hash>..."`) for lobby
     /// metadata such as Steam lobby data. The empty filter is `"0:"`.
     pub fn to_text(&self) -> String {
         let hashes: Vec<String> = self.wire_hashes().iter().map(|h| format!("{h:08x}")).collect();
-        format!("{:x}:{}", self.disabled_categories & Category::MASK_ALL, hashes.join(","))
+        format!("{:x}:{}", self.disabled_groups & GROUP_MASK, hashes.join(","))
     }
 
     /// Parse [`CardFilter::to_text`]. `None` on malformed input.
@@ -122,15 +158,15 @@ impl CardFilter {
         Some(Self::from_wire(cats, &hashes))
     }
 
-    /// Short human summary for menus ("ALL CARDS", "2 CATEGORIES, 5 CARDS OFF").
+    /// Short human summary for menus ("ALL CARDS", "2 GROUPS, 5 CARDS OFF").
     pub fn summary(&self) -> String {
-        let cats = (self.disabled_categories & Category::MASK_ALL).count_ones();
+        let groups = (self.disabled_groups & GROUP_MASK).count_ones();
         let cards = self.disabled_cards.len();
-        match (cats, cards) {
+        match (groups, cards) {
             (0, 0) => "ALL CARDS".into(),
             (0, n) => format!("{n} CARD{} OFF", if n == 1 { "" } else { "S" }),
-            (c, 0) => format!("{c} CATEGOR{} OFF", if c == 1 { "Y" } else { "IES" }),
-            (c, n) => format!("{c} CAT. + {n} CARD{} OFF", if n == 1 { "" } else { "S" }),
+            (g, 0) => format!("{g} GROUP{} OFF", if g == 1 { "" } else { "S" }),
+            (g, n) => format!("{g} GROUP{} + {n} CARD{} OFF", if g == 1 { "" } else { "S" }, if n == 1 { "" } else { "S" }),
         }
     }
 }
@@ -141,28 +177,29 @@ mod tests {
     use crate::cards::CardPool;
 
     #[test]
-    fn category_and_card_toggles() {
+    fn group_and_card_toggles() {
         let mut f = CardFilter::default();
         assert!(f.is_empty());
-        f.set_category(Category::Chaos, false);
-        assert!(!f.category_enabled(Category::Chaos) && f.category_enabled(Category::Offense));
+        let pyro = CardGroup::Class(CardClass::Pyromancer);
+        f.set_group(pyro, false);
+        assert!(!f.group_enabled(pyro) && f.group_enabled(CardGroup::Universal));
         f.set_card("core:berserker", false);
         assert!(f.card_listed("core:berserker"));
         f.set_card("core:berserker", true);
         assert!(!f.card_listed("core:berserker"));
-        f.set_category(Category::Chaos, true);
+        f.set_group(pyro, true);
         assert!(f.is_empty());
     }
 
     #[test]
     fn wire_and_text_round_trip_resolve_the_same_cards() {
         let mut f = CardFilter::default();
-        f.set_category(Category::Ability, false);
+        f.set_group(CardGroup::Universal, false);
         f.set_card("core:berserker", false);
         f.set_card("core:hot_sauce", false);
         f.set_card("nope:missing", false);
         let back = CardFilter::from_text(&f.to_text()).unwrap();
-        let wire = CardFilter::from_wire(f.disabled_categories, &f.wire_hashes());
+        let wire = CardFilter::from_wire(f.disabled_groups, &f.wire_hashes());
         assert_eq!(back, wire);
         assert!(back.card_listed("core:berserker") && !back.card_listed("core:rubber_rounds"));
         let mut a = CardPool::builtin();
@@ -178,9 +215,9 @@ mod tests {
 
     #[test]
     fn normalize_caps_and_dedups() {
-        let mut f = CardFilter { disabled_categories: 0xFFFF, disabled_cards: vec!["b".into(), "a".into(), "b".into(), String::new()] };
+        let mut f = CardFilter { disabled_groups: 0xFFFF, disabled_cards: vec!["b".into(), "a".into(), "b".into(), String::new()] };
         f.normalize();
-        assert_eq!(f.disabled_categories, Category::MASK_ALL);
+        assert_eq!(f.disabled_groups, GROUP_MASK);
         assert_eq!(f.disabled_cards, vec!["a".to_string(), "b".to_string()]);
         let mut big = CardFilter { disabled_cards: (0..1000).map(|i| format!("x:{i:04}")).collect(), ..Default::default() };
         big.normalize();

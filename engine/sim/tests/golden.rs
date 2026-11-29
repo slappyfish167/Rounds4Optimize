@@ -113,14 +113,18 @@ fn golden_teams_checksum() {
     assert_eq!(got, GOLDEN_TEAMS, "teams sim output changed (or this platform is not bit-identical)");
 }
 
+// SIM_VERSION 7: card classes (150 class cards in the draft pool, class gating, offer weights)
+// and the player's haste in the checksum. Every value moved: drafts draw from the bigger pool,
+// and the checksum layout grew. Fight behaviour without drafts was checked unchanged first (the
+// crowd scene matched its SIM_VERSION 6 value with the haste fields left out of the hash).
 // SIM_VERSION 5: the 16-player cap, the ruleset/teams branch and card categories merged
 // (each branch verified its own change on its own); re-recorded on the merged build. The card
 // branch changes behaviour (new cards in the draft pool, stat order by card id), so every value moved.
-const GOLDEN_FOUR: u64 = 0x44596b3e42dd8093;
-const GOLDEN_SIXTEEN: u64 = 0xa445dc85b7532f6d;
-const GOLDEN_DUEL: u64 = 0xdad9af5bc7cf98b5;
-const GOLDEN_CROWD: u64 = 0xf234b3d5e5101916;
-const GOLDEN_TEAMS: u64 = 0xd4f21730f9ada046;
+const GOLDEN_FOUR: u64 = 0xade5521fab9b9e46;
+const GOLDEN_SIXTEEN: u64 = 0x5c2847845b818897;
+const GOLDEN_DUEL: u64 = 0x0e648ce9f992a532;
+const GOLDEN_CROWD: u64 = 0xf4a0b552044e464b;
+const GOLDEN_TEAMS: u64 = 0x2745ee274fb063ee;
 // SIM_VERSION 6: King of the Hill, Hot Potato, Survival, Last Stand and mod modes. Every
 // value above stayed bit-identical (Classic / Teams don't touch the new mode state).
-const GOLDEN_MODES: [u64; 4] = [0xa4ae3e1fa29e15fd, 0x5fc3acebc6537243, 0xb671f2aa3893719c, 0x920d1db3533ceaf2];
+const GOLDEN_MODES: [u64; 4] = [0xfb91f83c9af69e47, 0x6d2ea3b15ce67be1, 0x774bba2a77b14652, 0x1e5bbf9483f9c649];

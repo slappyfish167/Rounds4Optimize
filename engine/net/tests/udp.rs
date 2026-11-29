@@ -139,7 +139,7 @@ fn initial_state_mismatch_is_refused_by_the_client() {
 #[test]
 fn welcome_carries_the_card_filter() {
     let (mut s, hash) = setup();
-    s.card_filter.set_category(ss_sim::cards::Category::Ability, false);
+    s.card_filter.set_group(ss_sim::card_filter::CardGroup::Universal, false);
     for id in ["core:berserker", "core:minelayer", "parry:mirror_split"] {
         s.card_filter.set_card(id, false);
     }
@@ -153,7 +153,7 @@ fn welcome_carries_the_card_filter() {
             _ => None,
         }
     });
-    assert_eq!(got.card_filter.disabled_categories, s.card_filter.disabled_categories);
+    assert_eq!(got.card_filter.disabled_groups, s.card_filter.disabled_groups);
     assert_eq!(got.card_filter.disabled_cards.len(), 3);
     // The client's world, built from the received setup, passes the initial-state check;
     // a client that ignored the filter would not.

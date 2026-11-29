@@ -118,6 +118,29 @@ mods/examples   neon_pack  example mod using every feature
 game            stackshot  the binary: front end, input + gamepads, settings, HUD, local/online matches, headless modes
 ```
 
+## Card classes: 10 classes, 150 class cards
+
+| A Medic in the draft: the class line and a class card | Entry cards are offered to everyone |
+|---|---|
+| ![classes pick](docs/media/classes-pick.jpg) | ![class entry](docs/media/classes-entry.jpg) |
+
+ROUNDS-style classes (like the class mods): **Gunslinger, Juggernaut, Medic, Pyromancer, Cryomancer, Trickshot, Demolitionist, Duelist,
+Stormcaller, Phantom**, 15 cards each ([full list](docs/CLASSES.md), rules in [CARDS.md](docs/CARDS.md#classes)). Pick a class's entry
+card to join it (at most 2 classes); tier 1 cards need the entry, tier 2 needs 3 class cards, and each class has 2 unique capstones that
+need 5. Class cards are only offered to members, at double weight. The card pool now holds 217 cards (67 universal + 150 class).
+
+- **Sim**: `CardClass`, card fields `class` / `class_entry` / `requires` / `unique` (validated), gating in `CardPool::eligible`, the draft
+  weight boost, three new triggers (`Hurt`, `Reload`, `Jump`) and the `Haste` action, all deterministic and rollback-safe. The host's
+  draft filter and the card-pool menu now work on classes (plus "universal"), replacing categories (which remain as display tags).
+- **Game**: class and tier on card faces in the class colour, the picker's classes on the pick screen, the card-pool menu grouped by class.
+- **Mods** (API 1.4): mod cards can join the built-in classes (entries included) and use the new triggers and `Haste`; `Some(..)` is
+  optional in card files.
+- **Verified**: gating (entries, tiers, the 2-class limit, unique), every class has 1 entry + 15 cards + 2 capstones, unique names, the new
+  triggers fire, bots draft into classes identically on 1 and 4 threads, the full workspace suite (287 tests). Class balance with bots
+  ranges from 26% to 66% win rate per class (see CARDS.md for why bots undersell some classes). Goldens re-recorded (`SIM_VERSION` 7)
+  after checking that fights without drafts are unchanged.
+- **Not verified**: no class has been played by people.
+
 ## Game modes: King of the Hill, Hot Potato, Survival, Last Stand, mod modes
 
 | King of the Hill: zone, capture progress arc, hold times | Hot Potato: the bomb and its fuse |

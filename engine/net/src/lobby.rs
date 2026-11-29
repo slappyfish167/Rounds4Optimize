@@ -33,7 +33,9 @@ use crate::wire::{Kind, Reader, Writer};
 ///    stat order by card id, the `Recoil` action, 17 new cards.
 /// 6: King of the Hill, Hot Potato, Survival, Last Stand and mod modes (mode state in the snapshot
 ///    and checksum, `Ruleset::mod_mode`, the Survival horde slots). Classic / Teams are unchanged.
-pub const SIM_VERSION: u32 = 6;
+/// 7: card classes (class cards in the pool, class gating and offer weights, the filter's class
+///    groups in the Welcome packet), the `Hurt` / `Reload` / `Jump` triggers and `Haste`.
+pub const SIM_VERSION: u32 = 7;
 
 /// How an online match's packets travel. Each route has its own player cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +99,7 @@ pub struct Setup {
 
 fn put_filter(w: &mut Writer, f: &CardFilter) {
     let hashes = f.wire_hashes();
-    w.u16(f.disabled_categories).u16(hashes.len() as u16);
+    w.u16(f.disabled_groups).u16(hashes.len() as u16);
     for h in hashes {
         w.u32(h);
     }
@@ -486,7 +488,7 @@ mod welcome_tests {
     /// Worst case: longest map name, the 96-byte ruleset and a full card filter.
     #[test]
     fn largest_welcome_fits_a_datagram() {
-        let mut card_filter = CardFilter { disabled_categories: u16::MAX, ..Default::default() };
+        let mut card_filter = CardFilter { disabled_groups: u16::MAX, ..Default::default() };
         for i in 0..MAX_FILTER_CARDS + 10 {
             card_filter.set_card(&format!("some_mod:a_rather_long_card_identifier_{i:04}"), false);
         }

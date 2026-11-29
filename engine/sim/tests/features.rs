@@ -236,7 +236,7 @@ fn run_match(seed: u64, max_ticks: u32) -> (World, Vec<u64>) {
         {
             let ability = w.loadouts[ps.picker as usize].ability;
             for &o in &ps.offers[..ps.n_offers as usize] {
-                gated_ok &= w.cards.eligible(o, ability);
+                gated_ok &= w.cards.eligible(o, ability, &w.players[ps.picker as usize].cards);
             }
         }
         seen_law |= w.law.is_some();

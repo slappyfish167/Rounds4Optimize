@@ -351,8 +351,7 @@ impl World {
                 let boss = self.mode.boss as usize;
                 for _ in 0..rs.last_stand.boss_free_cards {
                     let mut pick = [u16::MAX; 1];
-                    let ability = self.loadouts[boss].ability;
-                    if self.roll_offers(&mut pick, 1, ability, false, rs.rarity_bias_pct) == 1 {
+                    if self.roll_offers(&mut pick, 1, boss, false, rs.rarity_bias_pct) == 1 {
                         self.players[boss].cards.push(pick[0]);
                         self.mode.temp_cards += 1;
                         self.recompile(boss);
@@ -631,8 +630,7 @@ impl World {
             }
             if card_wave {
                 let mut pick = [u16::MAX; 1];
-                let ability = self.loadouts[i].ability;
-                if self.roll_offers(&mut pick, 1, ability, false, self.ruleset.rarity_bias_pct) == 1 {
+                if self.roll_offers(&mut pick, 1, i, false, self.ruleset.rarity_bias_pct) == 1 {
                     self.players[i].cards.push(pick[0]);
                 }
             }

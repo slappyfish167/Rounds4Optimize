@@ -280,6 +280,8 @@ pub const EFFECT_SOURCE: u32 = u32::MAX - 1;
 const STRESS_OWNERS: [u8; 2] = [2, 3];
 const BASE_HP: f32 = 100.0;
 const NO_PLAYER: u8 = u8::MAX;
+/// Draft weight multiplier for class cards (past the entry) offered to members.
+pub const CLASS_OFFER_WEIGHT: u32 = 2;
 /// Seconds of bullet immunity after a mid-round respawn.
 pub const RESPAWN_PROTECTION: f32 = 1.0;
 
@@ -518,15 +520,14 @@ impl World {
             self.recompile(i); // eligibility depends on the current (possibly just cleared) stack
             if rs.starting_ability == StartAbility::Random {
                 let mut pick = [u16::MAX; 1];
-                if self.roll_offers(&mut pick, 1, None, true, 100) == 1 {
+                if self.roll_offers(&mut pick, 1, i, true, 100) == 1 {
                     self.players[i].cards.push(pick[0]);
                     self.recompile(i);
                 }
             }
             for _ in 0..rs.starting_cards {
                 let mut pick = [u16::MAX; 1];
-                let ability = self.loadouts[i].ability;
-                if self.roll_offers(&mut pick, 1, ability, false, rs.rarity_bias_pct) == 1 {
+                if self.roll_offers(&mut pick, 1, i, false, rs.rarity_bias_pct) == 1 {
                     self.players[i].cards.push(pick[0]);
                     self.recompile(i);
                 }
@@ -770,6 +771,12 @@ impl World {
                 }
                 if out.jumped || out.wall_jumped {
                     self.visuals.push(tick, VisualKind::Jump, owner, pos, Vec2::Y, 1.0);
+                    if self.loadouts[i].mask & On::Jump.bit() != 0 {
+                        self.push_player_event(EventKind::Jump, i, 0.0);
+                    }
+                }
+                if out.reloaded && self.loadouts[i].mask & On::Reload.bit() != 0 {
+                    self.push_player_event(EventKind::Reload, i, 0.0);
                 }
                 if out.guard_started {
                     self.push_player_event(EventKind::Guard, i, 0.0);
@@ -1432,6 +1439,20 @@ impl World {
                     dir: knock,
                 });
             }
+        }
+        // Hurt triggers (only queued for holders of such cards; never for burn / ring ticks).
+        if kind != Dmg::Hazard && self.loadouts[pi].mask & On::Hurt.bit() != 0 {
+            self.events.push(SimEvent {
+                kind: EventKind::Hurt,
+                depth,
+                source: EFFECT_SOURCE,
+                target: if by != NO_PLAYER && (by as usize) < self.players.len() { by as u32 } else { u32::MAX },
+                pos,
+                value: dmg,
+                actor: pi as u8,
+                arch: player_arch(pi),
+                dir: knock,
+            });
         }
         if lethal {
             self.lethal(pi, by, depth, knock, dmg);
@@ -2106,6 +2127,13 @@ impl World {
                 p.aoe_immune = p.aoe_immune.max(seconds);
             }
             Action::Equalize { seconds } => self.equalize(a, seconds),
+            Action::Haste { amount, seconds } => {
+                let p = &mut self.players[a];
+                if p.alive {
+                    p.haste = p.haste.max(amount.min(1.5));
+                    p.haste_timer = p.haste_timer.max(seconds.min(10.0));
+                }
+            }
             Action::Recoil { speed } => {
                 let p = &mut self.players[a];
                 if p.alive && p.freeze_timer <= 0.0 {
@@ -2464,6 +2492,14 @@ impl World {
         self.start_pick(picker, queue, pool.map(|n| ([u16::MAX; MAX_OFFERS], n)));
     }
 
+    /// Draft weight: [`World::card_weight`], doubled for class cards past the entry
+    /// (only offered to class members), so a class build shows up in its drafts.
+    fn offer_weight(&self, i: u16, bias: u16) -> u32 {
+        let c = &self.cards.cards[i as usize];
+        let w = self.card_weight(i, bias);
+        if c.class.is_some() && !c.class_entry { w * CLASS_OFFER_WEIGHT } else { w }
+    }
+
     /// Weight of card `i` in a draw (`rarity_bias_pct` scales rare cards; integer
     /// math, so the default 100 reproduces the plain rarity weights exactly).
     fn card_weight(&self, i: u16, bias: u16) -> u32 {
@@ -2475,10 +2511,13 @@ impl World {
     /// Weighted draw of up to `n` distinct eligible cards into `out` (which must be
     /// filled with `u16::MAX`). `abilities_only` restricts it to base-ability cards.
     /// Returns how many were drawn.
-    fn roll_offers(&mut self, out: &mut [u16], n: usize, ability: Option<AbilityKind>, abilities_only: bool, bias: u16) -> usize {
-        // `eligible` also applies the host's `CardFilter` (disabled categories / cards).
+    /// Draw up to `n` distinct offers for player `who` (eligibility: their ability
+    /// slot, classes and unique cards; the host's filter).
+    fn roll_offers(&mut self, out: &mut [u16], n: usize, who: usize, abilities_only: bool, bias: u16) -> usize {
+        let ability = self.loadouts[who].ability;
+        // `eligible` also applies the host's `CardFilter` (disabled groups / cards).
         let ok = |w: &Self, i: u16, taken: &[u16]| {
-            w.cards.eligible(i, ability)
+            w.cards.eligible(i, ability, &w.players[who].cards)
                 && !taken.contains(&i)
                 && (!abilities_only || matches!(w.cards.cards[i as usize].kind, crate::cards::CardKind::BaseAbility(_)))
         };
@@ -2487,7 +2526,7 @@ impl World {
             let mut total = 0u32;
             for i in 0..self.cards.len() as u16 {
                 if ok(self, i, &out[..count]) {
-                    total += self.card_weight(i, bias);
+                    total += self.offer_weight(i, bias);
                 }
             }
             if total == 0 {
@@ -2498,7 +2537,7 @@ impl World {
                 if !ok(self, i, &out[..count]) {
                     continue;
                 }
-                let w = self.card_weight(i, bias);
+                let w = self.offer_weight(i, bias);
                 if r < w {
                     out[count] = i;
                     count += 1;
@@ -2522,13 +2561,13 @@ impl World {
         if let Some((left, size)) = shared {
             pool_size = size;
             for &o in left.iter().filter(|&&o| o != u16::MAX) {
-                if self.cards.eligible(o, ability) {
+                if self.cards.eligible(o, ability, &self.players[picker].cards) {
                     offers[count] = o;
                     count += 1;
                 }
             }
             if count == 0 {
-                count = self.roll_offers(&mut offers, size, ability, false, rs.rarity_bias_pct);
+                count = self.roll_offers(&mut offers, size, picker, false, rs.rarity_bias_pct);
             }
         } else {
             let max_score = self.players.iter().map(|p| p.score).max().unwrap_or(0);
@@ -2536,7 +2575,7 @@ impl World {
             let gap = rs.underdog_gap as u32;
             let underdog = gap > 0 && max_score >= self.players[picker].score + gap;
             let n = rs.offers as usize + if underdog { rs.underdog_extra_offers as usize } else { 0 };
-            count = self.roll_offers(&mut offers, n.min(MAX_OFFERS), ability, false, rs.rarity_bias_pct);
+            count = self.roll_offers(&mut offers, n.min(MAX_OFFERS), picker, false, rs.rarity_bias_pct);
         }
         if count == 0 {
             if queue != 0 {
@@ -2865,7 +2904,7 @@ impl World {
             );
             h.u32(p.score);
             h.u32(p.team as u32);
-            h.f32s(&[p.respawn_timer]);
+            h.f32s(&[p.respawn_timer, p.haste, p.haste_timer]);
             for &c in &p.cards {
                 h.u32(c as u32);
             }

@@ -21,6 +21,9 @@ pub enum EventKind {
     Parry,
     Guard,
     RoundStart,
+    Hurt,
+    Reload,
+    Jump,
 }
 
 #[derive(Clone, Copy, Debug)]

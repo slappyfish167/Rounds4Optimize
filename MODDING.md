@@ -66,8 +66,10 @@ icon and card kind. Ids **must** start with `my_mod:`. A mod can't replace or de
     (
       id: "my_mod:storm",
       name: "Storm",
-      category: Projectile,                 // primary category (see below)
+      category: Projectile,                 // display category (see below)
       tags: [Chaos],                        // optional secondary categories (display only)
+      class: Trickshot,                     // optional: a class card (see Classes below)
+      requires: 3,                          // class cards needed first (default 1; entries 0)
       rarity: Uncommon,                     // Common (default), Uncommon, Rare
       text: "Bounces split into sparks.",
       stats: [Add(Bounces, 2.0), Mul(BulletSpeed, 1.2)],
@@ -82,15 +84,24 @@ icon and card kind. Ids **must** start with `my_mod:`. A mod can't replace or de
 )
 ```
 
-* **`category`**: one of `Offense`, `Defense`, `Mobility`, `Projectile`, `Utility`, `Chaos`, `Ability`. Declare it on every card.
-  Hosts can switch whole categories (or single cards) out of drafts, and the card-pool menu groups cards by it. If it is missing, the
-  card gets a default: `Ability` for `BaseAbility`/`AbilityModifier` kinds, `Utility` for everything else. An unknown category is a load
-  error. `tags` (at most 3, no duplicates, not repeating the primary) are shown in the menu only; the draft filter uses the primary
-  category. Ability-kind cards should use `Ability`. See [`docs/CARDS.md`](docs/CARDS.md) for what each category means.
-* **Triggers** (`on:`): `Fire`, `Hit`, `Bounce`, `Kill`, `Block`, `Expire`, `Ability`, `Parry`, `Guard`, `RoundStart`.
+* **Classes** (API 1.4): `class: Medic` makes a card part of a class (`Gunslinger`, `Juggernaut`, `Medic`, `Pyromancer`, `Cryomancer`,
+  `Trickshot`, `Demolitionist`, `Duelist`, `Stormcaller`, `Phantom`). `class_entry: true` marks a class's entry card: picking it puts the
+  player in the class (a player can be in at most 2). Other class cards are only offered to players in the class, once they hold
+  `requires` cards of it (default 1, so the entry is enough; 1..=8). `unique: true` means a player can only ever hold one copy. Mods can add
+  cards to the built-in classes, including their own entry cards. Hosts switch classes (or all classless "universal" cards) out of drafts
+  in the card-pool menu, which groups cards by class. See [`docs/CARDS.md`](docs/CARDS.md) and [`docs/CLASSES.md`](docs/CLASSES.md).
+* **`category`**: one of `Offense`, `Defense`, `Mobility`, `Projectile`, `Utility`, `Chaos`, `Ability`, a display tag. Optional; if missing,
+  the card gets `Ability` for `BaseAbility`/`AbilityModifier` kinds and `Utility` for everything else. An unknown category is a load error.
+  `tags` (at most 3, no duplicates, not repeating the primary) are display only too. (Before API 1.4 the draft filter used categories;
+  it now uses classes.)
+* **Optional fields** may leave out `Some(..)`: `class: Medic` and `class: Some(Medic)` both work.
+* **Triggers** (`on:`): `Fire`, `Hit`, `Bounce`, `Kill`, `Block`, `Expire`, `Ability`, `Parry`, `Guard`, `RoundStart`, and (API 1.4)
+  `Hurt` (the holder took damage, not from burn or the ring; `Slow`, `Burn` and `Freeze` then hit the attacker), `Reload` (the magazine
+  refilled) and `Jump` (any jump).
 * **Built-in actions**: `Split`, `Ring`, `Explode`, `Zap`, `Heal`, `Slow`, `Burn`, `Bolt`, `Reload`, `ReduceCooldown`, `Fuse`, `Field`,
-  `Freeze`, `ClearEnemyProjectiles`, `Laser`, `ChargeShot`, `AoeImmunity`, `Equalize`, `Recoil` (API 1.1; see `core.ron` for
-  parameters).
+  `Freeze`, `ClearEnemyProjectiles`, `Laser`, `ChargeShot`, `AoeImmunity`, `Equalize`, `Recoil` (API 1.1), `Haste(amount, seconds)`
+  (API 1.4: +`amount` run speed, e.g. 0.5 = +50%, for `seconds`; the strongest active haste applies). See `core.ron` and the class files
+  for parameters.
 * **`Vfx(name, magnitude)`**: purely cosmetic; plays a named effect from any loaded mod's `vfx/` at the event.
 * **`Script(name, param)`**: queued and delivered to that mod's WASM module (below). `param` is passed through untouched.
 * **`bullet_style`**: a shader from `shaders/` drawn for this player's bullets (the last card picked with a style wins).
@@ -380,9 +391,10 @@ on 1 and 4 threads, and it survives rollback re-simulation.
 
 ## API versioning
 
-* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.3.0`). 1.1 widened the world view to 16 players;
-  1.2 added card `category`/`tags` and the `Recoil` action; 1.3 added game modes (`modes/*.ron`, directors, binary ABI 3). A mod
-  with a mode file should ask for `api = "^1.3"`.
+* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.4.0`). 1.1 widened the world view to 16 players;
+  1.2 added card `category`/`tags` and the `Recoil` action; 1.3 added game modes (`modes/*.ron`, directors, binary ABI 3); 1.4 added
+  card classes, the `Hurt` / `Reload` / `Jump` triggers (script event codes 10-12) and `Haste`. A mod with a mode file should ask for
+  `api = "^1.3"`, one using classes for `"^1.4"`.
 * Additive changes (new commands, new card actions, new optional fields) bump the minor version. Old mods keep working.
 * Record layout or export changes bump `ss_api_version`. If the host still serves the old layout to old modules (as for ABI 1 → 2, the
   16-player world view) it is a minor API bump; otherwise a major one.

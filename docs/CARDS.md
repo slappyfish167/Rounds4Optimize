@@ -1,6 +1,67 @@
-# Cards: categories, the draft filter, and card batch 2
+# Cards: classes, the draft filter, and the card batches
 
-Status: implemented on branch `cards-categories` (sim version 3).
+Status: classes and 150 class cards are implemented (`SIM_VERSION` 7). Categories (below) came first (sim version 3) and are now
+display tags; the draft filter and the card-pool menu work on classes. The full class card list is generated into
+[CLASSES.md](CLASSES.md).
+
+## Classes
+
+Inspired by ROUNDS class mods. A **class** is a family of 15 cards around one fantasy. Its **entry card** (Common) is offered to everyone;
+picking it puts you in the class. The other class cards are only offered to members, and higher tiers need more of the class first:
+
+| tier | needs | per class | rarity | notes |
+|---|---|---|---|---|
+| Entry | nothing | 1 | Common | joining the class is itself a small, on-theme upgrade |
+| 1 | the entry | 8 | 5 Common, 3 Uncommon | the class's toolbox |
+| 2 | 3 class cards | 4 | 2 Uncommon, 2 Rare | build-defining payoffs |
+| Capstone | 5 class cards | 2 | Rare, **unique** | one copy ever; changes how you play |
+
+Rules:
+
+* **At most 2 classes per player** (`MAX_CLASSES`). Once you're in two, other entry cards stop showing up.
+* Class cards past the entry get **double draft weight** for members (`CLASS_OFFER_WEIGHT`), so a class build actually materialises.
+  Universal (classless) cards stay in every draft.
+* Gating is `CardPool::eligible(card, ability, held)`: the ability-slot rules as before, plus the class rules and `unique`. Bots, the shared
+  pool, starting cards, Survival horde cards and Last Stand boss cards all draft through it.
+* Class cards are ordinary cards: they stack like any other, run through the same budgets, and are rollback-safe.
+* Card faces show the class and tier in the class colour ("PYROMANCER ENTRY", "MEDIC T2", "DUELIST CAPSTONE"); the pick screen lists the
+  picker's classes with how many cards they hold of each.
+
+| class | colour | fantasy | key tools |
+|---|---|---|---|
+| Gunslinger | gold | fire rate, reloads, precision | reload triggers, charge shots, ammo |
+| Juggernaut | steel | huge HP, heavy hits, punishes attackers | damage cap, `Hurt` retaliation (rings, blasts, zaps) |
+| Medic | mint | heals, lifesteal, staying power | `Heal` on hit / kill / hurt / reload / jump / parry |
+| Pyromancer | orange | burns and blasts | `Burn`, explosions on hit / bounce / kill / expire |
+| Cryomancer | ice | slows, freezes, control fields | `Slow`, `Freeze`, slow fields on bounce / jump / guard |
+| Trickshot | cyan | bounces and impossible angles | bounces, bounce splits, charge on bounce |
+| Demolitionist | red | fuses, mines, big explosions | `Fuse` on jump / hit / reload / guard, expire blasts |
+| Duelist | violet | parries and reflects | parry window, `Laser` / charge / haste on parry |
+| Stormcaller | lavender | chain zaps and bolts | `Zap` on hit / bounce / reload / jump / hurt, bolts |
+| Phantom | pale blue | speed, jumps, hit-and-run | `Haste`, air jumps, jump triggers |
+
+### New primitives for classes
+
+* **Triggers** `Hurt` (holder took damage; burn and ring ticks excluded; the event's target is the attacker, so `Slow`/`Burn`/`Freeze` hit
+  back, `value` = damage taken), `Reload` (magazine refilled) and `Jump` (ground, air or wall jump). Each is only queued for players
+  holding a card that listens to it, so other players' event queues are unchanged.
+* **`Haste { amount, seconds }`**: +`amount` run speed (capped at +150%, 10 s). The strongest active haste applies; refreshing extends it.
+  A player field, snapshotted and checksummed.
+
+### Balance
+
+Tuned with `cargo run --release -p ss_sim --example classes -- [rounds] [seed]`: every pair of classes, each bot holding its class's full
+15-card build (no drafts, no laws), both spawn sides. Final pass (seed 11, 10 rounds per side per pair): Duelist 66%, Demolitionist 65%,
+Juggernaut 63%, Stormcaller 63%, Trickshot 58%, Medic 47%, Gunslinger 46%, Phantom 34%, Cryomancer 33%, Pyromancer 26%.
+
+* Bots undersell some classes: they don't kite (Phantom), don't exploit slows (Cryomancer), and hold blocks a lot, which absorbs burn
+  ticks (Pyromancer). People will move these numbers; play-testing should decide the next pass.
+* The first version had Trickshot at 86%: five cards split bullets on every bounce, which multiplied when stacked (and cost up to 71 ms
+  ticks). Three of them were redesigned (Kaleidoscope splits on hit, Rebound Surge charges the next shot, Prism bursts on expire); the
+  two left (Wall Splitter, Impossible Shot) keep the fantasy.
+* Full 15-card builds in long stalemates can still reach 50-60k live bullets (Trickshot or Demolitionist against Medic), with occasional
+  30-60 ms ticks on this 4-core VM. That's the engine's existing high-count regime (degradation budgets apply), not a cascade; it's
+  rare in real drafts, where a player holds a handful of class cards.
 
 ## Categories
 
@@ -25,6 +86,12 @@ Rules:
 Assignment notes for the existing pool: parry cards are `Defense` (their payoff is often offensive, so they carry `Offense`/`Utility` tags). `Equalizer` and `Frostbite` are `Utility` (control). `Fireworks` and `Chain Letter` are `Chaos`.
 
 ## Draft filter (`CardFilter`)
+
+**Since `SIM_VERSION` 7 the filter works on groups, not categories:** `ss_sim::CardFilter { disabled_groups: u16, disabled_cards }`,
+one bit per class (bits 0-9, the `CardClass` order) plus bit 15 for the universal (classless) cards (`CardGroup`). The menu shows
+`== UNIVERSAL ==` then one `== CLASS: NAME ==` toggle per class, each followed by its cards (`[RARITY ENTRY]`, `[RARITY T2]`, ...). The wire
+format is unchanged (a `u16` mask plus card hashes). The text below describes the original category version; everything except the
+bit meaning still applies.
 
 `ss_sim::CardFilter { disabled_categories: u16, disabled_cards: Vec<String> }` lives in `engine/sim/src/card_filter.rs`. It is self-contained so the game-mode `Ruleset` can embed it later as its `banned_cards` (plus a category mask).
 

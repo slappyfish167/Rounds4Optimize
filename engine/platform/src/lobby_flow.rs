@@ -375,9 +375,8 @@ mod tests {
 
     #[test]
     fn card_filter_reaches_the_client() {
-        use ss_sim::cards::Category;
         let mut s = setup(2);
-        s.card_filter.set_category(Category::Chaos, false);
+        s.card_filter.set_group(ss_sim::card_filter::CardGroup::Class(ss_sim::cards::CardClass::Pyromancer), false);
         s.card_filter.set_card("core:berserker", false);
         let mut h = MemLobby::create(100);
         LobbyFlow::host(s.clone(), 7, vec![]).poll(&mut h);
@@ -388,7 +387,10 @@ mod tests {
         a.set_filter(s.card_filter);
         b.set_filter(got.card_filter.clone());
         assert_eq!(a.filter_digest(), b.filter_digest());
-        assert!(!got.card_filter.category_enabled(Category::Chaos) && got.card_filter.card_listed("core:berserker"));
+        assert!(
+            !got.card_filter.group_enabled(ss_sim::card_filter::CardGroup::Class(ss_sim::cards::CardClass::Pyromancer))
+                && got.card_filter.card_listed("core:berserker")
+        );
     }
 
     #[test]

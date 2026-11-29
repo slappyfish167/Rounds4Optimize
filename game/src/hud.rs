@@ -332,7 +332,8 @@ fn law_color(l: Law) -> [f32; 4] {
 /// What a card slot shows.
 struct Face<'a> {
     name: &'a str,
-    tag: &'a str,
+    tag: String,
+    tag_color: [f32; 3],
     lines: Vec<(String, i8)>,
     flavour: &'a str,
     color: [f32; 4],
@@ -342,22 +343,35 @@ struct Face<'a> {
 }
 
 fn card_face(c: &Card) -> Face<'_> {
+    let rarity = match c.rarity {
+        Rarity::Common => "",
+        Rarity::Uncommon => "UNCOMMON",
+        Rarity::Rare => "RARE",
+    };
     let (tag, kind) = match c.kind {
-        CardKind::Generic => (
-            match c.rarity {
-                Rarity::Common => "",
-                Rarity::Uncommon => "UNCOMMON",
-                Rarity::Rare => "RARE",
-            },
-            0.0,
-        ),
-        CardKind::BaseAbility(_) => ("ABILITY", 1.0),
-        CardKind::AbilityModifier(_) => ("ABILITY MOD", 2.0),
+        CardKind::Generic => (rarity.to_string(), 0.0),
+        CardKind::BaseAbility(_) => ("ABILITY".to_string(), 1.0),
+        CardKind::AbilityModifier(_) => ("ABILITY MOD".to_string(), 2.0),
+    };
+    // Class cards: "PYROMANCER ENTRY", "MEDIC T2", "DUELIST CAPSTONE", in the class colour.
+    let (tag, tag_color) = match c.class {
+        Some(cl) => {
+            let tier = match (c.class_entry, c.tier()) {
+                (true, _) => " ENTRY".to_string(),
+                (false, 3) if c.unique => " CAPSTONE".to_string(),
+                (false, t) if t >= 2 => format!(" T{t}"),
+                _ => String::new(),
+            };
+            let col = parse_hex(cl.color());
+            (format!("{}{tier}", cl.label().to_uppercase()), [col[0], col[1], col[2]])
+        }
+        None => (tag, [1.0, 0.95, 0.75]),
     };
     let lines = c.lines();
     Face {
         name: &c.name,
         tag,
+        tag_color,
         lines,
         flavour: &c.text,
         color: parse_hex(&c.visuals.color),
@@ -370,7 +384,8 @@ fn card_face(c: &Card) -> Face<'_> {
 fn law_face(l: Law) -> Face<'static> {
     Face {
         name: l.name(),
-        tag: "ARENA LAW",
+        tag: "ARENA LAW".to_string(),
+        tag_color: [1.0, 0.95, 0.75],
         lines: vec![(l.lines().join(" "), 0)],
         flavour: "Active for 2 rounds.",
         color: law_color(l),
@@ -405,8 +420,9 @@ fn draw_card(r: &mut Renderer, face: &Face, center: Vec2, u: f32, flip: f32, hov
     let top = c.y - half.y;
     let inner = half.x * 2.0 - 14.0 * u;
     if !face.tag.is_empty() {
-        let tw = TextBatch::width(face.tag, small);
-        r.text.draw(c.x - tw * 0.5, top + 7.0 * u, small, [1.0, 0.95, 0.75, ta], face.tag);
+        let tw = TextBatch::width(&face.tag, small);
+        let [cr, cg, cb] = face.tag_color;
+        r.text.draw(c.x - tw * 0.5, top + 7.0 * u, small, [cr, cg, cb, ta], &face.tag);
     }
     // Title: one line at full size, else two wrapped lines, else shrink.
     let title_lines = if TextBatch::width(face.name, big) <= inner {
@@ -733,6 +749,27 @@ pub fn build(
                 centered(r, 62.0 * ui, ui, [0.7, 0.85, 1.0, 1.0], "SHARED POOL: TAKEN CARDS ARE GONE");
             }
             centered(r, 72.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], "A/D or STICK choose    SPACE / CLICK / (A) take");
+            // The picker's classes (class cards held), which decide the class cards offered.
+            let counts = world.cards.class_counts(&world.players[picker].cards);
+            let joined: Vec<(String, [f32; 4])> = ss_sim::cards::CardClass::ALL
+                .iter()
+                .filter(|cl| counts[**cl as usize] > 0)
+                .map(|cl| (format!(" {} x{}", cl.label().to_uppercase(), counts[*cl as usize]), parse_hex(cl.color())))
+                .collect();
+            let head = if joined.is_empty() {
+                format!("NO CLASS YET: PICK AN ENTRY CARD TO JOIN ONE (UP TO {})", ss_sim::cards::MAX_CLASSES)
+            } else {
+                "CLASSES:".to_string()
+            };
+            let total = TextBatch::width(&head, ui) + joined.iter().map(|(t, _)| TextBatch::width(t, ui)).sum::<f32>();
+            let mut x = wf * 0.5 - total * 0.5;
+            let y = 84.0 * ui;
+            r.text.draw(x, y, ui, [0.7, 0.74, 0.86, 1.0], &head);
+            x += TextBatch::width(&head, ui);
+            for (t, c) in &joined {
+                r.text.draw(x, y, ui, *c, t);
+                x += TextBatch::width(t, ui);
+            }
         }
         RoundPhase::Voting(vs) => {
             backdrop(r, 0.72);

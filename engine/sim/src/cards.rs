@@ -156,6 +156,13 @@ pub enum On {
     Guard,
     /// A new round starts.
     RoundStart,
+    /// The holder takes damage (not burn or ring ticks). The event's target is the
+    /// attacker, so `Slow`, `Burn` and `Freeze` hit back; `value` is the damage taken.
+    Hurt,
+    /// The holder's magazine refills after a reload.
+    Reload,
+    /// The holder jumps (ground, air or wall jump).
+    Jump,
 }
 
 impl On {
@@ -175,6 +182,9 @@ impl On {
             On::Parry => "On parry",
             On::Guard => "On guard",
             On::RoundStart => "Round start",
+            On::Hurt => "When hit",
+            On::Reload => "On reload",
+            On::Jump => "On jump",
         }
     }
 }
@@ -257,6 +267,9 @@ pub enum Action {
     /// velocity; the result is capped at [`MAX_RECOIL_SPEED`]). Aim down and fire
     /// to hop. Only moves the holder, so it can't be used to shove others.
     Recoil { speed: f32 },
+    /// Speed the holder up by `amount` (0.5 = +50% run speed) for `seconds`. The
+    /// strongest active haste applies; refreshing extends it.
+    Haste { amount: f32, seconds: f32 },
     /// Run a mod's WASM script: `name` is `"modid:script"`. Batched once per tick per mod.
     Script {
         #[serde(deserialize_with = "de_script")]
@@ -346,6 +359,7 @@ impl Action {
                 parts.join(", ")
             }
             Action::Fuse { delay, damage, .. } => format!("{delay:.1}s fuse, {damage:.0} dmg"),
+            Action::Haste { amount, seconds } => format!("+{:.0}% speed {seconds:.1}s", amount * 100.0),
             Action::Field { field, seconds, .. } => {
                 let what = match field {
                     CardField::SlowBullets => "bullet-slow field",
@@ -407,7 +421,8 @@ pub enum CardKind {
 /// A card's primary category: what it is mostly *for*. Used by the draft
 /// filter (hosts can switch whole categories off) and the card-pool menu.
 /// The set is fixed; the declaration order is the bit order of
-/// [`crate::card_filter::CardFilter::disabled_categories`], so **append only**.
+/// the legacy category bitmask, so **append only**. Categories are display tags
+/// now; the draft filter works on classes ([`crate::card_filter::CardGroup`]).
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Category {
     /// Raw damage, fire rate and kill pressure.
@@ -468,6 +483,88 @@ impl Category {
 /// Most secondary tags a card may carry.
 pub const MAX_TAGS: usize = 3;
 
+/// A card class (ROUNDS class-mod style). A class's **entry card** puts a player
+/// in the class; its other cards are only offered to players in it, and higher
+/// tiers need several cards of the class first ([`Card::requires`]). A player can
+/// be in at most [`MAX_CLASSES`] classes. Declaration order is the bit order of
+/// [`crate::card_filter::CardFilter`] groups, so **append only**.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CardClass {
+    /// Fire rate, reload tricks and precision.
+    Gunslinger,
+    /// Huge HP, heavy hits, punishes whoever hits them.
+    Juggernaut,
+    /// Heals, lifesteal and staying power.
+    Medic,
+    /// Burns and blasts.
+    Pyromancer,
+    /// Slows, freezes and control fields.
+    Cryomancer,
+    /// Bounces, splits and impossible angles.
+    Trickshot,
+    /// Fuses, mines and big explosions.
+    Demolitionist,
+    /// Parries, reflects and counter-lasers.
+    Duelist,
+    /// Chain zaps and free bolts.
+    Stormcaller,
+    /// Speed, jumps and hit-and-run.
+    Phantom,
+}
+
+/// Classes a single player can be in at once.
+pub const MAX_CLASSES: usize = 2;
+
+impl CardClass {
+    pub const ALL: [CardClass; 10] = [
+        CardClass::Gunslinger,
+        CardClass::Juggernaut,
+        CardClass::Medic,
+        CardClass::Pyromancer,
+        CardClass::Cryomancer,
+        CardClass::Trickshot,
+        CardClass::Demolitionist,
+        CardClass::Duelist,
+        CardClass::Stormcaller,
+        CardClass::Phantom,
+    ];
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CardClass::Gunslinger => "Gunslinger",
+            CardClass::Juggernaut => "Juggernaut",
+            CardClass::Medic => "Medic",
+            CardClass::Pyromancer => "Pyromancer",
+            CardClass::Cryomancer => "Cryomancer",
+            CardClass::Trickshot => "Trickshot",
+            CardClass::Demolitionist => "Demolitionist",
+            CardClass::Duelist => "Duelist",
+            CardClass::Stormcaller => "Stormcaller",
+            CardClass::Phantom => "Phantom",
+        }
+    }
+
+    /// The class colour, "#RRGGBB" (card frames, menus, HUD).
+    pub fn color(self) -> &'static str {
+        match self {
+            CardClass::Gunslinger => "#FFC94D",
+            CardClass::Juggernaut => "#B8C2D6",
+            CardClass::Medic => "#5DFFA0",
+            CardClass::Pyromancer => "#FF6A2A",
+            CardClass::Cryomancer => "#7FE3FF",
+            CardClass::Trickshot => "#3DF5FF",
+            CardClass::Demolitionist => "#FF3D5A",
+            CardClass::Duelist => "#E46BFF",
+            CardClass::Stormcaller => "#9F8CFF",
+            CardClass::Phantom => "#C9D1FF",
+        }
+    }
+}
+
+/// Class cards held per class (entry included), for draft gating.
+pub type ClassCounts = [u8; CardClass::COUNT];
+
 /// Procedural card icons (drawn by the renderer; no texture assets needed).
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Icon {
@@ -521,9 +618,22 @@ pub struct Card {
     /// through [`Card::category`].
     #[serde(default, deserialize_with = "de_category")]
     pub category: Option<Category>,
-    /// Secondary categories (display only; the draft filter uses the primary).
+    /// Secondary categories (display only).
     #[serde(default)]
     pub tags: Vec<Category>,
+    /// The class this card belongs to (None = universal: anyone can draft it).
+    #[serde(default)]
+    pub class: Option<CardClass>,
+    /// This is the class's entry card: picking it puts the player in the class.
+    #[serde(default)]
+    pub class_entry: bool,
+    /// Class cards: how many cards of the class (entry included) a player needs
+    /// before this one is offered. Default 1 (just the entry); 0 for entries.
+    #[serde(default)]
+    pub requires: Option<u8>,
+    /// Offered only while the player doesn't hold it (capstones).
+    #[serde(default)]
+    pub unique: bool,
     /// Flavour line shown under the stats.
     #[serde(default)]
     pub text: String,
@@ -541,6 +651,25 @@ impl Card {
         self.category.unwrap_or_else(|| Category::default_for(self.kind))
     }
 
+    /// Class cards a player must already hold for this card to be offered.
+    pub fn requires(&self) -> u8 {
+        match (self.class, self.class_entry) {
+            (None, _) | (_, true) => 0,
+            (Some(_), false) => self.requires.unwrap_or(1),
+        }
+    }
+
+    /// The card's tier within its class: 0 = entry (and universal cards), 1 = needs
+    /// the entry, 2 = needs 2-4 class cards, 3 = needs 5 or more (the capstones).
+    pub fn tier(&self) -> u8 {
+        match self.requires() {
+            0 => 0,
+            1 => 1,
+            2..=4 => 2,
+            _ => 3,
+        }
+    }
+
     /// One line per modifier / trigger, with a polarity for colouring:
     /// +1 good, -1 bad, 0 neutral/info.
     pub fn lines(&self) -> Vec<(String, i8)> {
@@ -550,6 +679,17 @@ impl Card {
             CardKind::AbilityModifier(Some(t)) => out.push((format!("Needs a {t:?} ability"), 0)),
             CardKind::AbilityModifier(None) => out.push(("Ability upgrade".to_string(), 0)),
             CardKind::Generic => {}
+        }
+        if let Some(cl) = self.class {
+            let r = self.requires();
+            let txt = if self.class_entry {
+                format!("Join the {} class", cl.label())
+            } else if r > 1 {
+                format!("{} class: needs {r} {} cards", cl.label(), cl.label())
+            } else {
+                format!("{} class", cl.label())
+            };
+            out.push((txt, 0));
         }
         for m in &self.stats {
             let (s, v, mul) = match *m {
@@ -598,7 +738,9 @@ struct CardFile {
 
 /// Parse a card file (`(cards: [...])`) without adding it to a pool.
 pub fn parse_cards(src: &str) -> Result<Vec<Card>, CardError> {
-    let file: CardFile = ron::from_str(src).map_err(|e| CardError(format!("card RON: {e}")))?;
+    // Optional fields may leave out `Some(..)` (`class: Medic`, `requires: 3`).
+    let opts = ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+    let file: CardFile = opts.from_str(src).map_err(|e| CardError(format!("card RON: {e}")))?;
     for c in &file.cards {
         validate(c)?;
     }
@@ -629,10 +771,29 @@ pub struct CardPool {
 
 pub const CORE_CARDS_RON: &str = include_str!("../../../assets/cards/core.ron");
 
+/// The class card sets (`assets/cards/classes/*.ron`), one file per class.
+pub const CLASS_CARDS_RON: [&str; CardClass::COUNT] = [
+    include_str!("../../../assets/cards/classes/gunslinger.ron"),
+    include_str!("../../../assets/cards/classes/juggernaut.ron"),
+    include_str!("../../../assets/cards/classes/medic.ron"),
+    include_str!("../../../assets/cards/classes/pyromancer.ron"),
+    include_str!("../../../assets/cards/classes/cryomancer.ron"),
+    include_str!("../../../assets/cards/classes/trickshot.ron"),
+    include_str!("../../../assets/cards/classes/demolitionist.ron"),
+    include_str!("../../../assets/cards/classes/duelist.ron"),
+    include_str!("../../../assets/cards/classes/stormcaller.ron"),
+    include_str!("../../../assets/cards/classes/phantom.ron"),
+];
+
 impl CardPool {
-    /// The built-in card set (`assets/cards/core.ron`, embedded at compile time).
+    /// The built-in card set (`assets/cards/core.ron` plus the class files,
+    /// embedded at compile time).
     pub fn builtin() -> Self {
-        Self::from_ron(CORE_CARDS_RON).expect("built-in cards are valid")
+        let mut pool = Self::from_ron(CORE_CARDS_RON).expect("built-in cards are valid");
+        for src in CLASS_CARDS_RON {
+            pool.extend(parse_cards(src).expect("built-in class cards are valid")).expect("class card ids are unique");
+        }
+        pool
     }
 
     pub fn from_ron(src: &str) -> Result<Self, CardError> {
@@ -690,7 +851,7 @@ impl CardPool {
     /// Digest of the resolved filter (part of the world checksum, so peers with a
     /// different filter refuse the match at the initial-state check).
     pub fn filter_digest(&self) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ self.filter.disabled_categories as u64;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ self.filter.disabled_groups as u64;
         for (i, &off) in self.off.iter().enumerate() {
             if off {
                 h = (h ^ (i as u64 + 1)).wrapping_mul(0x0000_0100_0000_01b3);
@@ -715,17 +876,43 @@ impl CardPool {
         self.cards.is_empty()
     }
 
-    /// Draft gating (see the design doc): may a player with `ability` be offered card `i`?
-    /// Cards switched off by the filter are never eligible.
-    pub fn eligible(&self, i: u16, ability: Option<AbilityKind>) -> bool {
+    /// Class cards held per class.
+    pub fn class_counts(&self, held: &[u16]) -> ClassCounts {
+        let mut n = [0u8; CardClass::COUNT];
+        for &c in held {
+            if let Some(cl) = self.cards.get(c as usize).and_then(|c| c.class) {
+                n[cl as usize] = n[cl as usize].saturating_add(1);
+            }
+        }
+        n
+    }
+
+    /// Draft gating (see the design doc): may a player with `ability` who holds
+    /// `held` be offered card `i`? Cards switched off by the filter are never
+    /// eligible. Classes: an entry only while the player isn't in that class and
+    /// is in fewer than [`MAX_CLASSES`]; other class cards once the player holds
+    /// [`Card::requires`] cards of the class; unique cards only once.
+    pub fn eligible(&self, i: u16, ability: Option<AbilityKind>, held: &[u16]) -> bool {
         if self.is_filtered(i) {
             return false;
         }
-        match self.cards[i as usize].kind {
+        let card = &self.cards[i as usize];
+        let kind_ok = match card.kind {
             CardKind::Generic => true,
             CardKind::BaseAbility(_) => ability.is_none(),
             CardKind::AbilityModifier(None) => ability.is_some(),
             CardKind::AbilityModifier(Some(tag)) => ability.is_some_and(|a| a.tag() == tag),
+        };
+        if !kind_ok || (card.unique && held.contains(&i)) {
+            return false;
+        }
+        let Some(cl) = card.class else { return true };
+        let counts = self.class_counts(held);
+        if card.class_entry {
+            let joined = counts.iter().filter(|&&n| n > 0).count();
+            counts[cl as usize] == 0 && joined < MAX_CLASSES
+        } else {
+            counts[cl as usize] >= card.requires()
         }
     }
 }
@@ -737,6 +924,13 @@ fn validate(c: &Card) -> Result<(), CardError> {
     }
     if c.tags.len() > MAX_TAGS {
         return bad(&format!("at most {MAX_TAGS} tags"));
+    }
+    match (c.class, c.class_entry, c.requires) {
+        (None, true, _) => return bad("class_entry needs a class"),
+        (None, _, Some(_)) => return bad("requires needs a class"),
+        (Some(_), true, Some(r)) if r != 0 => return bad("an entry card can't require class cards"),
+        (Some(_), false, Some(r)) if !(1..=8).contains(&r) => return bad("requires must be 1..=8"),
+        _ => {}
     }
     for (k, t) in c.tags.iter().enumerate() {
         if *t == c.category() {
@@ -778,6 +972,7 @@ fn validate(c: &Card) -> Result<(), CardError> {
                 }
                 Action::Laser { damage_frac } => std::slice::from_ref(damage_frac),
                 Action::Recoil { speed } => std::slice::from_ref(speed),
+                Action::Haste { amount, seconds } => &[*amount, *seconds],
                 Action::ChargeShot { damage_mul, size_mul } => &[*damage_mul, *size_mul],
                 Action::Reload { .. } | Action::ClearEnemyProjectiles => &[],
                 Action::Script { param, .. } => {
@@ -1019,12 +1214,12 @@ mod tests {
         let base = p.cards.iter().position(|c| matches!(c.kind, CardKind::BaseAbility(_))).unwrap() as u16;
         let any_mod = p.cards.iter().position(|c| c.kind == CardKind::AbilityModifier(None)).unwrap() as u16;
         let movement_mod = p.cards.iter().position(|c| c.kind == CardKind::AbilityModifier(Some(AbilityTag::Movement))).unwrap() as u16;
-        assert!(p.eligible(base, None));
-        assert!(!p.eligible(base, Some(AbilityKind::PhaseDash)));
-        assert!(!p.eligible(any_mod, None));
-        assert!(p.eligible(any_mod, Some(AbilityKind::MiniTurret)));
-        assert!(p.eligible(movement_mod, Some(AbilityKind::Grapple)));
-        assert!(!p.eligible(movement_mod, Some(AbilityKind::MiniTurret)));
+        assert!(p.eligible(base, None, &[]));
+        assert!(!p.eligible(base, Some(AbilityKind::PhaseDash), &[]));
+        assert!(!p.eligible(any_mod, None, &[]));
+        assert!(p.eligible(any_mod, Some(AbilityKind::MiniTurret), &[]));
+        assert!(p.eligible(movement_mod, Some(AbilityKind::Grapple), &[]));
+        assert!(!p.eligible(movement_mod, Some(AbilityKind::MiniTurret), &[]));
     }
 
     #[test]
@@ -1070,24 +1265,76 @@ mod tests {
     }
 
     #[test]
+    fn class_gating_entries_tiers_limit_and_unique() {
+        let p = CardPool::builtin();
+        let id = |s: &str| p.index_of(s).unwrap_or_else(|| panic!("{s}"));
+        let (entry, t1, t2, cap) = (id("class:kindling"), id("class:napalm_rounds"), id("class:inferno"), id("class:sun_eater"));
+        // Nothing held: only the entry is offered.
+        assert!(p.eligible(entry, None, &[]));
+        assert!(!p.eligible(t1, None, &[]) && !p.eligible(t2, None, &[]) && !p.eligible(cap, None, &[]));
+        // In the class: tier 1 opens; the entry isn't offered again.
+        let mut held = vec![entry];
+        assert!(!p.eligible(entry, None, &held) && p.eligible(t1, None, &held) && !p.eligible(t2, None, &held));
+        // Three class cards open tier 2; five open the capstone, once.
+        held.extend([t1, t1]);
+        assert!(p.eligible(t2, None, &held) && !p.eligible(cap, None, &held));
+        held.extend([t2, t1]);
+        assert!(p.eligible(cap, None, &held));
+        held.push(cap);
+        assert!(!p.eligible(cap, None, &held), "unique");
+        // Universal cards don't count; a second class is fine, a third is not.
+        let (medic, juggernaut) = (id("class:field_medic"), id("class:iron_hide"));
+        assert!(p.eligible(medic, None, &held));
+        held.push(medic);
+        assert!(!p.eligible(juggernaut, None, &held), "at most {MAX_CLASSES} classes");
+        assert!(p.eligible(id("class:vital_signs"), None, &held));
+        // Every class has exactly one entry, 15 cards and two unique capstones.
+        for cl in CardClass::ALL {
+            let cards: Vec<&Card> = p.cards.iter().filter(|c| c.class == Some(cl)).collect();
+            assert_eq!(cards.len(), 15, "{cl:?}");
+            assert_eq!(cards.iter().filter(|c| c.class_entry).count(), 1, "{cl:?}");
+            assert_eq!(cards.iter().filter(|c| c.unique && c.requires() == 5).count(), 2, "{cl:?}");
+            assert!(cards.iter().all(|c| c.id.starts_with("class:") && c.category.is_some()));
+        }
+        // Names are unique across the whole built-in pool (ids already must be).
+        let mut names: Vec<String> = p.cards.iter().map(|c| c.name.to_lowercase()).collect();
+        names.sort();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(names.len(), before, "two built-in cards share a name");
+        // Validation.
+        assert!(parse_cards(r#"(cards: [(id: "a:x", name: "X", class_entry: true)])"#).is_err());
+        assert!(parse_cards(r#"(cards: [(id: "a:x", name: "X", requires: 2)])"#).is_err());
+        assert!(parse_cards(r#"(cards: [(id: "a:x", name: "X", class: Medic, requires: 0)])"#).is_err());
+        assert!(parse_cards(r#"(cards: [(id: "a:x", name: "X", class: Medic, class_entry: true, requires: 2)])"#).is_err());
+        assert!(
+            parse_cards(r#"(cards: [(id: "a:x", name: "X", class: Some(Medic), requires: Some(2))])"#).is_ok(),
+            "explicit Some still parses"
+        );
+    }
+
+    #[test]
     fn filter_gates_eligibility() {
         use crate::card_filter::CardFilter;
         let mut p = CardPool::builtin();
         let n = p.len();
         let berserk = p.index_of("core:berserker").unwrap();
         let dash = p.index_of("ability:phase_dash").unwrap();
-        assert!(p.eligible(berserk, None) && p.eligible(dash, None));
+        assert!(p.eligible(berserk, None, &[]) && p.eligible(dash, None, &[]));
         let mut f = CardFilter::default();
         f.set_card("core:berserker", false);
-        f.set_category(Category::Ability, false);
+        f.set_group(crate::card_filter::CardGroup::Universal, false);
         p.set_filter(f.clone());
-        assert!(!p.eligible(berserk, None) && !p.eligible(dash, None));
-        let abilities = p.cards.iter().filter(|c| c.category() == Category::Ability).count();
-        assert_eq!(p.enabled_count(), n - abilities - 1);
+        assert!(!p.eligible(berserk, None, &[]) && !p.eligible(dash, None, &[]));
+        let universal = p.cards.iter().filter(|c| c.class.is_none()).count();
+        assert_eq!(p.enabled_count(), n - universal);
         // Adding cards re-resolves the filter against the new indices.
-        p.extend(parse_cards(r#"(cards: [(id: "aaa:first", name: "First", category: Offense)])"#).unwrap()).unwrap();
-        assert!(!p.eligible(p.index_of("core:berserker").unwrap(), None));
-        assert!(p.eligible(p.index_of("aaa:first").unwrap(), None));
+        p.extend(
+            parse_cards(r#"(cards: [(id: "aaa:first", name: "First", category: Offense, class: Medic, class_entry: true)])"#).unwrap(),
+        )
+        .unwrap();
+        assert!(!p.eligible(p.index_of("core:berserker").unwrap(), None, &[]));
+        assert!(p.eligible(p.index_of("aaa:first").unwrap(), None, &[]));
         p.set_filter(CardFilter::default());
         assert_eq!(p.enabled_count(), p.len());
     }
