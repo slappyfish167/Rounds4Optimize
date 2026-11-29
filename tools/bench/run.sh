@@ -57,6 +57,11 @@ for q in low high insane; do
   run "$BIN/stackshot" --mute --no-steam --no-mods --shot "$TMP/$q.png" --stress 50000 --particles $PART --quality $q --size $SHOTSZ --ticks 600 --shot-frames 24
 done
 
+section "GPU FRAME COST on the low-power GPU (integrated, if any; same adapter otherwise) ($SHOTSZ)"
+for q in low high; do
+  run "$BIN/stackshot" --mute --no-steam --no-mods --adapter low-power --shot "$TMP/lp_$q.png" --stress 50000 --particles $PART --quality $q --size $SHOTSZ --ticks 600 --shot-frames 24
+done
+
 section "GPU FRAME COST, plain 2-player scene, headless ($SHOTSZ)"
 run "$BIN/stackshot" --mute --no-steam --no-mods --shot "$TMP/duel.png" --quality high --size $SHOTSZ --ticks 600 --shot-frames 24
 

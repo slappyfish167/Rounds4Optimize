@@ -19,6 +19,19 @@ impl std::fmt::Display for GpuError {
 
 impl std::error::Error for GpuError {}
 
+static ADAPTER_CHOICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Pick the GPU for this process (`--adapter`): `low-power` (usually the integrated
+/// GPU), `high-performance` (the default), or part of an adapter's name, e.g. `radeon`.
+/// Falls back to the `STACKSHOT_ADAPTER` environment variable. Call before `Gpu::new`.
+pub fn set_adapter_choice(choice: String) {
+    let _ = ADAPTER_CHOICE.set(choice);
+}
+
+fn adapter_choice() -> Option<String> {
+    ADAPTER_CHOICE.get().cloned().or_else(|| std::env::var("STACKSHOT_ADAPTER").ok()).filter(|c| !c.trim().is_empty())
+}
+
 impl Gpu {
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
         let desc = match display {
@@ -30,15 +43,29 @@ impl Gpu {
 
     /// Create a device, optionally compatible with `surface`.
     pub async fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self, GpuError> {
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: surface,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| GpuError(format!("no suitable GPU adapter: {e}")))?;
+        let choice = adapter_choice().map(|c| c.trim().to_lowercase());
+        let power_preference = match choice.as_deref() {
+            Some("low-power" | "low" | "integrated") => wgpu::PowerPreference::LowPower,
+            _ => wgpu::PowerPreference::HighPerformance,
+        };
+        let by_name = choice.filter(|c| !matches!(c.as_str(), "low-power" | "low" | "integrated" | "high-performance" | "high"));
+        let adapter = if let Some(name) = by_name {
+            let all = instance.enumerate_adapters(wgpu::Backends::all()).await;
+            let names: Vec<String> = all.iter().map(|a| format!("{} ({:?})", a.get_info().name, a.get_info().backend)).collect();
+            all.into_iter()
+                .find(|a| a.get_info().name.to_lowercase().contains(&name) && surface.is_none_or(|s| a.is_surface_supported(s)))
+                .ok_or_else(|| GpuError(format!("no GPU adapter matches {name:?}; available: {}", names.join(", "))))?
+        } else {
+            instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference,
+                    force_fallback_adapter: false,
+                    compatible_surface: surface,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| GpuError(format!("no suitable GPU adapter: {e}")))?
+        };
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let mut required_features = wgpu::Features::empty();
         if timestamps {

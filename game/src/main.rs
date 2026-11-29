@@ -21,6 +21,7 @@
 //!   stackshot --steam-join LOBBY_ID                 join a Steam lobby (Steam also passes +connect_lobby ID)
 //!   stackshot --workshop-upload DIR [--change-note TEXT]   publish / update a mod folder on the Steam Workshop
 //!   stackshot --no-steam                            skip Steam even in a Steam build; --fullscreen for borderless fullscreen
+//!   stackshot --adapter low-power|high-performance|NAME   pick the GPU (NAME = part of the adapter name, e.g. radeon)
 //!
 //!   stackshot --play / --menu                       skip the menu (match vs bot) / force the menu
 //!   stackshot --mute                                no audio; --audio-dump out.wav mixes a headless run to a WAV
@@ -243,6 +244,10 @@ fn parse_args() -> Args {
             "--players" => a.players = it.next().and_then(|v| v.parse().ok()).unwrap_or(2u8).clamp(2, ss_sim::MAX_PLAYERS as u8),
             "--net-delay" => a.net_delay = it.next().and_then(|v| v.parse().ok()).unwrap_or(3u32).min(12),
             "--no-steam" => a.no_steam = true,
+            "--adapter" => match it.next() {
+                Some(v) => ss_render::gpu::set_adapter_choice(v),
+                None => eprintln!("--adapter expects low-power, high-performance or part of a GPU name"),
+            },
             "--fullscreen" => a.fullscreen = true,
             "--steam-host" => {
                 let n = it.next_if(|v| v.parse::<u8>().is_ok()).and_then(|v| v.parse().ok()).unwrap_or(2u8);
@@ -292,7 +297,7 @@ fn parse_args() -> Args {
             "--ff" => a.ruleset.friendly_fire_bullets = true,
             "--respawn" => a.ruleset.respawn_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5),
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(31).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(32).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             other => eprintln!("unknown argument: {other}"),

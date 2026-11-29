@@ -69,6 +69,11 @@ foreach ($q in 'low','high','insane') {
     Run $exe @('--mute','--no-steam','--no-mods','--shot',(Join-Path $tmp "$q.png"),'--stress','50000','--particles',$part,'--quality',$q,'--size',$sz,'--ticks','600','--shot-frames','24')
 }
 
+Section "GPU FRAME COST on the low-power GPU (integrated, if the PC has one; same adapter otherwise) ($sz)"
+foreach ($q in 'low','high') {
+    Run $exe @('--mute','--no-steam','--no-mods','--adapter','low-power','--shot',(Join-Path $tmp "lp_$q.png"),'--stress','50000','--particles',$part,'--quality',$q,'--size',$sz,'--ticks','600','--shot-frames','24')
+}
+
 Section "GPU FRAME COST, plain 2-player scene, headless ($sz)"
 Run $exe @('--mute','--no-steam','--no-mods','--shot',(Join-Path $tmp 'duel.png'),'--quality','high','--size',$sz,'--ticks','600','--shot-frames','24')
 
