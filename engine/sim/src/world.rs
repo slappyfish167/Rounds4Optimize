@@ -2107,7 +2107,7 @@ impl World {
     /// Cells are merged in parallel: every bullet sits in exactly one cell, so cells
     /// touch disjoint indices, and each cell runs in ascending index order, so the
     /// result is bit-identical on any thread count. Merged-away bullets are flagged,
-    /// then removed by one descending scan (the same swap_remove order as a sorted list).
+    /// then removed in one pass that leaves the pool a descending swap_remove loop would.
     fn merge_pass(&mut self) {
         let n = self.projectiles.len();
         let cap = self.projectiles.capacity();
@@ -2134,7 +2134,7 @@ impl World {
         };
         let hash = &*hash;
         let archs = &self.archetypes[..];
-        (0..hash.cells()).into_par_iter().with_min_len(64).for_each(|c| {
+        (0..hash.cells()).into_par_iter().with_min_len(8).for_each(|c| {
             let items = hash.cell_items(c);
             if items.len() >= 2 {
                 // SAFETY: the hash puts each index in at most one cell, and every index
@@ -2143,14 +2143,7 @@ impl World {
                 unsafe { cols.merge_cell(items, archs) };
             }
         });
-        let mut count = 0u32;
-        for i in (0..n).rev() {
-            if self.merge_gone[i] != 0 {
-                self.projectiles.swap_remove(i);
-                count += 1;
-            }
-        }
-        self.stats.merged = count;
+        self.stats.merged = self.projectiles.remove_flagged(&self.merge_gone);
     }
 
     fn sweep_entities(&mut self) {

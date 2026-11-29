@@ -177,8 +177,13 @@ budget with rollbacks. **At 50k bullets 16 players are over budget** (avg 8.6 ms
    to the serial pass (same checksum digest on 1 and 4 threads, before and after; `merge_cost` example). 4-core container:
    merge pass avg 13.4 -> 4.2 ms, max 25.3 -> 5.9 ms, ticks over 8.33 ms 149 -> 0 of 1200 (`merge_cost`); `melee 2 40 6` worst
    tick 18.7 -> 8.5 ms, ticks over budget 14 -> 1. Covered by `merging_identical_across_thread_counts` and
-   `merging_ticks_do_not_allocate`. What is left in the worst tick is the hash build, the removal scan and dense cells
-   (one cell's merges stay serial).
+   `merging_ticks_do_not_allocate`. Second pass: removal no longer does a 12-column `swap_remove` per merged bullet
+   (`ProjectilePool::remove_flagged` replays the swaps on an index array and copies only the holes below the new length,
+   leaving the identical pool, tested against the swap_remove loop), and the cell loop uses small chunks (dense cells
+   straggled with big ones). Merge pass avg 4.2-4.8 -> 3.4 ms, max 5.9 -> 5.0 ms; `melee 2 40 6` worst merge 6.7 -> 3.8 ms
+   (worst tick 8.5 -> 5.6 ms), `melee 16 40 6` worst merge 5.5 -> 4.7 ms. A parallel counting-sort hash build was tried and
+   reverted: it was slower (0.8 vs 0.65 ms) at this size on 4 cores. What is left is the serial hash build (about 0.65 ms)
+   and the cell loop, which is memory-bound (random access across ten columns) and scales about 2x on 4 threads.
 2. *Target scaling:* bin living targets into a coarse grid once per tick (16 players + deployables) so each bullet tests only nearby
    targets instead of all ~19; integer threat counts stay deterministic. Expected to bring the 16-player integrate back near the
    2-player cost.

@@ -252,6 +252,8 @@ pub struct ProjectilePool {
     pub id: Vec<u32>,
     /// Per-chunk threat counters, preallocated so integrate never allocates.
     chunk_threats: Vec<[u32; MAX_TARGETS]>,
+    /// Scratch for `remove_flagged` (preallocated to capacity).
+    tail: Vec<u32>,
 }
 
 macro_rules! for_each_column {
@@ -289,6 +291,7 @@ impl ProjectilePool {
             meta: Vec::with_capacity(cap),
             id: Vec::with_capacity(cap),
             chunk_threats: Vec::with_capacity(cap / CHUNK + 2),
+            tail: Vec::with_capacity(cap),
         }
     }
 
@@ -367,6 +370,53 @@ impl ProjectilePool {
     #[inline]
     pub fn swap_remove(&mut self, i: usize) {
         for_each_column!(self, swap_remove, i);
+    }
+
+    /// Remove every bullet with `gone[i] != 0`; returns how many were removed.
+    ///
+    /// Leaves exactly the pool a descending `swap_remove` loop would (same order, so
+    /// checksums are unchanged), but without touching every column per removal: the
+    /// swaps are replayed on an index array for the tail (positions >= the new
+    /// length), then only the holes below the new length copy a column set, and the
+    /// columns are truncated.
+    pub fn remove_flagged(&mut self, gone: &[u8]) -> u32 {
+        let n = self.len();
+        debug_assert_eq!(gone.len(), n);
+        let removed = gone.iter().filter(|&&g| g != 0).count();
+        let new_len = n - removed;
+        // tail[p - new_len] = original index of the bullet now at position p.
+        self.tail.clear();
+        self.tail.extend(new_len as u32..n as u32); // within capacity: no allocation
+        let mut len = n;
+        for i in (0..n).rev() {
+            if gone[i] == 0 {
+                continue;
+            }
+            if i >= new_len {
+                if i != len - 1 {
+                    self.tail[i - new_len] = self.tail[len - 1 - new_len];
+                }
+            } else {
+                // A hole below the final length: it takes whatever is last right now.
+                let src = self.tail[len - 1 - new_len] as usize;
+                self.pos[i] = self.pos[src];
+                self.vel[i] = self.vel[src];
+                self.prev[i] = self.prev[src];
+                self.anchor[i] = self.anchor[src];
+                self.radius[i] = self.radius[src];
+                self.damage[i] = self.damage[src];
+                self.life[i] = self.life[src];
+                self.bounces[i] = self.bounces[src];
+                self.merged[i] = self.merged[src];
+                self.flags[i] = self.flags[src];
+                self.meta[i] = self.meta[src];
+                self.id[i] = self.id[src];
+            }
+            len -= 1;
+        }
+        debug_assert_eq!(len, new_len);
+        for_each_column!(self, truncate, new_len);
+        removed as u32
     }
 
     /// Integrate motion, steer homing bullets, apply effect fields, collide/bounce
@@ -659,6 +709,54 @@ mod tests {
             props: &[],
             gravity: 38.0,
             tick: 0,
+        }
+    }
+
+    /// `remove_flagged` must leave exactly the pool a descending `swap_remove` loop does.
+    #[test]
+    fn remove_flagged_matches_descending_swap_remove() {
+        let a = ProjectileArchetype::basic();
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for trial in 0..400 {
+            let n = (next() % 70) as usize;
+            // Mix of densities, including none, all, and mostly-tail / mostly-head.
+            let density = [0u64, 1, 5, 50, 95, 99, 100][trial % 7];
+            let mut a_pool = ProjectilePool::with_capacity(80);
+            for k in 0..n {
+                a_pool.spawn(&a, (k % 5) as u16, (k % 3) as u8, 0, Vec2::new(k as f32, 1.0), Vec2::new(0.0, k as f32));
+                a_pool.damage[k] = k as f32 + 0.5;
+            }
+            let gone: Vec<u8> = (0..n)
+                .map(|i| {
+                    let tail_bias = trial % 3 == 1 && i >= n / 2;
+                    (next() % 100 < density || (tail_bias && next() % 100 < 90)) as u8
+                })
+                .collect();
+            let mut b_pool = ProjectilePool::with_capacity(80);
+            for k in 0..n {
+                b_pool.spawn(&a, (k % 5) as u16, (k % 3) as u8, 0, Vec2::new(k as f32, 1.0), Vec2::new(0.0, k as f32));
+                b_pool.damage[k] = k as f32 + 0.5;
+            }
+            for i in (0..n).rev() {
+                if gone[i] != 0 {
+                    b_pool.swap_remove(i);
+                }
+            }
+            let removed = a_pool.remove_flagged(&gone);
+            assert_eq!(removed as usize, gone.iter().filter(|&&g| g != 0).count());
+            assert_eq!(a_pool.len(), b_pool.len(), "trial {trial}");
+            assert_eq!(a_pool.pos, b_pool.pos, "trial {trial} pos");
+            assert_eq!(a_pool.vel, b_pool.vel);
+            assert_eq!(a_pool.damage, b_pool.damage);
+            assert_eq!(a_pool.meta, b_pool.meta);
+            assert_eq!(a_pool.id, b_pool.id);
+            assert_eq!(a_pool.merged, b_pool.merged);
         }
     }
 
