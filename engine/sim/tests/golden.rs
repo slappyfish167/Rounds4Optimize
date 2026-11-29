@@ -65,6 +65,31 @@ fn teams(ticks: usize) -> u64 {
     w.checksum()
 }
 
+/// A 4-player bot match of a mode with a rule component (preset rules).
+fn mode_match(mode: ss_sim::ruleset::Mode, ticks: usize) -> u64 {
+    let ruleset = ss_sim::ruleset::Ruleset::preset(mode);
+    let mut w = World::new(SimConfig { seed: 2468, players: 4, ruleset, ..Default::default() });
+    let mut bots: Vec<Bot> = (0..4).map(|i| Bot::new(i + 11)).collect();
+    let mut inputs = [ss_sim::PlayerInput::default(); 4];
+    for _ in 0..ticks {
+        for (i, b) in bots.iter_mut().enumerate() {
+            inputs[i] = b.think(&w, i);
+        }
+        w.step(&inputs);
+        w.visuals.clear();
+    }
+    w.checksum()
+}
+
+/// King of the Hill, Hot Potato, Survival (sim-driven horde) and Last Stand.
+#[test]
+fn golden_mode_checksums() {
+    use ss_sim::ruleset::Mode;
+    let got = [Mode::Hill, Mode::Potato, Mode::Survival, Mode::LastStand].map(|m| mode_match(m, 12_000));
+    println!("golden modes: {:#018x?}", got);
+    assert_eq!(got, GOLDEN_MODES, "mode sim output changed (or this platform is not bit-identical)");
+}
+
 #[test]
 fn golden_checksums() {
     let got = (duel(12_000), crowd(600));
@@ -96,3 +121,6 @@ const GOLDEN_SIXTEEN: u64 = 0xa445dc85b7532f6d;
 const GOLDEN_DUEL: u64 = 0xdad9af5bc7cf98b5;
 const GOLDEN_CROWD: u64 = 0xf234b3d5e5101916;
 const GOLDEN_TEAMS: u64 = 0xd4f21730f9ada046;
+// SIM_VERSION 6: King of the Hill, Hot Potato, Survival, Last Stand and mod modes. Every
+// value above stayed bit-identical (Classic / Teams don't touch the new mode state).
+const GOLDEN_MODES: [u64; 4] = [0xa4ae3e1fa29e15fd, 0x5fc3acebc6537243, 0xb671f2aa3893719c, 0x920d1db3533ceaf2];

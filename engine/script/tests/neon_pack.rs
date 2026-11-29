@@ -15,9 +15,7 @@ fn mods_root() -> PathBuf {
 fn example_pack_loads_cleanly() {
     let set = ss_mods::load(&[mods_root()], CardPool::builtin());
     assert!(set.errors.is_empty(), "{:#?}", set.errors);
-    assert_eq!(set.mods.len(), 1);
-    let m = &set.mods[0];
-    assert_eq!(m.manifest.id, "neon_pack");
+    let m = set.mods.iter().find(|m| m.manifest.id == "neon_pack").expect("neon_pack is among the examples");
     assert!(m.cards >= 6 && m.maps == 1 && m.vfx == 1 && m.shaders == 1 && m.scripts == 1, "{m:?}");
     // VFX definitions parse and resolve.
     let mut vfx = ss_vfx::Vfx::new(ss_vfx::Quality::Low);

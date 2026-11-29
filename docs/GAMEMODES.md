@@ -1,9 +1,8 @@
 # Game modes design
 
-Status: **steps 1 (Ruleset foundation + custom settings) and 3 (Teams + timed rounds / sudden death) are implemented**
-(branch `gamemode-ruleset`; see [Implementation status](#implementation-status) for what shipped and where it deviates).
-Steps 2 (player cap) and the card pool / `banned_cards` are being done separately. Decisions below come from the design
-interview; items marked **Open** still need an answer.
+Status: **all eight rollout steps are implemented** (steps 4-8: King of the Hill, Hot Potato, Survival, Last Stand and mod-defined
+modes, `SIM_VERSION` 6). See [Implementation status](#implementation-status) for what shipped and where it deviates from this design.
+Decisions below come from the design interview; items marked **Open** still need an answer.
 
 ## Goals
 
@@ -198,11 +197,11 @@ When sim behaviour changes: update `engine/sim/tests/golden.rs` and bump `SIM_VE
 1. **Ruleset foundation** (done): `Ruleset` struct, replace `ROUNDS_TO_WIN`/hardcoded draft and law constants, lobby sync, checksum, `SIM_VERSION` bump. Classic behaviour unchanged. Custom settings screen with the Classic fields (rounds, timer, draft, laws, handicap, tuning).
 2. **Player cap** (done): `MAX_PLAYERS = 16` refactor, maps with 16 spawns, Steam 16 / UDP 8 lobby limits, perf measurements.
 3. **Teams + timed rounds / sudden death** (done; Last Stand builds on teams).
-4. **King of the Hill** (zone, respawn timers).
-5. **Hot Potato**.
-6. **Survival** (wave director, bot scaling).
-7. **Last Stand** (boss rotation on top of Teams).
-8. **Mod-defined modes** (`modes/*.ron`, docs, example mod).
+4. **King of the Hill** (zone, respawn timers) (done).
+5. **Hot Potato** (done).
+6. **Survival** (wave director, bot scaling) (done).
+7. **Last Stand** (boss rotation on top of Teams) (done).
+8. **Mod-defined modes** (`modes/*.ron`, docs, example mod) (done, and beyond this plan: WASM directors).
 
 Each step ships with its tests, docs (`README.md`, `NETCODE.md`, `MODDING.md`) and the golden/`SIM_VERSION` updates.
 
@@ -275,3 +274,49 @@ and the lobby `Setup` rather than inside `Ruleset` (it holds a variable-length i
 * Command line: `--mode`, `--teams`, `--rounds`, `--round-time`, `--timeout`, `--ff`, `--respawn` set the (host's) rules.
 * Not done here: lobby player-count limits, per-slot team column on the Local screen (team per player is on the Players &
   Teams page with "chosen per player"), mod-defined modes.
+
+### Steps 4-8: the four modes and mod modes (`SIM_VERSION` 6)
+
+**Where it lives**
+
+| Piece | File |
+|---|---|
+| `ModeState` (all runtime mode state, `Copy`), the four components, the mod-mode director, mode commands | `engine/sim/src/world/modes.rs` |
+| Hooks: tick, damage taken, bullet hits, deaths, respawns, round start / end, winners, drafts, votes, snapshots, checksum | `engine/sim/src/world.rs` |
+| Presets, `teams_optional` / `fixed_sides`, `mod_mode` (3 spare encoding bytes), `RuleOverrides` | `engine/sim/src/ruleset.rs` |
+| Objective spots (`Map::zones`, derived or declared) | `engine/sim/src/map.rs`, `engine/mods/src/lib.rs` |
+| Bots playing objectives | `engine/sim/src/bot.rs` |
+| `modes/*.ron` loading and validation (`ModMode`) | `engine/mods/src/lib.rs` |
+| Mod ABI 3 (`ModeView`, mode events and ops, `ARENA`) | `mod_api/src/lib.rs`, `engine/script/src/lib.rs` |
+| Menus (mode list incl. mod modes, MODE SETTINGS page), HUD, `--mode` | `game/src/frontend.rs`, `game/src/hud.rs`, `game/src/main.rs` |
+| Zone and bomb visuals | `engine/render/src/ui.rs`, `engine/render/src/shaders/extras.wgsl` |
+| Tests | `engine/sim/tests/game_modes.rs`, `golden.rs` (`golden_mode_checksums`), `engine/script/tests/gold_rush.rs`, unit tests |
+| Example mod mode | `mods/examples/gold_rush/` |
+
+**Decisions and deviations**
+
+* Classic and Teams stay bit-identical: mode state is only checksummed when a mode beyond them is active, the mode multipliers are
+  skipped at 100%, and the component defaults that every ruleset encodes are unchanged (tuned values live in the presets).
+* **Hill**: zones come from the map (`zones` in a map file, else the centre top of every platform at least 3 m wide, most central first).
+  Hold time is per *side* (player in free-for-all, team with teams). Respawns don't need a living teammate, and respawning players keep
+  their side in the round, so last-standing rarely ends a Hill round; the timer gives it to the most hold time (a tie falls back to the
+  timeout rule). `decay_when_empty` drains every side at half speed. Preset: first to 3, 2-minute timer, 3 s respawn.
+* **Hot Potato**: a pass *resets* the fuse to a shorter length (`fuse_shrink_on_pass_pct`, 3 s minimum) rather than shortening a running
+  one. Parried and held-block bullets never reach the hit path, so they don't pass the bomb (open question answered: no). Bombs dealt =
+  `ceil(players / 4)` or `bombs`, always fewer than the players alive. A carrier killed by other means drops the bomb; a fresh one is dealt.
+  Preset: bullets at 35% damage, so the bomb decides most rounds.
+* **Survival**: the horde occupies `players[humans..]` (`World::humans`), at most 12 slots; Survival lobbies are capped at 12 in the menus
+  (with 16 humans there would be no horde). Horde bots run `Bot` inside the sim; their state is in the snapshot. Wave size = first wave +
+  per-wave growth + one per two humans; horde HP starts at 50% and compounds; `bot_difficulty` sets horde damage (50/75/100/130%). Lives
+  are shared; clearing a wave heals survivors and revives fallen humans. Holding out until the timer counts as a human win. Humans only
+  draft and vote. Preset: everyone picks, 4 lives, a card for the horde every 2nd wave, a boss every 5th.
+* **Last Stand**: `boss_rotation` 2 means player 1 is always the boss. Boss HP is `boss_hp_pct` at 3 challengers and scales linearly
+  with their number (never below 100%); the damage bonus scales the same way. Lent cards are taken back before scores and drafts. Sides
+  change every round, so Last Stand scores and ends the match per player (several challengers reaching the target together win as the
+  challenger side). Team markers are hidden; the boss wears a crown.
+* **Mod modes** go beyond the original plan (data-only presets): a mode can attach a WASM **director** with round-start / tick / kill /
+  timeout hooks and arena commands (`SET_VAR`, `ADD_POINTS`, `END_ROUND`, `SET_ZONE`, `RESPAWN`, `GIVE_CARD`, `MARK`). Scripts stay
+  stateless; everything that lasts is in `ModeState`. The ruleset carries a 24-bit key of the mode's id in its 3 spare bytes (no layout
+  change for rulesets without a mod mode); the mode's file is in the mod-set hash, so lobbies only pair peers with the same definition.
+  A ruleset naming a mod mode the build doesn't have plays its base mode.
+

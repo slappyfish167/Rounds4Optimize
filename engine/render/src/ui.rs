@@ -37,6 +37,11 @@ pub mod ent {
     pub const ABILITY: f32 = 13.0;
     pub const FROZEN: f32 = 14.0;
     pub const BOUNTY: f32 = 15.0;
+    /// Objective zone (King of the Hill, mod modes): `c.y` = capture progress 0..1,
+    /// `c.z` = 1 while contested.
+    pub const ZONE: f32 = 16.0;
+    /// Hot Potato bomb over its carrier: `c.y` = fuse left 0..1.
+    pub const BOMB: f32 = 17.0;
 }
 
 pub mod uik {
@@ -175,6 +180,31 @@ impl Extras {
             let half = world.map.size * 0.5 + Vec2::splat(1.0);
             self.ent(XInst { a: [c.x, c.y, half.x, half.y], b: [1.0; 4], c: [ent::RING, 1.0, 0.0, 0.0], d: [c.x, c.y, r, 0.0] });
         }
+        let zone = world.mode.zone;
+        if zone.active() {
+            // Colour of the side holding it (white when empty, flashing when contested).
+            let owner = world.mode.zone_owner;
+            let contested = owner == ss_sim::world::CONTESTED;
+            let col = if (owner as usize) < ss_sim::MAX_PLAYERS { owner_col(owner) } else { [1.0, 0.95, 0.8, 1.0] };
+            let progress = if world.ruleset.mode == ss_sim::ruleset::Mode::Hill {
+                let goal = world.capture_goal().max(1.0);
+                let lead = if (owner as usize) < ss_sim::MAX_PLAYERS {
+                    world.mode.points[owner as usize]
+                } else {
+                    world.mode.points.iter().copied().fold(0.0, f32::max)
+                };
+                (lead / goal).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let r = zone.radius;
+            self.ent(XInst {
+                a: [zone.pos.x, zone.pos.y, r, r],
+                b: col,
+                c: [ent::ZONE, progress, contested as u32 as f32, 0.0],
+                d: [0.0; 4],
+            });
+        }
         for f in &world.fields {
             let kind = match f.kind {
                 FieldKind::Attract => ent::ATTRACT,
@@ -255,8 +285,21 @@ impl Extras {
             if p.freeze_timer > 0.0 {
                 self.ent(XInst { a: [pos.x, pos.y, 0.65, 0.65], b: [1.0; 4], c: [ent::FROZEN, 1.0, 0.0, 0.0], d: [0.0; 4] });
             }
-            if bounty && max_score > 0 && leaders == 1 && p.score == max_score {
+            // Crown: the bounty leader, a mod mode's marked players, the Last Stand boss.
+            let i = p.index as usize;
+            let marked = i < 16 && world.mode.marks & (1 << i) != 0;
+            let boss = world.ruleset.mode == ss_sim::ruleset::Mode::LastStand && world.mode.boss as usize == i;
+            if (bounty && max_score > 0 && leaders == 1 && p.score == max_score) || marked || boss {
                 self.ent(XInst { a: [pos.x, pos.y, 0.9, 0.9], b: [1.0; 4], c: [ent::BOUNTY, 1.0, 0.0, 0.0], d: [0.0; 4] });
+            }
+            if let Some(fuse) = world.bomb_fuse(i) {
+                let len = world.mode.fuse_len[i].max(1e-3);
+                self.ent(XInst {
+                    a: [pos.x, pos.y + 1.35, 0.34, 0.34],
+                    b: [1.0; 4],
+                    c: [ent::BOMB, (fuse / len).clamp(0.0, 1.0), 0.0, 0.0],
+                    d: [0.0; 4],
+                });
             }
         }
     }

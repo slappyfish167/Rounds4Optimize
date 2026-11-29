@@ -1,4 +1,4 @@
-//! # Stackshot mod ABI (version 2)
+//! # Stackshot mod ABI (version 3)
 //!
 //! Shared between the engine (host) and WASM mods (guests). Everything is a
 //! plain `repr(C)` little-endian record, so mods can be written in any language
@@ -28,9 +28,22 @@
 //! batched: one `ss_run` per mod per tick at most. Commands go through the same
 //! budgets as built-in cards (spawn caps, depth limit, damage pipeline).
 //!
+//! ## Mode directors (ABI 3)
+//! A mod mode (`modes/*.ron`, see MODDING.md) can name a script as its *director*.
+//! The engine then calls it with [`event::MODE_ROUND_START`], [`event::MODE_TICK`]
+//! (every `tick_every` ticks), [`event::MODE_KILL`] and [`event::MODE_TIMEOUT`]
+//! records whose `actor` is [`ARENA`]. Commands returned for those calls act as the
+//! arena: they may target any player, and only they may use the mode ops
+//! ([`op::SET_VAR`] .. [`op::MARK`]). The director reads [`WorldView::mode`]
+//! (zone, objective spots, its variables and per-side points). Scripts stay
+//! stateless; anything that must last goes into `SET_VAR` / `ADD_POINTS`.
+//!
 //! ## Versions
-//! * **2** (current): [`WorldView`] carries [`MAX_PLAYERS`] (16) players, so it is
-//!   [`WORLD_BYTES`] (800) long and the calls start at offset 800.
+//! * **3** (current): [`WorldView`] ends with a [`ModeView`], so it is
+//!   [`WORLD_BYTES`] (1040) long and the calls start at offset 1040. `PlayerView`
+//!   carries `team`. Adds the mode events and ops.
+//! * **2**: 16 players, an 800-byte view (calls at offset 800). The host still runs
+//!   v2 modules: it writes the first 800 bytes (see [`world_bytes`]).
 //! * **1**: the 4-player view (224 bytes, calls at offset 224). The host still runs
 //!   v1 modules: it writes the first [`V1_PLAYERS`] players and clamps `n_players`
 //!   to 4 (see [`world_bytes`]). Rebuild against this crate to see every player.
@@ -41,13 +54,14 @@
 use bytemuck::{Pod, Zeroable};
 
 /// Binary ABI version (the record layouts and exports above).
-pub const ABI_VERSION: i32 = 2;
+pub const ABI_VERSION: i32 = 3;
 /// Oldest ABI version the host still runs.
 pub const MIN_ABI_VERSION: i32 = 1;
 /// Semver of the mod API; mods declare `api = "^1.0"` in `mod.toml`. 1.1 widened the
 /// world view to 16 players (binary ABI 2); 1.2 added card `category`/`tags` and the
-/// `Recoil` action. 1.0 modules keep working unchanged.
-pub const API_SEMVER: &str = "1.2.0";
+/// `Recoil` action; 1.3 added mod modes (`modes/*.ron`, binary ABI 3 directors).
+/// 1.0 modules keep working unchanged.
+pub const API_SEMVER: &str = "1.3.0";
 /// I/O buffer size.
 pub const IO_BYTES: usize = 64 * 1024;
 /// Where the guest writes commands.
@@ -56,6 +70,12 @@ pub const OUT_OFFSET: usize = 32 * 1024;
 pub const MAX_PLAYERS: usize = 16;
 /// Players an ABI 1 module sees.
 pub const V1_PLAYERS: usize = 4;
+/// Objective spots in a [`ModeView`].
+pub const MAX_SPOTS: usize = 8;
+/// Mod-mode variables in a [`ModeView`].
+pub const MODE_VARS: usize = 16;
+/// `CallRecord::actor` of mode-director calls (the arena, not a player).
+pub const ARENA: u32 = 0xFFFF_FFF0;
 
 /// FNV-1a hash of a name (never 0). Cards reference scripts and effects by
 /// `"modid:name"`; the engine and the guest compare these hashes.
@@ -82,7 +102,38 @@ pub struct PlayerView {
     pub alive: u32,
     pub score: u32,
     pub index: u32,
-    pub _pad: u32,
+    /// Team id (free-for-all: the player's own index). ABI 2 modules see padding here.
+    pub team: u32,
+}
+
+/// Mode state (ABI 3), after the players in [`WorldView`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable, PartialEq)]
+pub struct ModeView {
+    /// Built-in mode: 0 Classic, 1 Teams, 2 Hill, 3 Potato, 4 Survival, 5 Last Stand.
+    pub mode: u32,
+    /// The mod mode's key (24-bit name hash of its id; 0 = none).
+    pub mod_mode: u32,
+    /// Active zone: x, y, radius (radius 0 = no zone).
+    pub zone: [f32; 3],
+    /// Side scoring in the zone this tick (`0xFF` nobody, `0xFE` contested).
+    pub zone_owner: u32,
+    /// Bit per player standing in the zone.
+    pub in_zone: u32,
+    /// Bit per player marked with `op::MARK`.
+    pub marks: u32,
+    /// Objective spots in `spots` (the map's zones, most central first).
+    pub n_spots: u32,
+    pub round: u32,
+    /// Ticks since the round started (120 per second).
+    pub round_ticks: u32,
+    /// Lobby players (sim-driven Survival bots come after them).
+    pub humans: u32,
+    pub spots: [[f32; 2]; MAX_SPOTS],
+    /// `SET_VAR` values (kept across rounds).
+    pub vars: [f32; MODE_VARS],
+    /// Per side (team id with teams, else player index): `ADD_POINTS` totals (reset each round).
+    pub points: [f32; MAX_PLAYERS],
 }
 
 #[repr(C)]
@@ -96,6 +147,8 @@ pub struct WorldView {
     pub max_commands: u32,
     pub _pad: [u32; 2],
     pub players: [PlayerView; MAX_PLAYERS],
+    /// ABI 3 only.
+    pub mode: ModeView,
 }
 
 /// One `Script(...)` card action that fired this tick.
@@ -155,6 +208,21 @@ pub mod op {
     pub const VFX: u32 = 6;
     /// Add `vel` to `player`'s velocity.
     pub const IMPULSE: u32 = 7;
+    // --- mode ops (director calls only, ABI 3) ---
+    /// Variable `count` (0..16) = `f[0]`. Kept across rounds.
+    pub const SET_VAR: u32 = 8;
+    /// Points of side `player` += `f[0]` (side = team id with teams, else player index).
+    pub const ADD_POINTS: u32 = 9;
+    /// End the round: `count` 0 = player `player` wins, 1 = team `player` wins, 2 = draw.
+    pub const END_ROUND: u32 = 10;
+    /// Zone at `pos` with radius `f[0]` (0 hides it). Bots head for it; the HUD draws it.
+    pub const SET_ZONE: u32 = 11;
+    /// Respawn dead player `player` at their spawn now.
+    pub const RESPAWN: u32 = 12;
+    /// Give `player` the card whose id hashes to `effect` (`name_hash("modid:card")`).
+    pub const GIVE_CARD: u32 = 13;
+    /// Mark (`count` != 0) or unmark `player` (the HUD shows a marker).
+    pub const MARK: u32 = 14;
 }
 
 pub mod status {
@@ -175,15 +243,31 @@ pub mod event {
     pub const PARRY: u32 = 7;
     pub const GUARD: u32 = 8;
     pub const ROUND_START: u32 = 9;
+    // --- mode-director events (`actor` = `ARENA`) ---
+    /// A round started.
+    pub const MODE_ROUND_START: u32 = 16;
+    /// Every `tick_every` ticks of a fighting round.
+    pub const MODE_TICK: u32 = 17;
+    /// Player `target` died; `value` = killer index (-1 = nobody).
+    pub const MODE_KILL: u32 = 18;
+    /// The round timer ran out; `END_ROUND` now or the base mode's timeout rule applies.
+    pub const MODE_TIMEOUT: u32 = 19;
 }
 
 pub const WORLD_BYTES: usize = core::mem::size_of::<WorldView>();
 /// Bytes of the world-view header before the player array.
 pub const WORLD_HEADER_BYTES: usize = 32;
 
+/// World-view bytes before the mode view (the ABI 2 view).
+pub const WORLD_V2_BYTES: usize = core::mem::offset_of!(WorldView, mode);
+
 /// World-view bytes a module built for `abi` reads (calls follow right after).
 pub const fn world_bytes(abi: i32) -> usize {
-    if abi <= 1 { WORLD_HEADER_BYTES + V1_PLAYERS * core::mem::size_of::<PlayerView>() } else { WORLD_BYTES }
+    match abi {
+        ..=1 => WORLD_HEADER_BYTES + V1_PLAYERS * core::mem::size_of::<PlayerView>(),
+        2 => WORLD_V2_BYTES,
+        _ => WORLD_BYTES,
+    }
 }
 
 /// Players a module built for `abi` sees.
@@ -198,7 +282,9 @@ pub const MAX_CALLS: usize = (OUT_OFFSET - WORLD_BYTES) / CALL_BYTES;
 pub const MAX_COMMANDS: usize = (IO_BYTES - OUT_OFFSET) / COMMAND_BYTES;
 
 const _: () = assert!(core::mem::size_of::<PlayerView>() == 48);
-const _: () = assert!(WORLD_BYTES == 800);
+const _: () = assert!(WORLD_V2_BYTES == 800);
+const _: () = assert!(core::mem::size_of::<ModeView>() == 240);
+const _: () = assert!(WORLD_BYTES == 1040);
 const _: () = assert!(world_bytes(1) == 224);
 const _: () = assert!(core::mem::offset_of!(WorldView, players) == WORLD_HEADER_BYTES);
 const _: () = assert!(CALL_BYTES == 48);
@@ -336,6 +422,7 @@ mod tests {
     fn v1_layout_is_a_prefix_of_v2() {
         // A v1 guest reads the first 224 bytes: header + players 0..4 at the same offsets.
         assert_eq!(world_bytes(1), 224);
+        assert_eq!(world_bytes(2), 800);
         assert_eq!(world_bytes(ABI_VERSION), WORLD_BYTES);
         assert_eq!(view_players(1), 4);
         assert_eq!(view_players(2), 16);

@@ -1,0 +1,8 @@
+# Example mod mode: a game mode built from a base mode, rule overrides and a
+# WASM director script. See MODDING.md ("Game modes").
+id = "gold_rush"
+name = "Gold Rush"
+version = "1.0.0"
+api = "^1.3"
+description = "A mod-defined game mode: hold the shifting gold vein, steal gold with kills, first to 100 wins the round."
+authors = ["Stackshot examples"]

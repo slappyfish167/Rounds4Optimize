@@ -1,0 +1,22 @@
+// Gold Rush: a free-for-all (or teams) mode whose rules live in a director script.
+(
+    id: "gold_rush:gold_rush",
+    name: "Gold Rush",
+    blurb: "Hold the gold vein alone to mine it. Kills steal gold. 100 wins",
+    // The built-in component it runs on: Classic = last player standing is still a
+    // win, but with free respawns nobody stays down for long.
+    base: Classic,
+    // Only the rules that differ from the Classic preset.
+    rules: (
+        rounds_to_win: 3,
+        round_time_secs: 150,
+        respawn_secs: 3,
+    ),
+    // The director: gets round start / tick / kill / timeout calls (see MODDING.md).
+    script: "gold_rush:director",
+    tick_every: 6,      // 20 calls per second
+    param: 100.0,       // gold needed to win the round
+    free_respawn: true, // respawn in free-for-all too
+    points_label: "GOLD",
+    hud: [("VEIN MOVES", 0)],
+)

@@ -135,13 +135,144 @@ fn team_color(t: u8) -> [f32; 4] {
     if t < 4 { owner(t) } else { hex(MORE[t - 4]) }
 }
 
-/// "PINK" in free-for-all, "TEAM 2" with teams.
-fn winner_name(w: Winner) -> (String, [f32; 4]) {
-    match w {
-        Winner::Player(i) => (NAMES[i as usize & 3].to_string(), owner(i as usize)),
-        Winner::Team(t) => (format!("TEAM {}", t + 1), team_color(t)),
-        Winner::Draw => ("NOBODY".to_string(), [1.0; 4]),
+/// "PINK" in free-for-all, "TEAM 2" with teams ("THE HORDE", "THE BOSS" in the
+/// modes whose sides have names).
+fn winner_name(world: &World, w: Winner) -> (String, [f32; 4]) {
+    use ss_sim::ruleset::Mode;
+    match (world.ruleset.mode, w) {
+        (Mode::Survival, Winner::Team(0)) => ("THE HUMANS".into(), team_color(0)),
+        (Mode::Survival, Winner::Team(_)) => ("THE HORDE".into(), [1.0, 0.35, 0.3, 1.0]),
+        (Mode::LastStand, Winner::Team(0)) => ("THE BOSS".into(), owner(world.mode.boss as usize)),
+        (Mode::LastStand, Winner::Team(_)) => ("THE CHALLENGERS".into(), [0.86, 0.9, 1.0, 1.0]),
+        (_, Winner::Player(i)) => (name(i as usize).to_string(), owner(i as usize)),
+        (_, Winner::Team(t)) => (format!("TEAM {}", t + 1), team_color(t)),
+        (_, Winner::Draw) => ("NOBODY".to_string(), [1.0; 4]),
     }
+}
+
+/// Short name of a side (team id with teams, else a player).
+fn side_name(world: &World, side: usize) -> (String, [f32; 4]) {
+    if world.ruleset.teams() { (format!("TEAM {}", side + 1), team_color(side as u8)) } else { (format!("P{}", side + 1), owner(side)) }
+}
+
+/// The mode's live status under the scores: capture times, bombs, waves, the
+/// boss's health, a mod mode's points and variables. Returns the next free y.
+fn mode_status(r: &mut Renderer, world: &World, mut y: f32, ui: f32, line: &mut String) -> f32 {
+    use ss_sim::ruleset::Mode;
+    let grey = [0.86, 0.9, 1.0, 1.0];
+    let m = &world.mode;
+    // Per-side points (Hill capture seconds, or a mod mode's points), best first.
+    let points_label = match (&world.mod_mode, world.ruleset.mode) {
+        (Some(d), _) => d.points_label.clone(),
+        (None, Mode::Hill) => Some("HOLD".to_string()),
+        _ => None,
+    };
+    if let Some(label) = points_label {
+        let mut sides: Vec<usize> = (0..ss_sim::MAX_PLAYERS).filter(|&s| m.points[s] >= 0.5).collect();
+        sides.sort_by(|&a, &b| m.points[b].total_cmp(&m.points[a]).then(a.cmp(&b)));
+        line.clear();
+        let _ = write!(line, "{label}:");
+        if world.ruleset.mode == Mode::Hill && world.mod_mode.is_none() {
+            let _ = write!(line, " {} S TO WIN", world.capture_goal() as u32);
+        }
+        if sides.is_empty() {
+            line.push_str(" -");
+        }
+        let lw = TextBatch::width(line, ui);
+        // Label, then each side in its colour.
+        let mut parts: Vec<(String, [f32; 4])> = vec![(line.clone(), grey)];
+        for &s in sides.iter().take(5) {
+            let (n, c) = side_name(world, s);
+            parts.push((format!(" {n} {:.0}", m.points[s]), c));
+        }
+        let total: f32 = lw + parts[1..].iter().map(|(t, _)| TextBatch::width(t, ui)).sum::<f32>();
+        let (w, _) = r.size();
+        let mut x = w as f32 * 0.5 - total * 0.5;
+        for (t, c) in &parts {
+            r.text.draw(x, y, ui, *c, t);
+            x += TextBatch::width(t, ui);
+        }
+        y += 14.0 * ui;
+    }
+    match world.ruleset.mode {
+        Mode::Hill if world.ruleset.hill.zone_move_secs > 0 && world.map.zones.len() > 1 => {
+            line.clear();
+            let _ = write!(line, "ZONE MOVES IN {:.0} S", m.zone_timer.ceil());
+            centered(r, y, ui, grey, line);
+            y += 14.0 * ui;
+        }
+        Mode::Potato => {
+            line.clear();
+            line.push_str("BOMB:");
+            let lw = TextBatch::width(line, ui);
+            let mut parts: Vec<(String, [f32; 4])> = vec![(line.clone(), [1.0, 0.6, 0.3, 1.0])];
+            for (i, p) in world.players.iter().enumerate() {
+                if let Some(f) = world.bomb_fuse(i) {
+                    parts.push((format!(" {} {:.1}S", name(p.index as usize), f), owner(i)));
+                }
+            }
+            let total: f32 = lw + parts[1..].iter().map(|(t, _)| TextBatch::width(t, ui)).sum::<f32>();
+            let (w, _) = r.size();
+            let mut x = w as f32 * 0.5 - total * 0.5;
+            for (t, c) in &parts {
+                r.text.draw(x, y, ui, *c, t);
+                x += TextBatch::width(t, ui);
+            }
+            y += 14.0 * ui;
+        }
+        Mode::Survival => {
+            let s = &world.ruleset.survival;
+            let horde = world.npc_range().filter(|&i| world.players[i].alive).count();
+            line.clear();
+            if m.wave > s.waves {
+                line.push_str("ALL WAVES CLEARED");
+            } else if m.wave_timer > 0.0 {
+                let _ = write!(line, "WAVE {}/{} IN {:.0}   LIVES {}", m.wave, s.waves, m.wave_timer.ceil(), m.lives);
+            } else {
+                let _ = write!(line, "WAVE {}/{}   HORDE LEFT {horde}   LIVES {}", m.wave, s.waves, m.lives);
+            }
+            centered(r, y, ui, [1.0, 0.75, 0.55, 1.0], line);
+            y += 14.0 * ui;
+            if let Some(b) = world.players.get(m.boss as usize).filter(|b| b.alive) {
+                y = health_bar(r, y, ui, "HORDE BOSS", b.hp / b.max_hp.max(1.0), [1.0, 0.35, 0.3, 1.0], line);
+            }
+        }
+        Mode::LastStand => {
+            if let Some(b) = world.players.get(m.boss as usize) {
+                let label = format!("BOSS: {}", name(m.boss as usize));
+                let frac = if b.alive { b.hp / b.max_hp.max(1.0) } else { 0.0 };
+                y = health_bar(r, y, ui, &label, frac, owner(m.boss as usize), line);
+            }
+        }
+        _ => {}
+    }
+    if let Some(d) = &world.mod_mode {
+        for (label, var) in &d.var_labels {
+            line.clear();
+            let _ = write!(line, "{}: {:.0}", label.to_uppercase(), m.vars[*var as usize % ss_sim::world::MODE_VARS].ceil());
+            centered(r, y, ui, grey, line);
+            y += 14.0 * ui;
+        }
+    }
+    y
+}
+
+/// A labelled health bar centred on screen; returns the next free y.
+fn health_bar(r: &mut Renderer, y: f32, ui: f32, label: &str, frac: f32, col: [f32; 4], line: &mut String) -> f32 {
+    let (w, _) = r.size();
+    let cx = w as f32 * 0.5;
+    let half = Vec2::new(110.0 * ui, 5.0 * ui);
+    let at = Vec2::new(cx, y + 6.0 * ui);
+    r.extras.ui.panel(at, half, [0.03, 0.035, 0.06, 0.85], [0.3, 0.32, 0.4, 1.0]);
+    let fw = half.x * frac.clamp(0.0, 1.0);
+    if fw > 0.5 {
+        r.extras.ui.panel(Vec2::new(cx - half.x + fw, at.y), Vec2::new(fw, half.y - ui), col, col);
+    }
+    line.clear();
+    line.push_str(label);
+    let tw = TextBatch::width(line, ui);
+    r.text.draw(cx - tw * 0.5, y + 14.0 * ui, ui, col, line);
+    y + 28.0 * ui
 }
 
 /// `m:ss`.
@@ -369,13 +500,16 @@ pub fn build(
         return;
     }
     let teams = world.ruleset.teams();
+    // Last Stand's sides change every round: it scores (and shows) per player.
+    let team_scores = teams && world.ruleset.mode != ss_sim::ruleset::Mode::LastStand;
     let fight = matches!(world.phase, RoundPhase::Fighting | RoundPhase::Ending { .. });
     if (opts.tags || teams) && fight {
         for p in world.players.iter().filter(|p| p.alive) {
             let pos = p.prev.lerp(p.pos, alpha) + Vec2::new(0.0, 1.45);
             let sp = r.world_to_screen(world, pos);
-            if teams {
-                // Team marker over every player, always on in team modes.
+            if teams && world.ruleset.mode != ss_sim::ruleset::Mode::LastStand {
+                // Team marker over every player, always on in team modes (Last Stand
+                // marks its boss with a crown instead).
                 r.extras.ui.push(XInst {
                     a: [sp.x, sp.y - 6.0 * ui, 5.0 * u, 5.0 * u],
                     b: team_color(p.team),
@@ -396,6 +530,17 @@ pub fn build(
             r.text.draw(sp.x - tw * 0.5 + ui, sp.y + ui, ui, [0.0, 0.0, 0.0, 0.7], line);
             r.text.draw(sp.x - tw * 0.5, sp.y, ui, col, line);
         }
+        // Hot Potato: fuse seconds over each carrier.
+        for (i, p) in world.players.iter().enumerate() {
+            if let (true, Some(f)) = (p.alive, world.bomb_fuse(i)) {
+                let sp = r.world_to_screen(world, p.prev.lerp(p.pos, alpha) + Vec2::new(0.0, 2.1));
+                line.clear();
+                let _ = write!(line, "{f:.1}");
+                let tw = TextBatch::width(line, ui);
+                let col = if f < 3.0 { [1.0, 0.3, 0.25, 1.0] } else { [1.0, 0.8, 0.4, 1.0] };
+                r.text.draw(sp.x - tw * 0.5, sp.y, ui, col, line);
+            }
+        }
         // Respawn countdowns at the spawn point.
         for p in world.players.iter().filter(|p| !p.alive && p.respawn_timer > 0.0) {
             let sp = r.world_to_screen(world, world.map.spawns[p.index as usize] + Vec2::new(0.0, 1.0));
@@ -409,15 +554,15 @@ pub fn build(
     // Scores, round, timer, active law.
     if world.players.len() >= 2 {
         line.clear();
-        let mode = world.ruleset.mode;
-        if mode != ss_sim::ruleset::Mode::Classic {
-            let _ = write!(line, "{}   ", mode.name().to_uppercase());
+        if world.ruleset.mode != ss_sim::ruleset::Mode::Classic || world.mod_mode.is_some() {
+            let _ = write!(line, "{}   ", world.mode_name().to_uppercase());
         }
         let _ = write!(line, "ROUND {}   FIRST TO {}", world.round, world.ruleset.rounds_to_win);
         let rw = TextBatch::width(line, ui);
         r.text.draw(wf * 0.5 - rw * 0.5, 8.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], line);
-        let n = world.players.len();
-        if teams {
+        // Lobby players only (the Survival horde has no score of its own).
+        let n = world.humans as usize;
+        if team_scores {
             // One score per team, in team colours ("TEAM 1" under each).
             let n = world.ruleset.team_count as usize;
             for t in 0..n {
@@ -429,12 +574,20 @@ pub fn build(
                 line.clear();
                 let alive = world.players.iter().filter(|p| p.team == t as u8 && p.alive).count();
                 let size = world.players.iter().filter(|p| p.team == t as u8).count();
-                let _ = write!(line, "TEAM {} {alive}/{size}", t + 1);
+                match (world.ruleset.mode, t) {
+                    (ss_sim::ruleset::Mode::Survival, 0) => {
+                        let _ = write!(line, "HUMANS {alive}/{size}");
+                    }
+                    (ss_sim::ruleset::Mode::Survival, _) => line.push_str("HORDE"),
+                    _ => {
+                        let _ = write!(line, "TEAM {} {alive}/{size}", t + 1);
+                    }
+                }
                 let lw = TextBatch::width(line, ui);
                 r.text.draw(x - lw * 0.5, 40.0 * ui, ui, team_color(t as u8), line);
             }
         } else if n <= 4 {
-            for (i, p) in world.players.iter().enumerate() {
+            for (i, p) in world.players.iter().enumerate().take(n) {
                 line.clear();
                 let _ = write!(line, "{}", p.score);
                 let x = wf * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * 64.0 * ui - 8.0 * ui;
@@ -444,18 +597,20 @@ pub fn build(
             // Below the law tag / overflow line so a wide row never runs into them.
             score_row(r, world, 26.0 * ui, ui, wf, line);
         }
-        // Round timer, then sudden death.
+        // Round timer, then sudden death, then the mode's status lines.
+        let y = if team_scores {
+            52.0 * ui
+        } else if n <= 4 {
+            42.0 * ui
+        } else {
+            58.0 * ui
+        };
+        let mut status_y = y;
         if let Some(left) = world.round_ticks_left()
             && fight
         {
             line.clear();
-            let y = if teams {
-                52.0 * ui
-            } else if n <= 4 {
-                42.0 * ui
-            } else {
-                58.0 * ui
-            };
+            status_y += if left > 0 && left <= 10 * 120 { 24.0 * ui } else { 14.0 * ui };
             if left > 0 {
                 let _ = write!(line, "{}", clock(left));
                 let urgent = left <= 10 * 120;
@@ -464,6 +619,9 @@ pub fn build(
             } else if world.sudden_death_secs().is_some() {
                 centered(r, y, ui, [1.0, 0.35, 0.3, 1.0], "SUDDEN DEATH: THE RING CLOSES");
             }
+        }
+        if fight && world.mode_active() {
+            mode_status(r, world, status_y, ui, line);
         }
     }
     if let Some(law) = world.law {
@@ -487,25 +645,42 @@ pub fn build(
     }
 
     // Round-start banner: mode name and rules blurb (non-Classic modes).
-    if matches!(world.phase, RoundPhase::Fighting) && world.round_ticks < 200 && world.ruleset.mode != ss_sim::ruleset::Mode::Classic {
+    if matches!(world.phase, RoundPhase::Fighting)
+        && world.round_ticks < 200
+        && (world.ruleset.mode != ss_sim::ruleset::Mode::Classic || world.mod_mode.is_some())
+    {
         let a = (1.0 - world.round_ticks as f32 / 200.0).min(1.0) * 1.5;
-        let m = world.ruleset.mode;
-        centered(r, hf * 0.3, ui * 3.0, [1.0, 1.0, 1.0, a.min(1.0)], &m.name().to_uppercase());
-        centered(r, hf * 0.3 + 32.0 * ui, ui, [0.86, 0.9, 1.0, a.min(1.0)], &m.blurb().to_uppercase());
+        centered(r, hf * 0.3, ui * 3.0, [1.0, 1.0, 1.0, a.min(1.0)], &world.mode_name().to_uppercase());
+        centered(r, hf * 0.3 + 32.0 * ui, ui, [0.86, 0.9, 1.0, a.min(1.0)], &world.mode_blurb().to_uppercase());
+        if world.ruleset.mode == ss_sim::ruleset::Mode::LastStand {
+            let b = world.mode.boss as usize;
+            line.clear();
+            let _ = write!(line, "{} IS THE BOSS", name(b));
+            centered(r, hf * 0.3 + 48.0 * ui, ui * 2.0, owner(b), line);
+        }
     }
     match world.phase {
         RoundPhase::Ending { winner, .. } => {
             let (msg, col) = match winner {
                 Winner::Draw => ("DRAW".to_string(), [1.0; 4]),
                 w => {
-                    let (name, col) = winner_name(w);
+                    let (name, col) = winner_name(world, w);
                     (format!("{name} TAKES THE ROUND"), col)
                 }
             };
             centered(r, hf * 0.3, ui * 3.0, col, &msg);
             // Timed out: say why.
             if world.round_ticks_left() == Some(0) && world.ruleset.timeout_rule != ss_sim::ruleset::TimeoutRule::ForceRing {
-                let why = if winner == Winner::Draw { "TIME! NOBODY SCORES" } else { "TIME! MOST HP WINS" };
+                use ss_sim::ruleset::Mode;
+                let why = match (world.ruleset.mode, winner) {
+                    (_, Winner::Draw) => "TIME! NOBODY SCORES",
+                    _ if world.mod_mode.is_some() => "TIME!",
+                    (Mode::Hill, _) => "TIME! MOST HOLD TIME WINS",
+                    (Mode::Survival, _) => "TIME! THE HUMANS HELD OUT",
+                    (Mode::LastStand, Winner::Team(0)) => "TIME! THE BOSS SURVIVED",
+                    (Mode::LastStand, _) => "TIME! THE BOSS RAN OUT OF TIME",
+                    _ => "TIME! MOST HP WINS",
+                };
                 centered(r, hf * 0.3 + 32.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], why);
             }
             menu.ease(None, dt);
@@ -598,12 +773,12 @@ pub fn build(
         }
         RoundPhase::MatchOver { winner, .. } => {
             backdrop(r, 0.6);
-            let (name, col) = winner_name(winner);
+            let (name, col) = winner_name(world, winner);
             line.clear();
             let _ = write!(line, "{name} WINS THE MATCH");
             centered(r, hf * 0.36, ui * 3.0, col, line);
             line.clear();
-            if teams {
+            if team_scores {
                 for t in 0..world.ruleset.team_count as usize {
                     if t > 0 {
                         line.push_str("  -  ");

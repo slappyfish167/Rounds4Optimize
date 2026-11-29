@@ -247,6 +247,37 @@ fn fs_entity(i: XOut) -> @location(0) vec4<f32> {
             let crown = max(sd_box2(cp, vec2<f32>(0.22, 0.07), 0.02), -(abs(fract(cp.x * 6.0) - 0.5) - 0.25 + cp.y * 3.0 - 0.2));
             o = blend(o, vec3<f32>(2.4, 1.8, 0.4), aa_fill(sd_box2(cp, vec2<f32>(0.24, 0.09), 0.03), aa));
         }
+        case 16u: {
+            // Objective zone: soft tinted disc, rotating dashed rim, a bright arc for
+            // capture progress (c.y) and a red flicker while contested (c.z).
+            let dist = length(p);
+            let ang = atan2(p.y, p.x);
+            let inside = aa_fill(dist - r, aa);
+            let dash = step(0.35, fract(ang * 6.0 / PI - t * 0.4));
+            let rim = smoothstep(0.09, 0.0, abs(dist - r));
+            let frac = fract(0.25 - ang / (2.0 * PI));
+            let arc = step(frac, life) * smoothstep(0.16, 0.0, abs(dist - r * 0.9));
+            let flick = i.c.z * (0.5 + 0.5 * sin(t * 18.0));
+            var zc = mix(col, vec3<f32>(1.0, 0.25, 0.2), flick);
+            let a = inside * 0.07 + rim * (0.35 + 0.45 * dash);
+            o = vec4<f32>(zc * a * 1.6, a);
+            o = blend(o, zc * 2.6, arc * 0.9);
+        }
+        case 17u: {
+            // Hot Potato bomb: dark sphere, sparking fuse that flickers faster as it burns.
+            let d = length(p) - r;
+            o = blend(o, P.outline.rgb, aa_fill(d - 0.05, aa));
+            o = blend(o, vec3<f32>(0.08, 0.08, 0.1), aa_fill(d, aa));
+            o = blend(o, vec3<f32>(0.6, 0.6, 0.7), aa_fill(length(p - vec2<f32>(-r * 0.35, r * 0.35)) - r * 0.18, aa) * 0.7);
+            let rate = mix(30.0, 6.0, life);
+            let spark = 0.5 + 0.5 * sin(t * rate);
+            let tip = p - vec2<f32>(r * 0.55, r * 1.05);
+            o = blend(o, vec3<f32>(2.6, 1.6, 0.3) * (1.0 + spark), aa_fill(length(tip) - 0.06 - 0.05 * spark, aa));
+            // Fuse-left ring around the bomb.
+            let ang = fract(0.25 - atan2(p.y, p.x) / (2.0 * PI));
+            let ring = smoothstep(0.05, 0.0, abs(length(p) - r * 1.35)) * step(ang, life);
+            o = blend(o, mix(vec3<f32>(2.4, 0.4, 0.2), vec3<f32>(2.2, 1.8, 0.4), life), ring);
+        }
         default: {}
     }
     return o;

@@ -15,7 +15,7 @@
 //!   stackshot --join HOST:PORT                      join one (mod set, sim version and initial state are verified)
 //!   stackshot --net-sim LAT[,JITTER[,LOSS]]         bot opponent in this process over a simulated lossy network
 //!   stackshot --net-delay TICKS                     input delay in 120 Hz ticks (default 3)
-//!   stackshot --mode teams [--teams N] [--rounds N] [--round-time SECS] [--timeout most-hp|draw|ring] [--ff] [--respawn SECS]
+//!   stackshot --mode teams|hill|potato|survival|laststand|MODID:NAME [--teams N] [--rounds N] [--round-time SECS] [--timeout most-hp|draw|ring] [--ff] [--respawn SECS]
 //!                                                   match rules (also the menu's MODE / RULES screens; synced online)
 //!   stackshot --steam-host [N]                      Steam lobby for N = 2..16 players; friends are invited via the overlay
 //!   stackshot --steam-join LOBBY_ID                 join a Steam lobby (Steam also passes +connect_lobby ID)
@@ -96,6 +96,8 @@ pub(crate) struct Args {
     fullscreen: bool,
     workshop_upload: Option<std::path::PathBuf>,
     change_note: String,
+    /// `--mode` naming no built-in mode: matched against the mod modes once mods load.
+    mode_query: Option<String>,
     /// No audio device (silent).
     mute: bool,
     /// Headless: also mix the match's audio offline and write it as a WAV.
@@ -152,6 +154,7 @@ fn parse_args() -> Args {
         fullscreen: false,
         workshop_upload: None,
         change_note: String::from("Update"),
+        mode_query: None,
         mute: false,
         audio_dump: None,
         play: false,
@@ -276,11 +279,12 @@ fn parse_args() -> Args {
                 }
             }
             "--mode" => {
-                use ss_sim::ruleset::{Mode, Ruleset};
-                let name = it.next().unwrap_or_default().to_lowercase();
-                match Mode::ALL.iter().find(|m| m.implemented() && m.name().to_lowercase().starts_with(&name)) {
-                    Some(&m) => a.ruleset = Ruleset { rounds_to_win: a.ruleset.rounds_to_win, ..Ruleset::preset(m) },
-                    None => eprintln!("unknown mode {name:?}; try classic or teams"),
+                use ss_sim::ruleset::Ruleset;
+                let name = it.next().unwrap_or_default();
+                match builtin_mode(&name) {
+                    Some(m) => a.ruleset = Ruleset { rounds_to_win: a.ruleset.rounds_to_win, ..Ruleset::preset(m) },
+                    // Maybe a mod mode (id "modid:name" or its name): resolved after mods load.
+                    None => a.mode_query = Some(name),
                 }
             }
             "--teams" => a.ruleset.team_count = it.next().and_then(|v| v.parse().ok()).unwrap_or(2),
@@ -350,6 +354,44 @@ fn merge_settings(a: &mut Args, s: &mut settings::Settings) {
         s.hud_scale = a.hud_scale;
     }
     Style::set_colorblind(s.colorblind);
+}
+
+/// A built-in mode by (part of) its name: `classic`, `teams`, `hill` / `koth`,
+/// `potato`, `survival`, `laststand` / `boss`.
+pub(crate) fn builtin_mode(name: &str) -> Option<ss_sim::ruleset::Mode> {
+    use ss_sim::ruleset::Mode;
+    let q: String = name.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if q.is_empty() {
+        return None;
+    }
+    match q.as_str() {
+        "koth" => return Some(Mode::Hill),
+        "boss" => return Some(Mode::LastStand),
+        _ => {}
+    }
+    Mode::ALL.iter().copied().find(|m| {
+        let n: String = m.name().to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        n.starts_with(&q) || n.contains(&q)
+    })
+}
+
+/// `--mode NAME` that named no built-in mode: find it among the loaded mod modes.
+pub(crate) fn resolve_mode_query(args: &mut Args, mods: &mods::ModRuntime) {
+    let Some(q) = args.mode_query.take() else { return };
+    let norm = |s: &str| s.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric() || *c == ':').collect::<String>();
+    let want = norm(&q);
+    let found =
+        mods.set.modes.iter().find(|m| norm(&m.def.id) == want).or_else(|| {
+            mods.set.modes.iter().find(|m| norm(&m.def.name).starts_with(&want) || norm(&m.def.id).ends_with(&format!(":{want}")))
+        });
+    match found {
+        Some(m) => args.ruleset = m.rules,
+        None => {
+            let mut names: Vec<String> = ss_sim::ruleset::Mode::ALL.iter().map(|m| m.name().to_lowercase().replace(' ', "")).collect();
+            names.extend(mods.set.modes.iter().map(|m| m.def.id.clone()));
+            eprintln!("unknown mode {q:?}; available: {}", names.join(", "));
+        }
+    }
 }
 
 fn load_mods(args: &Args) -> mods::ModRuntime {
@@ -427,6 +469,7 @@ pub(crate) fn make_world_filtered(
         map,
         ruleset: *ruleset,
         card_filter: card_filter.clone(),
+        mod_mode: mods.set.mode_for(ruleset.mod_mode).map(|m| m.def.clone()),
         ..Default::default()
     });
     mods.attach(&mut w);
@@ -527,6 +570,9 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let (w, h) = args.size;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut mods = load_mods(args);
+    let mut resolved = args.clone();
+    resolve_mode_query(&mut resolved, &mods);
+    let args = &resolved;
     let (mut world, mut net, me) = build_match(args, &mut mods, None);
     let mut renderer = Renderer::new_with_quality(&gpu.device, &gpu.queue, format, w, h, &world, args.quality);
     renderer.set_theme(&gpu.queue, &world, args.theme);
@@ -557,6 +603,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     let mut front = frontend::Front::new(&set).with_rules(args.ruleset);
     let screen = args.screen.as_deref().map(|n| match n {
         "rules" => frontend::Screen::Rules,
+        "rules-mode" => frontend::Screen::RulesPage(frontend::RulesPage::Mode),
         "rules-match" => frontend::Screen::RulesPage(frontend::RulesPage::Match),
         "rules-teams" => frontend::Screen::RulesPage(frontend::RulesPage::Teams),
         "rules-draft" => frontend::Screen::RulesPage(frontend::RulesPage::Draft),

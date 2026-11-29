@@ -1,16 +1,18 @@
 # Modding Stackshot
 
 A mod is a folder. Drop it under `./mods/` (up to two folders deep, so `mods/examples/neon_pack/` works) and start the game.
-A mod can add **cards**, **maps**, **VFX**, **bullet shaders** and **WASM scripts**. Every file is validated on load. A broken mod is
+A mod can add **cards**, **maps**, **game modes**, **VFX**, **bullet shaders** and **WASM scripts**. Every file is validated on load. A broken mod is
 switched off and reported in the overlay (and on the console); it never crashes the game or touches other mods.
 
-The complete working example is [`mods/examples/neon_pack/`](mods/examples/neon_pack/). It uses every feature below.
+Two complete working examples: [`mods/examples/neon_pack/`](mods/examples/neon_pack/) (cards, a map, VFX, a shader and a card
+script) and [`mods/examples/gold_rush/`](mods/examples/gold_rush/) (a game mode with its own rules, run by a director script).
 
 ```
 mods/my_mod/
   mod.toml            manifest (required)
   cards/*.ron         data-only cards
   maps/*.ron          arenas
+  modes/*.ron         game modes (a built-in base, rule overrides, an optional director script)
   vfx/*.ron           particle emitters, named effects, overrides of built-in effects
   shaders/*.wgsl      bullet styles (one sandboxed function each)
   scripts/*.wasm      optional logic, any language that compiles to wasm32
@@ -119,6 +121,9 @@ players 1 and 2 are the duel, 1 to 4 the classic match, so put the best spots fi
 reuses spawn `i mod n` with a deterministic sideways offset (1.2 m steps, alternating right and left, skipping positions inside a solid),
 so nobody starts stacked on someone else. When a match has more players than the map declares spawns, the game prints a warning
 (`map "X" has 4 spawn points for 8 players: spawns are shared`) and shows it when the match starts. The built-in Foundry has 16.
+
+Maps may also declare `zones: [(x, y), ...]` (at most 8): the objective spots for King of the Hill and mod modes, most central first.
+Without it the spots are derived from the platforms (the centre top of every platform at least 3 m wide, most central first).
 
 ## VFX (`vfx/*.ron`)
 
@@ -268,19 +273,20 @@ cp target/wasm32-unknown-unknown/release/my_mod_script.wasm ../scripts/my_mod.wa
 
 The neon_pack script ([`script/src/lib.rs`](mods/examples/neon_pack/script/src/lib.rs)) is about 100 lines and builds to a 16 KB module.
 
-### Other languages: the raw ABI (version 2)
+### Other languages: the raw ABI (version 3)
 
 It's plain core WebAssembly, so C, Zig, AssemblyScript or hand-written WAT all work.
 
-* **Exports:** `memory`; `ss_api_version() -> i32` returning `2`; `ss_io() -> i32` returning the address of a 64 KB, 16-byte-aligned
+* **Exports:** `memory`; `ss_api_version() -> i32` returning `3`; `ss_io() -> i32` returning the address of a 64 KB, 16-byte-aligned
   buffer; `ss_run() -> i32` returning the number of commands written (negative = error).
 * **Imports (module `"stackshot"`), and nothing else:** `rng() -> i32` (deterministic, seeded per tick and mod) and
   `log(ptr, len)` (UTF-8 debug line, rate-limited). Any other import rejects the module.
-* **Buffer:** `WorldView` (800 bytes: a 32-byte header, then 16 × 48-byte `PlayerView`) at offset 0, then `n_calls` × `CallRecord`
-  (48 bytes each). Write up to `max_commands` × `Command` (48 bytes each) at offset 32768. All records are little-endian `repr(C)`;
+* **Buffer:** `WorldView` (1040 bytes: a 32-byte header, 16 × 48-byte `PlayerView`, then the 240-byte `ModeView`) at offset 0, then
+  `n_calls` × `CallRecord` (48 bytes each, so the calls start at offset 1040). Write up to `max_commands` × `Command` (48 bytes each) at offset 32768. All records are little-endian `repr(C)`;
   layouts are in [`mod_api/src/lib.rs`](mod_api/src/lib.rs). `n_players` says how many player slots are filled.
-* **ABI 1 modules keep working.** A module whose `ss_api_version` returns `1` gets the old 224-byte view (header + the first 4 players,
-  `n_players` at most 4) with its calls at offset 224, exactly as before. Rebuild against the current `ss_mod_api` to see players 5 to 16.
+* **ABI 1 and 2 modules keep working.** A module whose `ss_api_version` returns `2` gets the 800-byte view (no mode view; calls at
+  offset 800); one that returns `1` gets the old 224-byte view (header + the first 4 players, `n_players` at most 4) with its calls at
+  offset 224, exactly as before. Rebuild against the current `ss_mod_api` to see the mode view (a director needs ABI 3).
 * **Names** are compared as `name_hash` = FNV-1a 32-bit of the UTF-8 string (`0` maps to `1`).
 
 ### Sandbox and determinism
@@ -301,10 +307,82 @@ Scripts run inside the deterministic simulation (rollback netcode will re-run th
 Tested: the neon_pack match produces identical checksums with 1 and 4 sim threads, a WAT module that loops forever is stopped by fuel,
 and modules importing anything else are rejected.
 
+## Game modes (`modes/*.ron`)
+
+A mode file picks a built-in **base** (the rule component it runs on), changes any rules, and can name a **director** script that adds
+rules of its own. The mode then appears in the mode selector (Local and Online), in `--mode modid:name`, and in lobbies.
+
+```ron
+// mods/gold_rush/modes/gold_rush.ron
+(
+    id: "gold_rush:gold_rush",          // "modid:name"
+    name: "Gold Rush",                  // shown in menus and the HUD (28 chars max)
+    blurb: "Hold the gold vein alone to mine it. Kills steal gold. 100 wins",
+    base: Classic,                      // Classic, Teams, Hill, Potato, Survival or LastStand
+    rules: (                            // any Ruleset field; the rest keep the base mode's preset
+        rounds_to_win: 3,
+        round_time_secs: 150,
+        respawn_secs: 3,
+        // nested components too, e.g. hill: (zone_radius_dm: 60, capture_secs_to_win: 45)
+    ),
+    script: "gold_rush:director",       // optional; the mod's scripts/*.wasm receives the calls
+    tick_every: 6,                      // director tick call every N ticks (1..=120; 6 = 20 per second)
+    param: 100.0,                       // passed to every director call (here: gold to win)
+    free_respawn: true,                 // respawn after respawn_secs in free-for-all too
+    points_label: "GOLD",               // HUD: show the per-side points under this label
+    hud: [("VEIN MOVES", 0)],           // HUD: up to 4 (label, variable) lines
+)
+```
+
+Unknown fields and misspelled rule names are load errors (the mod is switched off and the problem is listed), so a typo can't silently
+fall back to a default. The rule names are the `Ruleset` fields in [`engine/sim/src/ruleset.rs`](engine/sim/src/ruleset.rs); the host can
+still edit every rule in the menus, and "reset to preset" goes back to the mode file's rules. A mode file is part of the mod-set hash,
+so lobbies refuse a client whose copy differs.
+
+### The director
+
+Without a script a mod mode is a named preset. With one, the engine calls the mod's module with these extra `CallRecord`s (`actor` is
+`ARENA`, `script` is the director's name hash, `param` is the mode's `param`):
+
+| event | when | fields |
+|---|---|---|
+| `MODE_ROUND_START` | a round started | |
+| `MODE_TICK` | every `tick_every` ticks of a fighting round | |
+| `MODE_KILL` | a player died | `target` victim, `value` killer index (-1 = nobody) |
+| `MODE_TIMEOUT` | the round timer ran out | `END_ROUND` now, or the base mode's timeout rule applies |
+
+Commands returned for these calls act as the **arena**: they may target any player (`SPAWN`, `DAMAGE`, `HEAL`, `STATUS`, `EXPLODE`,
+`IMPULSE` all work; damage from the arena has no attacker), and only they may use the mode commands:
+
+| op | effect | fields |
+|---|---|---|
+| `SET_VAR` | variable `count` (0..16) = `f[0]`; kept across rounds | `count`, `f[0]` |
+| `ADD_POINTS` | points of side `player` += `f[0]`; reset each round | `player` (team id with teams, else player index) |
+| `END_ROUND` | end the round now | `count` 0 = player `player` wins, 1 = team `player`, 2 = draw |
+| `SET_ZONE` | an objective circle (bots head for it, the HUD draws it) | `pos`, `f[0]` radius (0 hides it) |
+| `RESPAWN` | bring dead player `player` back at their spawn | `player` |
+| `GIVE_CARD` | give a card | `player`, `effect` = `name_hash("modid:card")` |
+| `MARK` | crown a player on the HUD (`count` 1) or clear it (0) | `player`, `count` |
+
+The director reads everything it needs from the world view: players (now with `team`) and the **mode view**: the zone and who stands in it
+(`zone_owner`, `in_zone`), the map's objective `spots`, its `vars`, the per-side `points`, `marks`, the round and tick, and how many lobby
+players there are. Scripts stay stateless, so anything that must last goes into `SET_VAR` / `ADD_POINTS`: those live in the sim, are
+snapshotted for rollback and checksummed, which is what keeps mod modes safe online.
+
+The base mode's own rules keep working alongside the director: last player (or team) standing still ends a round, and Hill capture,
+Potato bombs, Survival waves and the Last Stand boss all run if the base has them. An `END_ROUND` wins over all of them.
+
+[`mods/examples/gold_rush/script/src/lib.rs`](mods/examples/gold_rush/script/src/lib.rs) is the whole Gold Rush rule set in about 150
+lines: a gold vein (`SET_ZONE`) that jumps between objective spots every 12 s (a timer in `SET_VAR`), gold for the side alone in it
+(`ADD_POINTS`), a quarter of the victim's gold stolen on a kill, a crown on the leader (`MARK`), and `END_ROUND` at 100 gold or, on
+timeout, for the richest side. Tested end to end (`engine/script/tests/gold_rush.rs`): bots play it to a round result, it is identical
+on 1 and 4 threads, and it survives rollback re-simulation.
+
 ## API versioning
 
-* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.2.0`). 1.1 widened the world view to 16 players;
-  1.2 added card `category`/`tags` and the `Recoil` action.
+* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.3.0`). 1.1 widened the world view to 16 players;
+  1.2 added card `category`/`tags` and the `Recoil` action; 1.3 added game modes (`modes/*.ron`, directors, binary ABI 3). A mod
+  with a mode file should ask for `api = "^1.3"`.
 * Additive changes (new commands, new card actions, new optional fields) bump the minor version. Old mods keep working.
 * Record layout or export changes bump `ss_api_version`. If the host still serves the old layout to old modules (as for ABI 1 → 2, the
   16-player world view) it is a minor API bump; otherwise a major one.
@@ -329,5 +407,5 @@ list the host's Workshop ids, so a joiner who is missing them downloads them aut
 
 ## What isn't moddable yet
 
-Sounds, sprites/textures, game modes, UI panels and new player abilities beyond composing the existing primitives. Maps aren't
+Sounds, sprites/textures, UI panels (a mode's HUD is the built-in status lines it configures) and new player abilities beyond composing the existing primitives. Maps aren't
 hot-reloaded. Shaders are limited to bullet styles (no post-processing passes).

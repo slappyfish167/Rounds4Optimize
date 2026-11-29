@@ -11,6 +11,7 @@ use ss_core::rng::Pcg32;
 use crate::player::{PlayerInput, button};
 use crate::world::{RoundPhase, World};
 
+#[derive(Clone, Copy, Debug)]
 pub struct Bot {
     rng: Pcg32,
     strafe: i8,
@@ -96,10 +97,35 @@ impl Bot {
         } else {
             self.strafe
         };
+        // Objectives (only when a mode is in play, so Classic / Teams bots are unchanged).
+        let mut climb = d.y > 2.0;
+        if world.mode_active() {
+            if let Some(f) = world.bomb_fuse(me) {
+                // Carrying the bomb: close in and keep shooting to pass it on.
+                input.move_x = if dist > 3.0 { d.x.signum() as i8 } else { self.strafe };
+                if dist < 20.0 || f < 4.0 {
+                    self.fire_hold = self.fire_hold.max(4);
+                }
+            } else if let Some(c) = (0..world.players.len())
+                .filter(|&i| i != me && world.players[i].alive && world.bomb_fuse(i).is_some())
+                .min_by(|&a, &b| world.players[a].pos.distance_squared(p.pos).total_cmp(&world.players[b].pos.distance_squared(p.pos)))
+                .filter(|&c| world.players[c].pos.distance_squared(p.pos) < 9.0 * 9.0)
+            {
+                // Keep away from a nearby carrier.
+                input.move_x = world.away_from(me, world.players[c].pos).x.signum() as i8;
+            } else if let Some(z) = world.objective_for(me) {
+                let dz = z - p.pos;
+                let r = world.mode.zone.radius.max(1.0);
+                if dz.length_squared() > (r * 0.6) * (r * 0.6) {
+                    input.move_x = if dz.x.abs() > 0.4 { dz.x.signum() as i8 } else { self.strafe };
+                    climb = dz.y > 1.5;
+                }
+            }
+        }
         if p.wall != 0 && p.wall == input.move_x {
             input.buttons |= button::JUMP;
         }
-        if p.grounded && (d.y > 2.0 || self.rng.next_f32() < 0.015) {
+        if p.grounded && (climb || self.rng.next_f32() < 0.015) {
             input.buttons |= button::JUMP;
         }
         if !p.grounded && p.vel.y > 0.0 {

@@ -26,8 +26,11 @@ use crate::projectile::{
     Field, FieldKind, MAX_SPEED, MAX_TARGETS, ProjectileArchetype, ProjectilePool, StepWorld, Target, flag, meta_arch, meta_depth,
     meta_owner, pack_meta,
 };
-use crate::ruleset::{DraftStyle, LawMode, MAX_TEAMS, Ruleset, StartAbility, TimeoutRule};
+use crate::ruleset::{DraftStyle, LawMode, MAX_TEAMS, Mode, Ruleset, StartAbility, TimeoutRule};
 use crate::spatial::SpatialHash;
+
+mod modes;
+pub use modes::{ARENA_ACTOR, CONTESTED, MAX_HORDE, MODE_VARS, ModModeDef, ModeState, NO_SIDE, WAVE_DELAY, WAVE_DELAY_TICKS, Zone};
 
 /// Hard limits. Data-driven later (budgets.ron), see ARCHITECTURE.md §3.
 #[derive(Clone, Debug)]
@@ -210,6 +213,9 @@ pub struct SimConfig {
     /// Cards / categories the host switched off for this match (fixed for the
     /// whole match; resolved against `cards` at world build).
     pub card_filter: crate::card_filter::CardFilter,
+    /// The mod mode `ruleset.mod_mode` names (from the mod set). Ignored unless its
+    /// key matches; without it the ruleset's base mode plays.
+    pub mod_mode: Option<ModModeDef>,
 }
 
 impl Default for SimConfig {
@@ -223,6 +229,7 @@ impl Default for SimConfig {
             map: Map::foundry(),
             ruleset: Ruleset::default(),
             card_filter: Default::default(),
+            mod_mode: None,
         }
     }
 }
@@ -354,6 +361,14 @@ pub struct World {
     pub ruleset: Ruleset,
     /// Rounds won per team (Teams; members' `score` mirrors it).
     pub team_scores: [u32; MAX_TEAMS],
+    /// Lobby players; `players[humans..]` are sim-driven bots (Survival horde).
+    pub humans: u8,
+    /// Runtime state of the mode's rule component (rollback-safe).
+    pub mode: ModeState,
+    /// The active mod mode, if any (constant per match).
+    pub mod_mode: Option<ModModeDef>,
+    /// Brains of the sim-driven bots (indexed like `players`; only NPC slots are used).
+    npc_bots: Vec<crate::bot::Bot>,
     pub deployables: Vec<Deployable>,
     pub fields: Vec<Field>,
     pub fuses: Vec<Fuse>,
@@ -388,7 +403,15 @@ impl World {
         let mut cards = cfg.cards;
         cards.set_filter(cfg.card_filter);
         let mut rng = Pcg32::new(cfg.seed, 1);
-        let np = (cfg.players as usize).clamp(1, MAX_PLAYERS);
+        let mut ruleset = cfg.ruleset.validated();
+        let mod_mode = cfg.mod_mode.filter(|d| ruleset.mod_mode != 0 && d.key == ruleset.mod_mode);
+        if mod_mode.is_none() {
+            ruleset.mod_mode = 0;
+        }
+        let humans = (cfg.players as usize).clamp(1, MAX_PLAYERS);
+        // Survival: the horde takes the free slots after the lobby's players.
+        let horde = if ruleset.mode == Mode::Survival { (MAX_PLAYERS - humans).min(MAX_HORDE) } else { 0 };
+        let np = humans + horde;
         let players = (0..np).map(|i| Player::new(i as u8, map.spawns[i])).collect::<Vec<_>>();
         let mut archetypes = Vec::with_capacity(MAX_ARCHETYPES);
         archetypes.extend([ProjectileArchetype::basic(), ProjectileArchetype::chaos(), ProjectileArchetype::turret()]);
@@ -427,8 +450,12 @@ impl World {
             disabled: vec![None; np],
             law: None,
             law_rounds_left: 0,
-            ruleset: cfg.ruleset.validated(),
+            ruleset,
             team_scores: [0; MAX_TEAMS],
+            humans: humans as u8,
+            mode: ModeState::default(),
+            mod_mode,
+            npc_bots: (0..np).map(|i| crate::bot::Bot::new(cfg.seed ^ (i as u64) << 32)).collect(),
             deployables: Vec::with_capacity(MAX_DEPLOYABLES),
             fields: Vec::with_capacity(MAX_FIELDS),
             fuses: Vec::with_capacity(MAX_FUSES),
@@ -451,6 +478,7 @@ impl World {
         for i in 0..np {
             w.players[i].team = w.ruleset.team_of_slot(i, np);
         }
+        w.mode_round_start();
         for i in 0..np {
             let l = w.compile_loadout(i);
             w.loadouts.push(l);
@@ -466,6 +494,7 @@ impl World {
             w.spawn_props();
             w.rebuild_prop_rects();
         }
+        w.mode_after_spawn();
         w.touch_loadouts();
         w
     }
@@ -581,11 +610,16 @@ impl World {
         if self.players.len() < 2 {
             return None;
         }
+        if let Some(decided) = self.mode_round_winner() {
+            return decided;
+        }
         let teams = self.ruleset.teams();
         let side = |p: &Player| if teams { p.team } else { p.index } as u32 & 31;
         let mut standing = 0u32;
         let mut last = None;
-        for p in self.players.iter().filter(|p| p.alive) {
+        // Standing: alive, or respawning without needing a teammate (King of the Hill,
+        // mod modes with free respawns). Classic / Teams: alive only.
+        for p in self.players.iter().filter(|p| self.standing(p.index as usize)) {
             standing |= 1 << side(p);
             last = Some(p);
         }
@@ -633,7 +667,8 @@ impl World {
             }
             let (left, team) = ((p.respawn_timer - DT).max(0.0), p.team);
             self.players[i].respawn_timer = left;
-            if left > 0.0 || !self.players.iter().any(|q| q.alive && q.team == team) {
+            let needs_mate = self.respawn_needs_teammate(i);
+            if left > 0.0 || (needs_mate && !self.players.iter().any(|q| q.alive && q.team == team)) {
                 continue;
             }
             let spawn = self.map.spawns[self.players[i].index as usize];
@@ -706,7 +741,17 @@ impl World {
             let fighting = matches!(self.phase, RoundPhase::Fighting);
             if fighting {
                 self.update_respawns();
+                self.mode_tick();
             }
+            // Sim-driven bots (Survival horde) think from the same pre-move state.
+            let mut all = [PlayerInput::default(); MAX_PLAYERS];
+            let npcs = fighting && self.players.len() > self.humans as usize;
+            if npcs {
+                let n = inputs.len().min(self.humans as usize);
+                all[..n].copy_from_slice(&inputs[..n]);
+                self.npc_inputs(&mut all);
+            }
+            let inputs: &[PlayerInput] = if npcs { &all[..self.players.len()] } else { inputs };
             let gravity = self.effective_gravity();
             for i in 0..self.players.len() {
                 let input = if fighting { inputs.get(i).copied().unwrap_or_default() } else { PlayerInput::default() };
@@ -1321,6 +1366,7 @@ impl World {
         }
         let tick = self.tick;
         let invulnerable = self.invulnerable();
+        let mode_taken = self.mode_damage_taken(pi);
         let p = &mut self.players[pi];
         if !p.alive || (p.intangible > 0.0 && kind != Dmg::Hazard) || dmg <= 0.0 {
             return;
@@ -1355,7 +1401,9 @@ impl World {
             return;
         }
         let l = &self.loadouts[pi];
-        let dmg = (dmg * l.damage_taken).min(l.damage_cap * p.max_hp);
+        // Skipped at 1.0 so damage outside Hot Potato is bit-identical to before modes.
+        let taken = if mode_taken != 1.0 { l.damage_taken * mode_taken } else { l.damage_taken };
+        let dmg = (dmg * taken).min(l.damage_cap * p.max_hp);
         p.vel += knock;
         if by != NO_PLAYER && by as usize != pi {
             p.last_hit_by = by;
@@ -1388,6 +1436,9 @@ impl World {
         if lethal {
             self.lethal(pi, by, depth, knock, dmg);
         }
+        if matches!(kind, Dmg::Bullet { .. }) {
+            self.mode_on_bullet_hit(pi, by);
+        }
     }
 
     fn lethal(&mut self, pi: usize, by: u8, depth: u8, knock: Vec2, dmg: f32) {
@@ -1415,9 +1466,10 @@ impl World {
         p.hp = 0.0;
         p.alive = false;
         p.grapple = None;
-        if self.ruleset.respawn_secs > 0 && self.ruleset.teams() {
-            p.respawn_timer = self.ruleset.respawn_secs as f32;
+        if let Some(secs) = self.take_respawn(pi) {
+            self.players[pi].respawn_timer = secs;
         }
+        let p = &self.players[pi];
         let (pos, last_hit_by) = (p.pos, p.last_hit_by);
         // Only real opponents get credit (stress-scene bullets use owner ids past the
         // roster; friendly fire doesn't count as a kill).
@@ -1446,6 +1498,7 @@ impl World {
             dir: knock,
         });
         self.visuals.push(tick, VisualKind::Kill, pi as u8, pos, knock, dmg);
+        self.mode_on_death(pi, killer);
     }
 
     /// Area damage. Radius is soft-capped; enemy Nullify domes swallow it;
@@ -1714,9 +1767,10 @@ impl World {
                 alive: p.alive as u32,
                 score: p.score,
                 index: i as u32,
-                _pad: 0,
+                team: p.team as u32,
             };
         }
+        v.mode = self.mode_view();
         v
     }
 
@@ -1771,8 +1825,13 @@ impl World {
         if !finite {
             return;
         }
+        // Mode-director calls act as the arena: any player, and the mode ops.
+        let arena = self.script_batch.iter().any(|b| b.actor == ARENA_ACTOR);
+        if self.apply_mode_command(&c, arena) {
+            return;
+        }
         // The acting player must be one whose card fired in this batch.
-        let actor_ok = |p: u32, batch: &[crate::script::CallRecord]| batch.iter().any(|b| b.actor == p);
+        let actor_ok = |p: u32, batch: &[crate::script::CallRecord]| arena || batch.iter().any(|b| b.actor == p);
         let pos = Vec2::from_array(c.pos);
         let vel = Vec2::from_array(c.vel);
         let tick = self.tick;
@@ -1790,8 +1849,8 @@ impl World {
                 }
             }
             op::DAMAGE => {
-                let attacker = if actor_ok(c.count, &self.script_batch) { c.count as u8 } else { NO_PLAYER };
-                if (c.player as usize) < np && attacker != NO_PLAYER {
+                let attacker = if actor_ok(c.count, &self.script_batch) && (c.count as usize) < np { c.count as u8 } else { NO_PLAYER };
+                if (c.player as usize) < np && (attacker != NO_PLAYER || arena) {
                     self.damage_player(
                         c.player as usize,
                         c.f[0].clamp(0.0, 10_000.0),
@@ -1827,7 +1886,7 @@ impl World {
                             ss_mod_api::status::BURN => {
                                 q.burn_dps = q.burn_dps.max(c.f[0].clamp(0.0, 500.0));
                                 q.burn_timer = q.burn_timer.max(secs);
-                                q.burn_by = c.count as u8;
+                                q.burn_by = if (c.count as usize) < np { c.count as u8 } else { NO_PLAYER };
                             }
                             ss_mod_api::status::FREEZE => q.freeze_timer = q.freeze_timer.max(secs.min(3.0)),
                             _ => return,
@@ -1837,8 +1896,15 @@ impl World {
                 }
             }
             op::EXPLODE => {
-                if (c.player as usize) < np && actor_ok(c.player, &self.script_batch) {
-                    self.explode(c.player as u8, pos, c.f[0].clamp(0.0, 50.0), c.f[1].clamp(0.0, 10_000.0), c.f[2].clamp(0.0, 60.0), depth);
+                if ((c.player as usize) < np || arena) && actor_ok(c.player, &self.script_batch) {
+                    self.explode(
+                        c.player.min(NO_PLAYER as u32) as u8,
+                        pos,
+                        c.f[0].clamp(0.0, 50.0),
+                        c.f[1].clamp(0.0, 10_000.0),
+                        c.f[2].clamp(0.0, 60.0),
+                        depth,
+                    );
                     self.stats.script_commands += 1;
                 }
             }
@@ -2189,8 +2255,12 @@ impl World {
         scale(&mut law.bullet_speed, rs.bullet_speed_pct);
         scale(&mut law.reload_time, rs.reload_pct);
         scale(&mut law.cooldowns, rs.cooldown_pct);
+        // Mode multipliers (boss, horde, bomb carrier); 100 everywhere outside those modes.
+        scale(&mut law.max_hp, self.mode.hp_pct[i]);
+        scale(&mut law.move_speed, self.mode.speed_pct[i]);
         let mut l = Loadout::compile(&cards, &self.base_gun, &self.base_tuning, BASE_HP, &self.base_arch, &law);
         scale(&mut l.arch.damage, rs.damage_pct);
+        scale(&mut l.arch.damage, self.mode.dmg_pct[i]);
         l
     }
 
@@ -2271,6 +2341,7 @@ impl World {
                     self.phase = RoundPhase::Ending { timer_ticks: timer_ticks - 1, winner };
                     return;
                 }
+                self.mode_round_end();
                 match winner {
                     Winner::Player(w) => {
                         self.players[w as usize].score += 1;
@@ -2295,10 +2366,17 @@ impl World {
                     }
                 }
                 let target = self.ruleset.rounds_to_win as u32;
-                let won = match winner {
-                    Winner::Player(w) => self.players[w as usize].score >= target,
-                    Winner::Team(t) => self.team_scores[t as usize] >= target,
-                    Winner::Draw => false,
+                let (won, winner) = match self.mode_match_winner() {
+                    // Sides change between rounds (Last Stand): the match goes to a player.
+                    Some(m) => (m.is_some(), m.unwrap_or(winner)),
+                    None => (
+                        match winner {
+                            Winner::Player(w) => self.players[w as usize].score >= target,
+                            Winner::Team(t) => self.team_scores[t as usize] >= target,
+                            Winner::Draw => false,
+                        },
+                        winner,
+                    ),
                 };
                 if won {
                     let mine = |p: &Player| match winner {
@@ -2340,7 +2418,8 @@ impl World {
         let lowest = self.players.iter().map(|p| p.score).min().unwrap_or(0);
         let highest = self.players.iter().map(|p| p.score).max().unwrap_or(0);
         let mut queue = 0u32;
-        for p in &self.players {
+        // Sim-driven bots (Survival horde) never draft.
+        for p in &self.players[..self.humans as usize] {
             let lost = match winner {
                 Winner::Player(w) => p.index != w,
                 Winner::Team(t) => p.team != t,
@@ -2611,7 +2690,7 @@ impl World {
             self.phase = RoundPhase::Voting(vs);
             return;
         }
-        let np = self.players.len().min(vs.votes.len());
+        let np = (self.humans as usize).min(vs.votes.len());
         let no = vs.n_options.max(1) as usize;
         for i in 0..np {
             let input = inputs.get(i).copied().unwrap_or_default();
@@ -2673,6 +2752,7 @@ impl World {
         self.round += 1;
         self.round_ticks = 0;
         self.clear_arena();
+        self.mode_round_start();
         let spawns = self.map.spawns.clone();
         for i in 0..self.players.len() {
             self.recompile(i);
@@ -2685,6 +2765,7 @@ impl World {
         }
         self.rebuild_prop_rects();
         self.phase = RoundPhase::Fighting;
+        self.mode_after_spawn();
         for i in 0..self.players.len() {
             if self.loadouts[i].mask & On::RoundStart.bit() != 0 && self.deferred.len() < self.deferred.capacity() {
                 let p = &self.players[i];
@@ -2790,6 +2871,7 @@ impl World {
             }
         }
         h.u32s(&self.team_scores);
+        self.hash_mode(&mut h);
         // The rules (constant per match, so this mostly guards the initial-state check).
         let rules = self.ruleset.encode();
         for c in rules.chunks_exact(4) {
@@ -2888,6 +2970,8 @@ pub struct Snapshot {
     law_rounds_left: u8,
     ruleset: Ruleset,
     team_scores: [u32; MAX_TEAMS],
+    mode: ModeState,
+    npc_bots: Vec<crate::bot::Bot>,
     rng: Pcg32,
     players: Vec<Player>,
     career: Vec<Career>,
@@ -2914,6 +2998,8 @@ impl Snapshot {
             law_rounds_left: 0,
             ruleset: Ruleset::default(),
             team_scores: [0; MAX_TEAMS],
+            mode: ModeState::default(),
+            npc_bots: Vec::new(),
             rng: Pcg32::new(0, 0),
             players: Vec::new(),
             career: Vec::new(),
@@ -2962,6 +3048,8 @@ impl World {
         snap.law_rounds_left = self.law_rounds_left;
         snap.ruleset = self.ruleset;
         snap.team_scores = self.team_scores;
+        snap.mode = self.mode;
+        snap.npc_bots.clone_from(&self.npc_bots);
         snap.rng = self.rng;
         snap.players.truncate(self.players.len());
         for (i, p) in self.players.iter().enumerate() {
@@ -2996,6 +3084,8 @@ impl World {
         self.law_rounds_left = snap.law_rounds_left;
         self.ruleset = snap.ruleset;
         self.team_scores = snap.team_scores;
+        self.mode = snap.mode;
+        self.npc_bots.clone_from(&snap.npc_bots);
         self.rng = snap.rng;
         for (d, s) in self.players.iter_mut().zip(&snap.players) {
             d.copy_from(s);

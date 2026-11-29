@@ -31,7 +31,9 @@ use crate::wire::{Kind, Reader, Writer};
 /// 4: both of the above merged.
 /// 5: card categories and the host's card filter (in the Welcome packet and the state checksum),
 ///    stat order by card id, the `Recoil` action, 17 new cards.
-pub const SIM_VERSION: u32 = 5;
+/// 6: King of the Hill, Hot Potato, Survival, Last Stand and mod modes (mode state in the snapshot
+///    and checksum, `Ruleset::mod_mode`, the Survival horde slots). Classic / Teams are unchanged.
+pub const SIM_VERSION: u32 = 6;
 
 /// How an online match's packets travel. Each route has its own player cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

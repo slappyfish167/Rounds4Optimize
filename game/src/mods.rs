@@ -24,7 +24,25 @@ impl ModRuntime {
         let set = ss_mods::load(&roots, CardPool::builtin());
         let problems = set.errors.clone();
         let fingerprint = fingerprint(&roots);
-        Self { roots, set, problems, fingerprint, last_poll: Instant::now() }
+        let rt = Self { roots, set, problems, fingerprint, last_poll: Instant::now() };
+        rt.publish_modes();
+        rt
+    }
+
+    /// Tell the menus which mod modes exist.
+    fn publish_modes(&self) {
+        crate::frontend::set_mod_modes(
+            self.set
+                .modes
+                .iter()
+                .map(|m| crate::frontend::ModeEntry {
+                    key: m.def.key,
+                    name: m.def.name.clone(),
+                    blurb: m.def.blurb.clone(),
+                    rules: m.rules,
+                })
+                .collect(),
+        );
     }
 
     pub fn none() -> Self {
@@ -99,6 +117,7 @@ impl ModRuntime {
     pub fn reload(&mut self, world: &mut World, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.set = ss_mods::load(&self.roots, CardPool::builtin());
         self.problems = self.set.errors.clone();
+        self.publish_modes();
         world.replace_cards(self.set.cards.clone());
         world.script_host = self.script_host();
         self.apply_renderer(renderer, device, queue, world);

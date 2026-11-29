@@ -1,8 +1,9 @@
 //! The match ruleset: every host-editable rule in one flat, `Copy` struct.
 //!
 //! A *mode* is a named preset ([`Ruleset::preset`]) that fills in defaults and
-//! enables a rule component (teams today; zone, bomb, waves and boss later).
-//! "Custom" is just a preset the host edited. See `docs/GAMEMODES.md`.
+//! enables a rule component (teams, zone, bomb, waves, boss). "Custom" is just a
+//! preset the host edited. A mod mode (`mod_mode`) is a built-in base mode plus a
+//! mod's overrides and optional director script. See `docs/GAMEMODES.md`.
 //!
 //! The ruleset is part of the deterministic state: [`crate::World`] owns it, it
 //! is covered by `save`/`load` and `checksum()`, and the lobby ships it to every
@@ -70,9 +71,19 @@ impl Mode {
         }
     }
 
-    /// Modes the sim implements so far (the rest are design stubs).
+    /// Modes the sim implements (all of them since SIM_VERSION 6).
     pub fn implemented(self) -> bool {
-        matches!(self, Mode::Classic | Mode::Teams)
+        true
+    }
+
+    /// Team count is free (0 = free-for-all, or 2..=MAX_TEAMS).
+    pub fn teams_optional(self) -> bool {
+        matches!(self, Mode::Hill | Mode::Potato)
+    }
+
+    /// Exactly two sides set by the mode itself (humans vs horde, boss vs challengers).
+    pub fn fixed_sides(self) -> bool {
+        matches!(self, Mode::Survival | Mode::LastStand)
     }
 
     pub fn blurb(self) -> &'static str {
@@ -182,16 +193,19 @@ impl LawMode {
     }
 }
 
-/// King of the Hill rules (design stub: not simulated yet).
+/// King of the Hill rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HillRules {
     /// Zone radius in tenths of a metre.
     pub zone_radius_dm: u16,
+    /// Seconds a side must hold the zone (alone) to win the round.
     pub capture_secs_to_win: u16,
+    /// The zone moves to the next spot after this many seconds (0 = never).
     pub zone_move_secs: u16,
-    /// 0 = a contested zone scores for nobody.
+    /// 0 = a contested zone scores for nobody; 1 = the side with more players in it scores.
     pub contested_rule: u8,
+    /// Progress drains (for every side) while nobody holds the zone.
     pub decay_when_empty: bool,
 }
 
@@ -201,13 +215,15 @@ impl Default for HillRules {
     }
 }
 
-/// Hot Potato rules (design stub).
+/// Hot Potato rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PotatoRules {
+    /// Fuse length of a fresh bomb, in seconds.
     pub fuse_secs: u8,
+    /// Each pass resets the fuse to a length this much shorter (percent; 3 s minimum).
     pub fuse_shrink_on_pass_pct: u8,
-    /// 0 = one per 4 players.
+    /// Bombs in play (0 = one per 4 players).
     pub bombs: u8,
     pub carrier_speed_pct: u16,
     pub carrier_damage_taken_pct: u16,
@@ -219,23 +235,32 @@ impl Default for PotatoRules {
     }
 }
 
-/// Survival rules (design stub).
+/// Survival rules (all humans on one team against a horde of sim-driven bots).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SurvivalRules {
+    /// Waves to clear to win the round.
     pub waves: u8,
+    /// Horde bots in wave 1 (plus one per two humans).
     pub bots_first_wave: u8,
+    /// Extra bots per later wave.
     pub bots_per_wave: u8,
+    /// Horde max HP compounds by this much per wave (110 = +10% per wave).
     pub wave_hp_scale_pct: u16,
+    /// Horde bots get a random card every N waves (0 = never).
     pub wave_card_every: u8,
-    /// 0 = no boss.
+    /// Every Nth wave has a boss (0 = no boss).
     pub boss_every: u8,
+    /// Shared human respawns per round.
     pub lives: u8,
+    /// 0..=3: horde damage 50 / 75 / 100 / 130 %.
     pub bot_difficulty: u8,
 }
 
 impl Default for SurvivalRules {
     fn default() -> Self {
+        // These defaults are part of every ruleset's encoding (and so of every world's
+        // checksum): the tuned Survival values live in `Ruleset::preset(Mode::Survival)`.
         Self {
             waves: 5,
             bots_first_wave: 2,
@@ -249,17 +274,21 @@ impl Default for SurvivalRules {
     }
 }
 
-/// Last Stand rules (design stub).
+/// Last Stand rules (one boss against everyone else).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LastStandRules {
+    /// Boss max HP at 3 challengers (scales with the challenger count, at least 100%).
     pub boss_hp_pct: u16,
     pub boss_damage_pct: u16,
+    /// Random cards the boss holds for the round (taken back after it).
     pub boss_free_cards: u8,
-    /// 0 = rotate, 1 = random, 2 = host.
+    /// 0 = rotate through the players, 1 = random, 2 = player 1 is always the boss.
     pub boss_rotation: u8,
-    /// 0 = survive the round timer, 1 = kill time.
+    /// 0 = the boss wins by surviving the round timer, 1 = the boss must kill everyone
+    /// (the challengers win when time runs out).
     pub boss_win: u8,
+    /// Challengers respawn while the boss lives (0 = off).
     pub challengers_respawn_secs: u8,
 }
 
@@ -332,6 +361,20 @@ pub struct Ruleset {
     pub potato: PotatoRules,
     pub survival: SurvivalRules,
     pub last_stand: LastStandRules,
+    /// Mod-defined mode on top of `mode` (24-bit `name_hash` of its id; 0 = none).
+    /// The mode's definition comes from the mod set, which peers must share.
+    pub mod_mode: u32,
+}
+
+/// Mask for [`Ruleset::mod_mode`] (it is encoded in 3 bytes).
+pub const MOD_MODE_MASK: u32 = 0x00FF_FFFF;
+
+/// The `Ruleset::mod_mode` key for a mod mode id (`"modid:name"`); never 0.
+pub fn mod_mode_key(id: &str) -> u32 {
+    match ss_mod_api::name_hash(id) & MOD_MODE_MASK {
+        0 => 1,
+        k => k,
+    }
 }
 
 impl Default for Ruleset {
@@ -374,9 +417,59 @@ impl Default for Ruleset {
             potato: PotatoRules::default(),
             survival: SurvivalRules::default(),
             last_stand: LastStandRules::default(),
+            mod_mode: 0,
         }
     }
 }
+
+/// Generates an all-`Option` overrides struct for a rules struct: mod modes
+/// (`modes/*.ron`) set only the fields they care about, on top of the base
+/// mode's preset. Unknown keys are an error, so typos are reported at load.
+macro_rules! overrides {
+    ($(#[$m:meta])* $name:ident for $target:ty { $($f:ident: $t:ty),* $(,)? } $(nested { $($n:ident: $nt:ty),* $(,)? })?) => {
+        $(#[$m])*
+        #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+        #[serde(deny_unknown_fields, default)]
+        pub struct $name {
+            $(pub $f: Option<$t>,)*
+            $($(pub $n: Option<$nt>,)*)?
+        }
+        impl $name {
+            /// Write every field that is set into `r`.
+            pub fn apply(&self, r: &mut $target) {
+                $(if let Some(v) = &self.$f { r.$f = v.clone(); })*
+                $($(if let Some(v) = &self.$n { v.apply(&mut r.$n); })*)?
+            }
+        }
+    };
+}
+
+overrides!(HillOverrides for HillRules {
+    zone_radius_dm: u16, capture_secs_to_win: u16, zone_move_secs: u16, contested_rule: u8, decay_when_empty: bool,
+});
+overrides!(PotatoOverrides for PotatoRules {
+    fuse_secs: u8, fuse_shrink_on_pass_pct: u8, bombs: u8, carrier_speed_pct: u16, carrier_damage_taken_pct: u16,
+});
+overrides!(SurvivalOverrides for SurvivalRules {
+    waves: u8, bots_first_wave: u8, bots_per_wave: u8, wave_hp_scale_pct: u16, wave_card_every: u8, boss_every: u8,
+    lives: u8, bot_difficulty: u8,
+});
+overrides!(LastStandOverrides for LastStandRules {
+    boss_hp_pct: u16, boss_damage_pct: u16, boss_free_cards: u8, boss_rotation: u8, boss_win: u8, challengers_respawn_secs: u8,
+});
+overrides!(
+    /// Rule overrides of a mod mode (every [`Ruleset`] field except `mode` and `mod_mode`).
+    RuleOverrides for Ruleset {
+        rounds_to_win: u8, round_time_secs: u16, timeout_rule: TimeoutRule, ending_ticks: u16, team_count: u8,
+        team_assign: TeamAssign, slot_teams: [u8; RULESET_SLOTS], friendly_fire_bullets: bool, friendly_fire_explosions: bool,
+        respawn_secs: u8, max_hp_pct: u16, damage_pct: u16, move_speed_pct: u16, bullet_speed_pct: u16, gravity_pct: u16,
+        reload_pct: u16, cooldown_pct: u16, starting_cards: u8, starting_ability: StartAbility, draft_style: DraftStyle,
+        offers: u8, pick_time_secs: u8, rarity_bias_pct: u16, card_cap: u8, underdog_gap: u8, underdog_extra_offers: u8,
+        underdog_hp_pct: u16, leader_hp_pct: u16, law_mode: LawMode, law_interval_rounds: u8, law_duration_rounds: u8,
+        allowed_laws: u8,
+    }
+    nested { hill: HillOverrides, potato: PotatoOverrides, survival: SurvivalOverrides, last_stand: LastStandOverrides }
+);
 
 /// Why a received ruleset was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,16 +512,38 @@ pub mod limits {
 }
 
 impl Ruleset {
-    /// The defaults for a mode. Unimplemented modes fall back to Classic.
+    /// The defaults for a mode.
     pub fn preset(mode: Mode) -> Self {
-        let mut r = Self::default();
+        let mut r = Self { mode, ..Self::default() };
         match mode {
+            Mode::Classic => {}
             Mode::Teams => {
-                r.mode = Mode::Teams;
                 r.team_count = 2;
                 r.draft_style = DraftStyle::TeamPick;
             }
-            Mode::Classic | Mode::Hill | Mode::Potato | Mode::Survival | Mode::LastStand => {}
+            Mode::Hill => {
+                // Respawns keep the zone contested; the round ends on capture (or the timer).
+                r.rounds_to_win = 3;
+                r.respawn_secs = 3;
+                r.round_time_secs = 120;
+            }
+            Mode::Potato => {
+                // Bullets mostly pass the bomb around; the fuse decides rounds.
+                r.damage_pct = 35;
+            }
+            Mode::Survival => {
+                r.team_count = 2;
+                r.rounds_to_win = 3;
+                r.respawn_secs = 4;
+                r.draft_style = DraftStyle::EveryonePicks;
+                r.friendly_fire_explosions = false;
+                r.survival = SurvivalRules { bots_first_wave: 1, wave_card_every: 2, boss_every: 5, lives: 4, ..SurvivalRules::default() };
+            }
+            Mode::LastStand => {
+                r.team_count = 2;
+                r.round_time_secs = 90;
+                r.timeout_rule = TimeoutRule::Draw;
+            }
         }
         r
     }
@@ -455,6 +570,8 @@ impl Ruleset {
         c16(&mut self.ending_ticks, ENDING_TICKS);
         match self.mode {
             Mode::Classic => self.team_count = 0,
+            m if m.fixed_sides() => self.team_count = 2,
+            m if m.teams_optional() && self.team_count < TEAMS.0 => self.team_count = 0,
             _ => c8(&mut self.team_count, TEAMS),
         }
         for t in &mut self.slot_teams {
@@ -484,15 +601,22 @@ impl Ruleset {
         c8(&mut self.law_interval_rounds, LAW_ROUNDS);
         c8(&mut self.law_duration_rounds, LAW_ROUNDS);
         self.allowed_laws &= ALL_LAWS;
-        // Stub components: keep them in a sane range so their encoding stays stable.
+        self.mod_mode &= MOD_MODE_MASK;
+        // Mode components (validated whatever the mode, so the encoding stays stable).
         self.hill.zone_radius_dm = self.hill.zone_radius_dm.clamp(10, 200);
         self.hill.capture_secs_to_win = self.hill.capture_secs_to_win.clamp(5, 600);
         self.hill.zone_move_secs = self.hill.zone_move_secs.min(600);
+        self.hill.contested_rule = self.hill.contested_rule.min(1);
         self.potato.fuse_secs = self.potato.fuse_secs.clamp(3, 120);
         self.potato.fuse_shrink_on_pass_pct = self.potato.fuse_shrink_on_pass_pct.min(90);
         self.potato.carrier_speed_pct = self.potato.carrier_speed_pct.clamp(25, 400);
         self.potato.carrier_damage_taken_pct = self.potato.carrier_damage_taken_pct.clamp(25, 400);
+        self.potato.bombs = self.potato.bombs.min(8);
         self.survival.waves = self.survival.waves.clamp(1, 50);
+        self.survival.bots_first_wave = self.survival.bots_first_wave.clamp(1, 15);
+        self.survival.bots_per_wave = self.survival.bots_per_wave.min(15);
+        self.survival.boss_every = self.survival.boss_every.min(50);
+        self.survival.lives = self.survival.lives.min(50);
         self.survival.wave_hp_scale_pct = self.survival.wave_hp_scale_pct.clamp(50, 400);
         self.survival.bot_difficulty = self.survival.bot_difficulty.min(3);
         self.last_stand.boss_hp_pct = self.last_stand.boss_hp_pct.clamp(50, 2000);
@@ -592,6 +716,10 @@ impl Ruleset {
         for b in [l.boss_free_cards, l.boss_rotation, l.boss_win, l.challengers_respawn_secs] {
             w.u8(b);
         }
+        // The last 3 bytes (zero when no mod mode, so older layouts encode identically).
+        for b in &self.mod_mode.to_le_bytes()[..3] {
+            w.u8(*b);
+        }
         debug_assert!(w.n <= RULESET_BYTES);
         w.b
     }
@@ -675,6 +803,7 @@ impl Ruleset {
         l.boss_rotation = r.u8();
         l.boss_win = r.u8();
         l.challengers_respawn_secs = r.u8();
+        o.mod_mode = u32::from_le_bytes([r.u8(), r.u8(), r.u8(), 0]);
         o.validate();
         Ok(o)
     }
@@ -777,11 +906,41 @@ mod tests {
         assert_eq!(r.gravity_pct, limits::TUNING_PCT.1);
         let again = r.validated();
         assert_eq!(again, r);
-        // Classic never has teams; unimplemented modes fall back to Classic.
+        // Classic never has teams; Hill / Potato may be free-for-all; Survival and Last
+        // Stand always have exactly two sides.
         assert_eq!(Ruleset { team_count: 3, ..Default::default() }.validated().team_count, 0);
-        assert_eq!(Ruleset { mode: Mode::Hill, ..Default::default() }.validated().mode, Mode::Classic);
+        assert_eq!(Ruleset { mode: Mode::Hill, team_count: 1, ..Default::default() }.validated().team_count, 0);
+        assert_eq!(Ruleset { mode: Mode::Potato, team_count: 3, ..Default::default() }.validated().team_count, 3);
+        assert_eq!(Ruleset { mode: Mode::Survival, team_count: 5, ..Default::default() }.validated().team_count, 2);
+        assert_eq!(Ruleset { mode: Mode::LastStand, team_count: 0, ..Default::default() }.validated().team_count, 2);
         // Teams always has at least two.
         assert_eq!(Ruleset { mode: Mode::Teams, team_count: 0, ..Default::default() }.validated().team_count, 2);
+    }
+
+    #[test]
+    fn mod_mode_uses_the_spare_bytes_and_round_trips() {
+        let plain = Ruleset::default().encode();
+        assert_eq!(&plain[RULESET_BYTES - 3..], &[0, 0, 0], "no mod mode: the spare bytes stay zero");
+        let key = mod_mode_key("gold_rush:gold_rush");
+        assert!(key != 0 && key <= MOD_MODE_MASK);
+        let r = Ruleset { mod_mode: key, ..Ruleset::preset(Mode::Hill) }.validated();
+        assert_eq!(Ruleset::decode(&r.encode()), Ok(r));
+        assert_eq!(Ruleset { mod_mode: 0xFFFF_FFFF, ..Default::default() }.validated().mod_mode, MOD_MODE_MASK);
+    }
+
+    #[test]
+    fn overrides_apply_on_top_of_a_preset_and_reject_typos() {
+        let o: RuleOverrides =
+            ron::from_str("(round_time_secs: Some(90), law_mode: Some(Fixed(BulletTime)), hill: Some((zone_radius_dm: Some(55))))")
+                .unwrap();
+        let mut r = Ruleset::preset(Mode::Hill);
+        o.apply(&mut r);
+        assert_eq!(r.round_time_secs, 90);
+        assert_eq!(r.law_mode, LawMode::Fixed(Law::BulletTime));
+        assert_eq!(r.hill.zone_radius_dm, 55);
+        assert_eq!(r.hill.capture_secs_to_win, HillRules::default().capture_secs_to_win, "untouched fields keep the preset");
+        assert_eq!(r.respawn_secs, Ruleset::preset(Mode::Hill).respawn_secs);
+        assert!(ron::from_str::<RuleOverrides>("(round_tme_secs: Some(90))").is_err(), "typo rejected");
     }
 
     #[test]

@@ -368,7 +368,7 @@ impl Front {
                 }));
                 let map = ctx.maps.get(self.local.map).cloned().unwrap_or_else(|| "Foundry".into());
                 v.push(value(Id::Map, "MAP", map.to_uppercase()));
-                v.push(value(Id::Mode, "MODE", self.local.ruleset.mode.name().to_uppercase()));
+                v.push(value(Id::Mode, "MODE", mode_name(&self.local.ruleset)));
                 v.push(value(Id::Rounds, "FIRST TO", rule_text(Rule::Rounds, &self.local.ruleset)));
                 v.push(item(Id::Rules, "CUSTOM RULES"));
                 v.push(self.card_pool_item());
@@ -379,7 +379,7 @@ impl Front {
             Screen::Online => {
                 let mut v = vec![
                     value(Id::HostPlayers, "PLAYERS", self.host_players.to_string()),
-                    value(Id::HostMode, "HOST MODE", self.host_rules.mode.name().to_uppercase()),
+                    value(Id::HostMode, "HOST MODE", mode_name(&self.host_rules)),
                     item(Id::HostRules, "HOST RULES"),
                     self.card_pool_item(),
                     Item { text: true, ..value(Id::HostPort, "PORT", self.port_text.clone()) },
@@ -610,6 +610,11 @@ impl Front {
                 let leaving_settings = matches!(self.screen(), Some(Screen::Audio | Screen::Video | Screen::Access));
                 self.pop();
                 leaving_settings.then_some(Cmd::Save)
+            }
+            // Survival needs free slots for the horde.
+            Id::Start if self.local.ruleset.mode == Mode::Survival && self.local_players() > SURVIVAL_MAX_PLAYERS => {
+                self.sfx.push(SoundId::UiBack);
+                None
             }
             Id::Start => Some(Cmd::StartLocal),
             Id::Host => {
@@ -972,7 +977,12 @@ impl Front {
                         self.local_players(),
                         ctx.pads.len()
                     ),
-                    format!("{}: {}", r.mode.name().to_uppercase(), r.mode.blurb().to_uppercase()),
+                    format!("{}: {}", mode_name(r), mode_blurb(r)),
+                    if r.mode == Mode::Survival && self.local_players() > SURVIVAL_MAX_PLAYERS {
+                        format!("! SURVIVAL: UP TO {SURVIVAL_MAX_PLAYERS} PLAYERS (THE HORDE NEEDS THE OTHER SLOTS)")
+                    } else {
+                        String::new()
+                    },
                 ]
             }
             Screen::Online => {
@@ -1037,6 +1047,8 @@ impl Front {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RulesPage {
     Match,
+    /// The active mode's own settings (zone, bomb, waves, boss); hidden for Classic / Teams.
+    Mode,
     Teams,
     Draft,
     Handicap,
@@ -1045,12 +1057,13 @@ pub enum RulesPage {
 }
 
 impl RulesPage {
-    pub const ALL: [RulesPage; 6] =
-        [RulesPage::Match, RulesPage::Teams, RulesPage::Draft, RulesPage::Handicap, RulesPage::Laws, RulesPage::Tuning];
+    pub const ALL: [RulesPage; 7] =
+        [RulesPage::Match, RulesPage::Mode, RulesPage::Teams, RulesPage::Draft, RulesPage::Handicap, RulesPage::Laws, RulesPage::Tuning];
 
     fn title(self) -> &'static str {
         match self {
             RulesPage::Match => "MATCH",
+            RulesPage::Mode => "MODE SETTINGS",
             RulesPage::Teams => "PLAYERS & TEAMS",
             RulesPage::Draft => "DRAFT",
             RulesPage::Handicap => "HANDICAP",
@@ -1103,6 +1116,34 @@ pub enum Rule {
     Gravity,
     Reload,
     Cooldown,
+    // King of the Hill
+    ZoneRadius,
+    Capture,
+    ZoneMove,
+    Contested,
+    Decay,
+    // Hot Potato
+    Fuse,
+    FuseShrink,
+    Bombs,
+    CarrierSpeed,
+    CarrierDamage,
+    // Survival
+    Waves,
+    FirstWave,
+    PerWave,
+    WaveHp,
+    WaveCards,
+    BossEvery,
+    Lives,
+    Difficulty,
+    // Last Stand
+    BossHp,
+    BossDamage,
+    BossCards,
+    BossRotation,
+    BossWin,
+    ChallengerRespawn,
 }
 
 /// A named ruleset saved by the host (`rulesets.ron` next to `settings.ron`).
@@ -1121,6 +1162,65 @@ pub fn menu_modes() -> impl Iterator<Item = Mode> {
     Mode::ALL.iter().copied().filter(|m| m.implemented())
 }
 
+/// A mod-defined mode the menus can offer (from the loaded mod set).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModeEntry {
+    pub key: u32,
+    pub name: String,
+    pub blurb: String,
+    /// The rules a match of it starts from (base preset + the mod's overrides).
+    pub rules: Ruleset,
+}
+
+/// The loaded mod modes (set whenever mods load or reload). Process-wide, so the
+/// free functions that name modes (lobby summaries, info lines) can see them.
+static MOD_MODES: std::sync::RwLock<Vec<ModeEntry>> = std::sync::RwLock::new(Vec::new());
+
+pub fn set_mod_modes(v: Vec<ModeEntry>) {
+    *MOD_MODES.write().unwrap_or_else(|e| e.into_inner()) = v;
+}
+
+fn mod_mode_entry(key: u32) -> Option<ModeEntry> {
+    if key == 0 {
+        return None;
+    }
+    MOD_MODES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|m| m.key == key).cloned()
+}
+
+/// Every mode the selector cycles through: the built-ins, then the mod modes.
+fn mode_choices() -> Vec<(Mode, u32)> {
+    let mut v: Vec<(Mode, u32)> = menu_modes().map(|m| (m, 0)).collect();
+    v.extend(MOD_MODES.read().unwrap_or_else(|e| e.into_inner()).iter().map(|m| (m.rules.mode, m.key)));
+    v
+}
+
+/// The mode's display name (a mod mode's own name), upper case.
+pub fn mode_name(r: &Ruleset) -> String {
+    match mod_mode_entry(r.mod_mode) {
+        Some(m) => m.name.to_uppercase(),
+        None if r.mod_mode != 0 => format!("{} (MOD MODE MISSING)", r.mode.name().to_uppercase()),
+        None => r.mode.name().to_uppercase(),
+    }
+}
+
+pub fn mode_blurb(r: &Ruleset) -> String {
+    match mod_mode_entry(r.mod_mode) {
+        Some(m) => m.blurb.to_uppercase(),
+        None => r.mode.blurb().to_uppercase(),
+    }
+}
+
+/// The preset `r` resets to: the mod mode's rules, or the built-in mode's preset.
+pub fn preset_of(r: &Ruleset) -> Ruleset {
+    match mod_mode_entry(r.mod_mode) {
+        Some(m) => m.rules,
+        None => Ruleset::preset(r.mode),
+    }
+}
+
+/// Survival needs free slots for the horde.
+pub const SURVIVAL_MAX_PLAYERS: usize = MAX_PLAYERS - 4;
+
 /// Rules that keep achievements and stats meaningful (no global tuning or free cards).
 pub fn fair_rules(r: &Ruleset) -> bool {
     let d = Ruleset::default();
@@ -1132,6 +1232,24 @@ pub fn fair_rules(r: &Ruleset) -> bool {
 fn page_rules(page: RulesPage, r: &Ruleset, players: usize) -> Vec<Rule> {
     match page {
         RulesPage::Match => vec![Rule::Rounds, Rule::RoundTime, Rule::Timeout, Rule::Ending],
+        RulesPage::Mode => match r.mode {
+            Mode::Hill => vec![Rule::ZoneRadius, Rule::Capture, Rule::ZoneMove, Rule::Contested, Rule::Decay],
+            Mode::Potato => vec![Rule::Fuse, Rule::FuseShrink, Rule::Bombs, Rule::CarrierSpeed, Rule::CarrierDamage],
+            Mode::Survival => vec![
+                Rule::Waves,
+                Rule::FirstWave,
+                Rule::PerWave,
+                Rule::WaveHp,
+                Rule::WaveCards,
+                Rule::BossEvery,
+                Rule::Lives,
+                Rule::Difficulty,
+            ],
+            Mode::LastStand => {
+                vec![Rule::BossHp, Rule::BossDamage, Rule::BossCards, Rule::BossRotation, Rule::BossWin, Rule::ChallengerRespawn]
+            }
+            Mode::Classic | Mode::Teams => Vec::new(),
+        },
         RulesPage::Teams => {
             let mut v = vec![Rule::Teams, Rule::TeamAssign];
             if r.teams() && r.team_assign == TeamAssign::Host {
@@ -1162,7 +1280,7 @@ fn rule_label(rule: Rule) -> String {
         Rule::SlotTeam(k) => format!("PLAYER {} TEAM", k + 1),
         Rule::FfBullets => "FRIENDLY FIRE: BULLETS".into(),
         Rule::FfExplosions => "FRIENDLY FIRE: EXPLOSIONS".into(),
-        Rule::Respawn => "RESPAWN (WHILE A TEAMMATE LIVES)".into(),
+        Rule::Respawn => "RESPAWN DELAY".into(),
         Rule::StartCards => "STARTING CARDS".into(),
         Rule::StartAbility => "STARTING ABILITY".into(),
         Rule::Draft => "DRAFT STYLE".into(),
@@ -1186,6 +1304,30 @@ fn rule_label(rule: Rule) -> String {
         Rule::Gravity => "GRAVITY".into(),
         Rule::Reload => "RELOAD TIME".into(),
         Rule::Cooldown => "COOLDOWNS".into(),
+        Rule::ZoneRadius => "ZONE SIZE".into(),
+        Rule::Capture => "HOLD TIME TO WIN".into(),
+        Rule::ZoneMove => "ZONE MOVES EVERY".into(),
+        Rule::Contested => "CONTESTED ZONE".into(),
+        Rule::Decay => "EMPTY ZONE DRAINS".into(),
+        Rule::Fuse => "FUSE".into(),
+        Rule::FuseShrink => "SHORTER FUSE PER PASS".into(),
+        Rule::Bombs => "BOMBS".into(),
+        Rule::CarrierSpeed => "CARRIER SPEED".into(),
+        Rule::CarrierDamage => "CARRIER DAMAGE TAKEN".into(),
+        Rule::Waves => "WAVES PER ROUND".into(),
+        Rule::FirstWave => "BOTS IN WAVE 1".into(),
+        Rule::PerWave => "EXTRA BOTS PER WAVE".into(),
+        Rule::WaveHp => "HORDE HP PER WAVE".into(),
+        Rule::WaveCards => "HORDE CARD EVERY".into(),
+        Rule::BossEvery => "BOSS EVERY".into(),
+        Rule::Lives => "SHARED LIVES".into(),
+        Rule::Difficulty => "HORDE DAMAGE".into(),
+        Rule::BossHp => "BOSS HP (AT 3 CHALLENGERS)".into(),
+        Rule::BossDamage => "BOSS DAMAGE".into(),
+        Rule::BossCards => "BOSS FREE CARDS".into(),
+        Rule::BossRotation => "WHO IS THE BOSS".into(),
+        Rule::BossWin => "WHEN TIME RUNS OUT".into(),
+        Rule::ChallengerRespawn => "CHALLENGERS RESPAWN".into(),
     }
 }
 
@@ -1286,13 +1428,70 @@ fn rule_text(rule: Rule, r: &Ruleset) -> String {
         Rule::Gravity => pc(r.gravity_pct),
         Rule::Reload => pc(r.reload_pct),
         Rule::Cooldown => pc(r.cooldown_pct),
+        Rule::ZoneRadius => format!("{:.1} M", r.hill.zone_radius_dm as f32 / 10.0),
+        Rule::Capture => format!("{} S", r.hill.capture_secs_to_win),
+        Rule::ZoneMove => match r.hill.zone_move_secs {
+            0 => "NEVER".into(),
+            s => format!("{s} S"),
+        },
+        Rule::Contested => {
+            if r.hill.contested_rule == 1 {
+                "MOST PLAYERS SCORE".into()
+            } else {
+                "NOBODY SCORES".into()
+            }
+        }
+        Rule::Decay => on_off(r.hill.decay_when_empty),
+        Rule::Fuse => format!("{} S", r.potato.fuse_secs),
+        Rule::FuseShrink => pc(r.potato.fuse_shrink_on_pass_pct as u16),
+        Rule::Bombs => match r.potato.bombs {
+            0 => "1 PER 4 PLAYERS".into(),
+            n => n.to_string(),
+        },
+        Rule::CarrierSpeed => pc(r.potato.carrier_speed_pct),
+        Rule::CarrierDamage => pc(r.potato.carrier_damage_taken_pct),
+        Rule::Waves => r.survival.waves.to_string(),
+        Rule::FirstWave => format!("{} (+1 PER 2 PLAYERS)", r.survival.bots_first_wave),
+        Rule::PerWave => format!("+{}", r.survival.bots_per_wave),
+        Rule::WaveHp => format!("+{}%", r.survival.wave_hp_scale_pct.saturating_sub(100)),
+        Rule::WaveCards => match r.survival.wave_card_every {
+            0 => "NEVER".into(),
+            1 => "EVERY WAVE".into(),
+            n => format!("{n} WAVES"),
+        },
+        Rule::BossEvery => match r.survival.boss_every {
+            0 => "NO BOSS".into(),
+            1 => "EVERY WAVE".into(),
+            n => format!("{n} WAVES"),
+        },
+        Rule::Lives => r.survival.lives.to_string(),
+        Rule::Difficulty => ["50%", "75%", "100%", "130%"][r.survival.bot_difficulty.min(3) as usize].into(),
+        Rule::BossHp => pc(r.last_stand.boss_hp_pct),
+        Rule::BossDamage => pc(r.last_stand.boss_damage_pct),
+        Rule::BossCards => r.last_stand.boss_free_cards.to_string(),
+        Rule::BossRotation => ["EVERYONE IN TURN", "RANDOM", "ALWAYS PLAYER 1"][r.last_stand.boss_rotation.min(2) as usize].into(),
+        Rule::BossWin => {
+            if r.last_stand.boss_win == 0 {
+                "BOSS WINS".into()
+            } else {
+                "CHALLENGERS WIN".into()
+            }
+        }
+        Rule::ChallengerRespawn => match r.last_stand.challengers_respawn_secs {
+            0 => "OFF".into(),
+            s => format!("{s} S"),
+        },
     }
 }
 
 /// Rows that only matter under other settings are shown greyed out.
 fn rule_enabled(rule: Rule, r: &Ruleset) -> bool {
     match rule {
-        Rule::Teams | Rule::TeamAssign | Rule::SlotTeam(_) | Rule::FfBullets | Rule::FfExplosions | Rule::Respawn => r.teams(),
+        // Survival and Last Stand set the sides themselves.
+        Rule::Teams => !r.mode.fixed_sides() && r.mode != Mode::Classic,
+        Rule::TeamAssign | Rule::SlotTeam(_) => r.teams() && !r.mode.fixed_sides(),
+        Rule::FfBullets | Rule::FfExplosions => r.teams(),
+        Rule::Respawn => r.teams() || matches!(r.mode, Mode::Hill | Mode::Survival) || r.mod_mode != 0,
         Rule::Timeout => r.round_time_secs > 0,
         Rule::UnderdogExtra | Rule::UnderdogHp => r.underdog_gap > 0,
         Rule::FixedLaw => matches!(r.law_mode, LawMode::Fixed(_)),
@@ -1326,6 +1525,12 @@ fn rule_step(rule: Rule, r: &mut Ruleset, d: i32) -> bool {
         }
         Rule::Timeout => cycle(TimeoutRule::ALL, &mut r.timeout_rule, d),
         Rule::Ending => step_u16(&mut r.ending_ticks, d, 60, ENDING_TICKS),
+        Rule::Teams if r.mode.teams_optional() => {
+            // Free-for-all (0) or 2..=8 teams.
+            let seq: Vec<u8> = std::iter::once(0).chain(TEAMS.0..=TEAMS.1).collect();
+            let i = seq.iter().position(|&t| t == r.team_count).unwrap_or(0) as i32;
+            r.team_count = seq[(i + d).clamp(0, seq.len() as i32 - 1) as usize];
+        }
         Rule::Teams => step_u8(&mut r.team_count, d, 1, TEAMS),
         Rule::TeamAssign => cycle(TeamAssign::ALL, &mut r.team_assign, d),
         Rule::SlotTeam(k) => {
@@ -1367,6 +1572,30 @@ fn rule_step(rule: Rule, r: &mut Ruleset, d: i32) -> bool {
         Rule::Gravity => step_u16(&mut r.gravity_pct, d, 10, TUNING_PCT),
         Rule::Reload => step_u16(&mut r.reload_pct, d, 10, TUNING_PCT),
         Rule::Cooldown => step_u16(&mut r.cooldown_pct, d, 10, TUNING_PCT),
+        Rule::ZoneRadius => step_u16(&mut r.hill.zone_radius_dm, d, 5, (10, 200)),
+        Rule::Capture => step_u16(&mut r.hill.capture_secs_to_win, d, 5, (5, 600)),
+        Rule::ZoneMove => step_u16(&mut r.hill.zone_move_secs, d, 5, (0, 600)),
+        Rule::Contested => r.hill.contested_rule ^= 1,
+        Rule::Decay => r.hill.decay_when_empty = !r.hill.decay_when_empty,
+        Rule::Fuse => step_u8(&mut r.potato.fuse_secs, d, 1, (3, 120)),
+        Rule::FuseShrink => step_u8(&mut r.potato.fuse_shrink_on_pass_pct, d, 5, (0, 90)),
+        Rule::Bombs => step_u8(&mut r.potato.bombs, d, 1, (0, 8)),
+        Rule::CarrierSpeed => step_u16(&mut r.potato.carrier_speed_pct, d, 10, TUNING_PCT),
+        Rule::CarrierDamage => step_u16(&mut r.potato.carrier_damage_taken_pct, d, 10, TUNING_PCT),
+        Rule::Waves => step_u8(&mut r.survival.waves, d, 1, (1, 50)),
+        Rule::FirstWave => step_u8(&mut r.survival.bots_first_wave, d, 1, (1, 15)),
+        Rule::PerWave => step_u8(&mut r.survival.bots_per_wave, d, 1, (0, 15)),
+        Rule::WaveHp => step_u16(&mut r.survival.wave_hp_scale_pct, d, 5, (50, 400)),
+        Rule::WaveCards => step_u8(&mut r.survival.wave_card_every, d, 1, (0, 10)),
+        Rule::BossEvery => step_u8(&mut r.survival.boss_every, d, 1, (0, 50)),
+        Rule::Lives => step_u8(&mut r.survival.lives, d, 1, (0, 50)),
+        Rule::Difficulty => step_u8(&mut r.survival.bot_difficulty, d, 1, (0, 3)),
+        Rule::BossHp => step_u16(&mut r.last_stand.boss_hp_pct, d, 25, (50, 2000)),
+        Rule::BossDamage => step_u16(&mut r.last_stand.boss_damage_pct, d, 10, (25, 1000)),
+        Rule::BossCards => step_u8(&mut r.last_stand.boss_free_cards, d, 1, (0, 20)),
+        Rule::BossRotation => step_u8(&mut r.last_stand.boss_rotation, d, 1, (0, 2)),
+        Rule::BossWin => r.last_stand.boss_win ^= 1,
+        Rule::ChallengerRespawn => step_u8(&mut r.last_stand.challengers_respawn_secs, d, 1, (0, 30)),
     }
     r.validate();
     *r != before
@@ -1407,6 +1636,30 @@ fn rule_copy(rule: Rule, r: &mut Ruleset, src: &Ruleset) {
         Rule::Gravity => r.gravity_pct = src.gravity_pct,
         Rule::Reload => r.reload_pct = src.reload_pct,
         Rule::Cooldown => r.cooldown_pct = src.cooldown_pct,
+        Rule::ZoneRadius => r.hill.zone_radius_dm = src.hill.zone_radius_dm,
+        Rule::Capture => r.hill.capture_secs_to_win = src.hill.capture_secs_to_win,
+        Rule::ZoneMove => r.hill.zone_move_secs = src.hill.zone_move_secs,
+        Rule::Contested => r.hill.contested_rule = src.hill.contested_rule,
+        Rule::Decay => r.hill.decay_when_empty = src.hill.decay_when_empty,
+        Rule::Fuse => r.potato.fuse_secs = src.potato.fuse_secs,
+        Rule::FuseShrink => r.potato.fuse_shrink_on_pass_pct = src.potato.fuse_shrink_on_pass_pct,
+        Rule::Bombs => r.potato.bombs = src.potato.bombs,
+        Rule::CarrierSpeed => r.potato.carrier_speed_pct = src.potato.carrier_speed_pct,
+        Rule::CarrierDamage => r.potato.carrier_damage_taken_pct = src.potato.carrier_damage_taken_pct,
+        Rule::Waves => r.survival.waves = src.survival.waves,
+        Rule::FirstWave => r.survival.bots_first_wave = src.survival.bots_first_wave,
+        Rule::PerWave => r.survival.bots_per_wave = src.survival.bots_per_wave,
+        Rule::WaveHp => r.survival.wave_hp_scale_pct = src.survival.wave_hp_scale_pct,
+        Rule::WaveCards => r.survival.wave_card_every = src.survival.wave_card_every,
+        Rule::BossEvery => r.survival.boss_every = src.survival.boss_every,
+        Rule::Lives => r.survival.lives = src.survival.lives,
+        Rule::Difficulty => r.survival.bot_difficulty = src.survival.bot_difficulty,
+        Rule::BossHp => r.last_stand.boss_hp_pct = src.last_stand.boss_hp_pct,
+        Rule::BossDamage => r.last_stand.boss_damage_pct = src.last_stand.boss_damage_pct,
+        Rule::BossCards => r.last_stand.boss_free_cards = src.last_stand.boss_free_cards,
+        Rule::BossRotation => r.last_stand.boss_rotation = src.last_stand.boss_rotation,
+        Rule::BossWin => r.last_stand.boss_win = src.last_stand.boss_win,
+        Rule::ChallengerRespawn => r.last_stand.challengers_respawn_secs = src.last_stand.challengers_respawn_secs,
     }
     r.validate();
 }
@@ -1416,10 +1669,18 @@ fn mode_preset(m: Mode, keep: &Ruleset) -> Ruleset {
     Ruleset { rounds_to_win: keep.rounds_to_win, ..Ruleset::preset(m) }.validated()
 }
 
+/// [`mode_preset`] for a selector entry (built-in, or a mod mode by key).
+fn choice_preset((m, key): (Mode, u32), keep: &Ruleset) -> Ruleset {
+    match mod_mode_entry(key) {
+        Some(e) => Ruleset { rounds_to_win: keep.rounds_to_win, ..e.rules }.validated(),
+        None => mode_preset(m, keep),
+    }
+}
+
 /// A short, read-only description of a ruleset (lobby screens, rules menu).
 pub fn rules_summary(r: &Ruleset) -> Vec<String> {
     let mut v = Vec::new();
-    let mut l = format!("MODE: {}", r.mode.name().to_uppercase());
+    let mut l = format!("MODE: {}", mode_name(r));
     if r.teams() {
         let _ = write!(l, " ({} TEAMS, {})", r.team_count, rule_text(Rule::TeamAssign, r));
     }
@@ -1431,9 +1692,9 @@ pub fn rules_summary(r: &Ruleset) -> Vec<String> {
     };
     if r.teams() {
         let _ = write!(l, "   FRIENDLY FIRE: BULLETS {}, BLASTS {}", on_off(r.friendly_fire_bullets), on_off(r.friendly_fire_explosions));
-        if r.respawn_secs > 0 {
-            let _ = write!(l, "   RESPAWN {} S", r.respawn_secs);
-        }
+    }
+    if r.respawn_secs > 0 && rule_enabled(Rule::Respawn, r) {
+        let _ = write!(l, "   RESPAWN {} S", r.respawn_secs);
     }
     v.push(l);
     let laws = match r.law_mode {
@@ -1443,7 +1704,7 @@ pub fn rules_summary(r: &Ruleset) -> Vec<String> {
         LawMode::Off => "OFF".into(),
     };
     v.push(format!("DRAFT: {}, {} OFFERS   LAWS: {laws}", r.draft_style.name().to_uppercase(), r.offers));
-    let d = Ruleset::preset(r.mode);
+    let d = preset_of(r);
     let changed: Vec<String> = RulesPage::Tuning
         .rules_for(r)
         .into_iter()
@@ -1498,15 +1759,21 @@ impl Front {
         let r = self.rules();
         match s {
             Screen::Rules => {
-                let mut v = vec![value(Id::Mode, "MODE", r.mode.name().to_uppercase())];
-                v.extend(RulesPage::ALL.iter().map(|&p| item(Id::RulesPage(p), p.title())));
+                let mut v = vec![value(Id::Mode, "MODE", mode_name(r))];
+                let n = self.rules_players();
+                v.extend(
+                    RulesPage::ALL
+                        .iter()
+                        .filter(|&&p| p != RulesPage::Mode || !page_rules(p, r, n).is_empty())
+                        .map(|&p| item(Id::RulesPage(p), p.title())),
+                );
                 v.push(item(Id::Presets, "SAVED PRESETS"));
                 v.push(item(Id::ResetRules, "RESET ALL TO PRESET"));
                 v.push(item(Id::Back, "BACK"));
                 v
             }
             Screen::RulesPage(page) => {
-                let preset = Ruleset::preset(r.mode);
+                let preset = preset_of(r);
                 let mut v: Vec<Item> = page_rules(page, r, self.rules_players())
                     .into_iter()
                     .map(|k| {
@@ -1525,10 +1792,7 @@ impl Front {
                     item(Id::SavePreset, "SAVE CURRENT RULES AS NAME"),
                 ];
                 for (k, p) in self.presets.iter().take(MAX_PRESETS).enumerate() {
-                    v.push(item(
-                        Id::LoadPreset(k as u8),
-                        &format!("LOAD {} ({})", p.name.to_uppercase(), p.rules.mode.name().to_uppercase()),
-                    ));
+                    v.push(item(Id::LoadPreset(k as u8), &format!("LOAD {} ({})", p.name.to_uppercase(), mode_name(&p.rules))));
                 }
                 v.push(item(Id::Back, "BACK"));
                 v
@@ -1551,13 +1815,12 @@ impl Front {
             Id::RulesPage(p) => self.open(Screen::RulesPage(p)),
             Id::Presets => self.open(Screen::Presets),
             Id::ResetRules => {
-                let m = self.rules().mode;
                 let keep = *self.rules();
-                *self.rules_mut() = mode_preset(m, &keep);
+                *self.rules_mut() = choice_preset((keep.mode, keep.mod_mode), &keep);
             }
             Id::ResetPage => {
                 if let Some(Screen::RulesPage(page)) = self.screen() {
-                    let preset = Ruleset::preset(self.rules().mode);
+                    let preset = preset_of(self.rules());
                     let n = self.rules_players();
                     for k in page_rules(page, self.rules(), n) {
                         rule_copy(k, self.rules_mut(), &preset);
@@ -1599,12 +1862,15 @@ impl Front {
                 } else if self.screen() == Some(Screen::Local) {
                     self.rules_for = RulesFor::Local;
                 }
-                let modes: Vec<Mode> = menu_modes().collect();
-                let mut m = self.rules().mode;
-                cycle(&modes, &mut m, d);
+                let choices = mode_choices();
                 let keep = *self.rules();
-                *self.rules_mut() = mode_preset(m, &keep);
-                modes.len() > 1
+                let mut c = (keep.mode, keep.mod_mode);
+                if !choices.contains(&c) {
+                    c = (keep.mode, 0);
+                }
+                cycle(&choices, &mut c, d);
+                *self.rules_mut() = choice_preset(c, &keep);
+                choices.len() > 1
             }
             Id::Rule(k) => rule_step(k, self.rules_mut(), d),
             _ => false,
@@ -1615,7 +1881,7 @@ impl Front {
     fn rules_erase(&mut self, id: Id) -> Option<Cmd> {
         match id {
             Id::Rule(k) => {
-                let preset = Ruleset::preset(self.rules().mode);
+                let preset = preset_of(self.rules());
                 rule_copy(k, self.rules_mut(), &preset);
                 self.sfx.push(SoundId::UiBack);
                 None
@@ -1637,13 +1903,12 @@ impl Front {
         };
         match s {
             Screen::Rules => {
-                let mut v =
-                    vec![format!("RULES FOR {whose}"), format!("{}: {}", r.mode.name().to_uppercase(), r.mode.blurb().to_uppercase())];
+                let mut v = vec![format!("RULES FOR {whose}"), format!("{}: {}", mode_name(r), mode_blurb(r))];
                 v.extend(rules_summary(r));
                 v
             }
             Screen::RulesPage(_) => {
-                vec![format!("{} RULES FOR {whose}", r.mode.name().to_uppercase()), "BACKSPACE / PAD X: RESET ROW TO PRESET".into()]
+                vec![format!("{} RULES FOR {whose}", mode_name(r)), "BACKSPACE / PAD X: RESET ROW TO PRESET".into()]
             }
             Screen::Presets => vec![
                 format!("{} SAVED PRESET(S) (UP TO {MAX_PRESETS})", self.presets.len()),
@@ -2042,7 +2307,7 @@ mod tests {
 
     #[test]
     fn every_rule_row_steps_within_validated_ranges() {
-        for start in [Ruleset::default(), Ruleset::preset(Mode::Teams)] {
+        for start in Mode::ALL.iter().map(|&m| Ruleset::preset(m)) {
             for page in RulesPage::ALL {
                 for rule in page_rules(page, &Ruleset { team_assign: TeamAssign::Host, ..start }, 4) {
                     let mut r = start;
@@ -2056,6 +2321,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mode_pages_and_mod_modes_in_the_selector() {
+        // Each built-in mode with a component has its own settings page; Classic / Teams don't.
+        for &m in Mode::ALL {
+            let rows = page_rules(RulesPage::Mode, &Ruleset::preset(m), 4);
+            assert_eq!(rows.is_empty(), matches!(m, Mode::Classic | Mode::Teams), "{m:?}");
+        }
+        // Hill / Potato step through free-for-all and 2..8 teams; Survival / Last Stand keep 2.
+        let mut r = Ruleset::preset(Mode::Hill);
+        rule_step(Rule::Teams, &mut r, 1);
+        assert_eq!(r.team_count, 2);
+        rule_step(Rule::Teams, &mut r, -1);
+        assert_eq!(r.team_count, 0);
+        assert!(!rule_enabled(Rule::Teams, &Ruleset::preset(Mode::Survival)));
+        assert!(rule_enabled(Rule::Respawn, &Ruleset::preset(Mode::Hill)), "Hill respawns without teams");
+        // A registered mod mode is offered after the built-ins, with its own preset and name.
+        let key = ss_sim::ruleset::mod_mode_key("test_mod:test_mode");
+        let rules = Ruleset { mod_mode: key, round_time_secs: 77, ..Ruleset::preset(Mode::Hill) };
+        set_mod_modes(vec![ModeEntry { key, name: "Test Mode".into(), blurb: "x".into(), rules }]);
+        let choices = mode_choices();
+        assert_eq!(choices.last(), Some(&(Mode::Hill, key)));
+        let picked = choice_preset((Mode::Hill, key), &Ruleset { rounds_to_win: 9, ..Ruleset::default() });
+        assert_eq!((picked.mod_mode, picked.round_time_secs, picked.rounds_to_win), (key, 77, 9));
+        assert_eq!(mode_name(&picked), "TEST MODE");
+        assert_eq!(preset_of(&picked).round_time_secs, 77, "resets go back to the mod's rules");
+        assert!(rules_summary(&picked)[0].contains("TEST MODE"));
+        // Unknown mod mode: named as missing, resets fall back to the base preset.
+        let missing = Ruleset { mod_mode: 0x12, ..Ruleset::preset(Mode::Potato) };
+        assert!(mode_name(&missing).contains("MISSING"));
+        assert_eq!(preset_of(&missing), Ruleset::preset(Mode::Potato));
+        set_mod_modes(Vec::new());
     }
 
     #[test]

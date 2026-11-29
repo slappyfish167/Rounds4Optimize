@@ -13,8 +13,8 @@
 //! other_mod = "^1.2"
 //! ```
 //!
-//! and any of `cards/*.ron`, `maps/*.ron`, `vfx/*.ron`, `shaders/*.wgsl`,
-//! `scripts/*.wasm`. Every problem is reported per mod and disables that mod
+//! and any of `cards/*.ron`, `maps/*.ron`, `modes/*.ron`, `vfx/*.ron`,
+//! `shaders/*.wgsl`, `scripts/*.wasm`. Every problem is reported per mod and disables that mod
 //! (and its dependents); nothing here panics or aborts the game.
 
 use std::collections::BTreeMap;
@@ -24,6 +24,8 @@ use glam::Vec2;
 use serde::Deserialize;
 use ss_sim::cards::{Card, CardPool, parse_cards};
 use ss_sim::map::{Map, Rect};
+use ss_sim::ruleset::{Mode, RuleOverrides, Ruleset, mod_mode_key};
+use ss_sim::world::{MODE_VARS, ModModeDef};
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct Manifest {
@@ -53,6 +55,15 @@ pub struct ModInfo {
     pub vfx: usize,
     pub shaders: usize,
     pub scripts: usize,
+    pub modes: usize,
+}
+
+/// A mod-defined game mode: what the sim needs, and the rules a match of it starts
+/// from (the base mode's preset with the file's overrides, `mod_mode` set).
+#[derive(Clone, Debug)]
+pub struct ModMode {
+    pub def: ModModeDef,
+    pub rules: Ruleset,
 }
 
 /// A text asset with its origin (for error messages).
@@ -89,8 +100,122 @@ pub struct ModSet {
     pub vfx: Vec<Source>,
     pub shaders: Vec<ShaderSource>,
     pub scripts: Vec<Script>,
+    pub modes: Vec<ModMode>,
     /// Hash of every enabled mod's id, version and file contents. Peers must match (M6 lobby).
     pub hash: u64,
+}
+
+impl ModSet {
+    /// The mod mode a ruleset names (`Ruleset::mod_mode`), if this set has it.
+    pub fn mode_for(&self, key: u32) -> Option<&ModMode> {
+        (key != 0).then(|| self.modes.iter().find(|m| m.def.key == key)).flatten()
+    }
+}
+
+/// Mode file format (`modes/*.ron`; `Some(..)` may be left out around optional values).
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct ModeFile {
+    /// `"modid:name"`.
+    id: String,
+    name: String,
+    #[serde(default)]
+    blurb: String,
+    /// Built-in rule component the mode runs on.
+    base: Mode,
+    /// Ruleset fields to change from the base mode's preset.
+    #[serde(default)]
+    rules: RuleOverrides,
+    /// Director script `"modid:name"` (the mod's `scripts/*.wasm` receives its calls).
+    #[serde(default)]
+    script: Option<String>,
+    #[serde(default = "one")]
+    tick_every: u8,
+    #[serde(default)]
+    param: f32,
+    /// Players respawn after `respawn_secs` in free-for-all too.
+    #[serde(default)]
+    free_respawn: bool,
+    /// HUD label for the per-side points (left out: points hidden).
+    #[serde(default)]
+    points_label: Option<String>,
+    /// HUD lines: (label, var index).
+    #[serde(default)]
+    hud: Vec<(String, u8)>,
+}
+
+fn one() -> u8 {
+    1
+}
+
+/// Parse and check one mode file of mod `mod_id` (`has_script`: the mod ships a module).
+pub fn parse_mode(src: &str, mod_id: &str, has_script: bool) -> Result<ModMode, String> {
+    let opts = ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+    let f: ModeFile = opts.from_str(src).map_err(|e| format!("mode RON: {e}"))?;
+    let ns = format!("{mod_id}:");
+    let named = |what: &str, v: &str| -> Result<(), String> {
+        let rest = v.strip_prefix(&ns).ok_or_else(|| format!("{what} {v:?} must start with {ns:?}"))?;
+        if rest.is_empty() || !valid_id(rest) {
+            return Err(format!("{what} {v:?}: the part after {ns:?} must be [a-z0-9_]"));
+        }
+        Ok(())
+    };
+    named("mode id", &f.id)?;
+    let short = |what: &str, v: &str, max: usize| {
+        if v.trim().is_empty() || v.chars().count() > max { Err(format!("{what} must be 1..={max} characters")) } else { Ok(()) }
+    };
+    short("name", &f.name, 28)?;
+    if f.blurb.chars().count() > 80 {
+        return Err("blurb must be at most 80 characters".into());
+    }
+    if !(1..=120).contains(&f.tick_every) {
+        return Err(format!("tick_every {} must be 1..=120", f.tick_every));
+    }
+    if !f.param.is_finite() {
+        return Err("param must be a finite number".into());
+    }
+    if f.hud.len() > 4 {
+        return Err("at most 4 hud lines".into());
+    }
+    for (label, var) in &f.hud {
+        short("hud label", label, 16)?;
+        if *var as usize >= MODE_VARS {
+            return Err(format!("hud var {var} must be < {MODE_VARS}"));
+        }
+    }
+    if let Some(l) = &f.points_label {
+        short("points_label", l, 12)?;
+    }
+    let script = match &f.script {
+        Some(s) => {
+            named("script", s)?;
+            if !has_script {
+                return Err(format!("script {s:?} named, but the mod has no scripts/*.wasm"));
+            }
+            Some((ss_mod_api::name_hash(mod_id), ss_mod_api::name_hash(s)))
+        }
+        None => None,
+    };
+    let key = mod_mode_key(&f.id);
+    let mut rules = Ruleset::preset(f.base);
+    f.rules.apply(&mut rules);
+    rules.mode = f.base;
+    rules.mod_mode = key;
+    rules.validate();
+    let def = ModModeDef {
+        id: f.id,
+        key,
+        name: f.name,
+        blurb: f.blurb,
+        base: f.base,
+        script,
+        tick_every: f.tick_every,
+        param: f.param,
+        free_respawn: f.free_respawn,
+        points_label: f.points_label,
+        var_labels: f.hud,
+    };
+    Ok(ModMode { def, rules })
 }
 
 /// Map file format.
@@ -100,6 +225,9 @@ struct MapFile {
     size: (f32, f32),
     rects: Vec<(f32, f32, f32, f32)>,
     spawns: Vec<(f32, f32)>,
+    /// Optional objective spots (King of the Hill zones, mod modes); derived when absent.
+    #[serde(default)]
+    zones: Vec<(f32, f32)>,
 }
 
 pub fn parse_map(src: &str) -> Result<Map, String> {
@@ -109,7 +237,8 @@ pub fn parse_map(src: &str) -> Result<Map, String> {
     }
     let rects = f.rects.iter().map(|&(a, b, c, d)| Rect::new(a.min(c), b.min(d), a.max(c), b.max(d))).collect();
     let spawns = f.spawns.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
-    Map::new(f.name, Vec2::new(f.size.0, f.size.1), rects, spawns).map_err(|e| e.0)
+    let zones = f.zones.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    Map::new(f.name, Vec2::new(f.size.0, f.size.1), rects, spawns).and_then(|m| m.with_zones(zones)).map_err(|e| e.0)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -329,7 +458,7 @@ pub fn load(roots: &[PathBuf], base: CardPool) -> ModSet {
     let mut hash = Fnv64::new();
     for i in order {
         let (m, dir, _) = &candidates[i];
-        let mut info = ModInfo { manifest: m.clone(), dir: dir.clone(), cards: 0, maps: 0, vfx: 0, shaders: 0, scripts: 0 };
+        let mut info = ModInfo { manifest: m.clone(), dir: dir.clone(), cards: 0, maps: 0, vfx: 0, shaders: 0, scripts: 0, modes: 0 };
         let mut mod_hash = Fnv64::new();
         mod_hash.bytes(m.id.as_bytes());
         mod_hash.bytes(m.version.as_bytes());
@@ -403,6 +532,26 @@ pub fn load(roots: &[PathBuf], base: CardPool) -> ModSet {
         if scripts.len() > 1 {
             errors.push(format!("{}: at most one script module per mod ({} found)", m.id, scripts.len()));
         }
+        let mut modes: Vec<ModMode> = Vec::new();
+        for f in files(&dir.join("modes"), "ron") {
+            match std::fs::read_to_string(&f) {
+                Ok(src) => {
+                    mod_hash.bytes(src.as_bytes());
+                    match parse_mode(&src, &m.id, !scripts.is_empty()) {
+                        Ok(mode) => {
+                            // Keys are 24-bit: refuse a (very unlikely) collision rather than mix modes up.
+                            let clash = set.modes.iter().chain(&modes).find(|o| o.def.key == mode.def.key);
+                            match clash {
+                                Some(o) => errors.push(format!("{}: mode {:?} collides with {:?}", f.display(), mode.def.id, o.def.id)),
+                                None => modes.push(mode),
+                            }
+                        }
+                        Err(e) => errors.push(format!("{}: {e}", f.display())),
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", f.display())),
+            }
+        }
         // All-or-nothing per mod: a broken mod contributes nothing.
         if !errors.is_empty() {
             set.errors.push(format!("{}: disabled ({} problem(s))", m.id, errors.len()));
@@ -420,6 +569,8 @@ pub fn load(roots: &[PathBuf], base: CardPool) -> ModSet {
         info.vfx = vfx.len();
         info.shaders = shaders.len();
         info.scripts = scripts.len();
+        info.modes = modes.len();
+        set.modes.extend(modes);
         set.maps.extend(maps);
         set.vfx.extend(vfx);
         set.shaders.extend(shaders);
@@ -526,6 +677,54 @@ mod tests {
         assert_ne!(h1, h2);
         assert_eq!(h2, load(std::slice::from_ref(&root), CardPool::builtin()).hash, "deterministic");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mode_files_are_parsed_validated_and_hashed() {
+        let src = r#"(
+            id: "fun:koth_plus",
+            name: "Hill Plus",
+            blurb: "A bigger hill",
+            base: Hill,
+            rules: (round_time_secs: 90, hill: (zone_radius_dm: 60)),
+            points_label: "HOLD",
+            hud: [("TIMER", 0)],
+        )"#;
+        let m = parse_mode(src, "fun", false).unwrap();
+        assert_eq!(m.def.base, Mode::Hill);
+        assert_eq!(m.rules.mode, Mode::Hill);
+        assert_eq!(m.rules.round_time_secs, 90);
+        assert_eq!(m.rules.hill.zone_radius_dm, 60);
+        assert_eq!(m.rules.respawn_secs, Ruleset::preset(Mode::Hill).respawn_secs, "preset fields kept");
+        assert_eq!(m.rules.mod_mode, mod_mode_key("fun:koth_plus"));
+        assert!(m.def.script.is_none());
+        // Problems are reported.
+        for (bad, why) in [
+            (src.replace("fun:koth_plus", "other:koth"), "must start with"),
+            (src.replace("round_time_secs", "round_tme_secs"), "mode RON"),
+            (src.replace("base: Hill", "base: Hilly"), "mode RON"),
+            (src.replace("blurb", "script: \"fun:director\", blurb"), "no scripts"),
+            (src.replace("(\"TIMER\", 0)", "(\"TIMER\", 16)"), "hud var"),
+        ] {
+            let e = parse_mode(&bad, "fun", false).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        // In a mod folder: loaded, listed, and part of the hash.
+        let root = tmp("modes");
+        write(&root, "fun/mod.toml", &manifest("fun", "1.0.0", "^1.0", ""));
+        write(&root, "fun/modes/plus.ron", src);
+        let set = load(std::slice::from_ref(&root), CardPool::builtin());
+        assert!(set.errors.is_empty(), "{:?}", set.errors);
+        assert_eq!(set.modes.len(), 1);
+        assert_eq!(set.mods[0].modes, 1);
+        assert!(set.mode_for(mod_mode_key("fun:koth_plus")).is_some());
+        let h1 = set.hash;
+        write(&root, "fun/modes/plus.ron", &src.replace("90", "95"));
+        assert_ne!(load(std::slice::from_ref(&root), CardPool::builtin()).hash, h1);
+        // A broken mode file disables the mod.
+        write(&root, "fun/modes/plus.ron", "(id: \"fun:x\")");
+        let set = load(std::slice::from_ref(&root), CardPool::builtin());
+        assert!(set.mods.is_empty() && set.modes.is_empty() && !set.errors.is_empty());
     }
 
     #[test]

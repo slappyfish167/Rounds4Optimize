@@ -299,12 +299,41 @@ mod tests {
         let wasi = r#"(module (import "wasi_snapshot_preview1" "clock_time_get" (func (param i32 i64 i32) (result i32))) (memory (export "memory") 1))"#;
         let h = WasmHost::new(&[("bad".to_string(), wat::parse_str(wasi).unwrap())]);
         assert!(h.errors()[0].contains("forbidden import"), "{:?}", h.errors());
-        let v3 = r#"(module (memory (export "memory") 2) (func (export "ss_api_version") (result i32) i32.const 3)
+        let v4 = r#"(module (memory (export "memory") 2) (func (export "ss_api_version") (result i32) i32.const 4)
                      (func (export "ss_io") (result i32) i32.const 0) (func (export "ss_run") (result i32) i32.const 0))"#;
-        let h = WasmHost::new(&[("v3".to_string(), wat::parse_str(v3).unwrap())]);
+        let h = WasmHost::new(&[("v4".to_string(), wat::parse_str(v4).unwrap())]);
         assert!(h.errors()[0].contains("ABI version"), "{:?}", h.errors());
         let garbage = WasmHost::new(&[("junk".to_string(), vec![0, 1, 2, 3])]);
         assert!(!garbage.errors().is_empty());
+    }
+
+    /// ABI 3 guest: one VFX command whose `count` = the mode view's `round` (offset
+    /// 800 + 36) and f0 = the first call's param (calls start at offset 1040).
+    const V3: &str = r#"
+    (module
+      (memory (export "memory") 2)
+      (func (export "ss_api_version") (result i32) i32.const 3)
+      (func (export "ss_io") (result i32) i32.const 0)
+      (func (export "ss_run") (result i32)
+        (i32.store (i32.const 32768) (i32.const 6))
+        (i32.store offset=8 (i32.const 32768) (i32.load offset=836 (i32.const 0)))
+        (f32.store offset=32 (i32.const 32768) (f32.load offset=1084 (i32.const 0)))
+        (i32.const 1)))
+    "#;
+
+    #[test]
+    fn abi3_modules_read_the_mode_view_and_calls_after_it() {
+        let ns = ss_mod_api::name_hash("v3");
+        let mut h = WasmHost::new(&[("v3".to_string(), wat::parse_str(V3).unwrap())]);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+        let mut w = WorldView::default();
+        w.mode.round = 7;
+        let mut out = Vec::new();
+        let c = CallRecord { ns, param: 2.5, ..Default::default() };
+        h.run(ns, 1, &w, &[c], &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].count, 7, "mode view at offset 800");
+        assert_eq!(out[0].f[0], 2.5, "calls at offset 1040");
     }
 
     /// ABI 2 guest: one VFX command whose `count` = n_players, `effect` = player 15's

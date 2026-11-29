@@ -118,6 +118,61 @@ mods/examples   neon_pack  example mod using every feature
 game            stackshot  the binary: front end, input + gamepads, settings, HUD, local/online matches, headless modes
 ```
 
+## Game modes: King of the Hill, Hot Potato, Survival, Last Stand, mod modes
+
+| King of the Hill: zone, capture progress arc, hold times | Hot Potato: the bomb and its fuse |
+|---|---|
+| ![hill](docs/media/modes-hill.jpg) | ![potato](docs/media/modes-potato.jpg) |
+| **Survival**: humans vs a sim-driven horde, waves and lives | **Last Stand**: one boss, its health bar and crown |
+| ![survival](docs/media/modes-survival.jpg) | ![last stand](docs/media/modes-laststand.jpg) |
+| **Gold Rush** (an example *mod* mode): the vein, gold per player, the leader crowned | Each mode's own settings page |
+| ![gold rush](docs/media/modes-gold-rush.jpg) | ![mode settings](docs/media/modes-mode-settings.jpg) |
+
+Steps 4 to 8 of the [game modes rollout](docs/GAMEMODES.md#rollout-order). `SIM_VERSION` 6.
+
+### What's in
+- **King of the Hill**: a zone on the map's objective spots (most central first, moving every `zone_move_secs`). A side alone in it
+  gains hold time; first to `capture_secs_to_win` wins the round; contested scores for nobody (or for the side with more players).
+  Players respawn without needing a teammate, so the round is decided by the zone or, on timeout, by the most hold time. Free-for-all
+  or 2-8 teams.
+- **Hot Potato**: one bomb per 4 players (or a set number). A bullet hit passes it on (no ping-pong: the passer is locked out for
+  0.75 s) and resets the fuse to a shorter length each pass; when it runs out the carrier explodes and is out, and a new bomb is dealt.
+  Carriers run faster; bullets do 35% damage by default so the bomb decides rounds.
+- **Survival**: every lobby player on one team against a horde of **sim-driven bots** in the free player slots (up to 12; menus cap
+  Survival at 12 players). Waves grow and get tougher (HP compounds per wave), horde bots gain random cards every few waves, a boss
+  every 5th wave, shared lives for the humans, and clearing a wave heals the survivors and brings fallen humans back. The horde's
+  brains run inside the deterministic sim and are part of every rollback snapshot.
+- **Last Stand**: one boss against everyone (rotating, random or always player 1), with HP and damage bonuses that scale with the
+  number of challengers and free cards lent for the round only. The boss wins by surviving the timer (or must kill everyone), and
+  the match goes to the first *player* to the target score.
+- **Mod modes** (`modes/*.ron`, see [MODDING.md](MODDING.md#game-modes-modesron)): a built-in base, any rule overrides (typos are load
+  errors) and an optional **director** WASM script with round-start / tick / kill / timeout hooks and commands for variables, per-side
+  points, ending the round, an objective zone, respawns, cards and crowns. All mode state lives in the sim (snapshotted, checksummed),
+  so mod modes are rollback-safe online. Mod ABI 3 / API 1.3; ABI 1 and 2 modules keep working. Example:
+  [`mods/examples/gold_rush`](mods/examples/gold_rush/).
+- **Bots** play the objectives (head for the zone, chase with the bomb, keep away from a carrier).
+- **Front end**: every mode (and every loaded mod mode) in the mode selector and `--mode`, a MODE SETTINGS page per mode, resets that
+  go back to a mod mode's own rules. HUD: zone ring with a progress arc, hold times / mod points per side, zone timer, bombs and fuses,
+  wave / horde / lives, boss health bars, crowns, mod HUD lines, mode-aware round and timeout messages.
+
+### Verified here
+- **Classic and Teams are bit-identical**: every existing golden checksum (duel, crowd, 4 and 16 players, Teams) is unchanged. A new
+  golden pins a 4-player bot match of each new mode.
+- `engine/sim/tests/game_modes.rs` (16 tests): every mode plays to a match result with bots at 2 and 4 players, is identical on 1 and
+  4 threads, and re-simulates exactly after a rollback; capture, contested zones, respawns, zone moves and timeouts; bomb dealing,
+  passing, fuse shrink, pass lock, detonation and re-dealing; the horde slots, wave sizes, HP scaling, healing between waves, both
+  ways a Survival round ends, humans-only drafts; boss rotation, scaling, lent cards taken back, both timeout outcomes. Planted bugs
+  (horde brains or mode state left out of snapshots, no bomb pass, cards never returned, no capture) each fail them.
+- Gold Rush end to end (`engine/script/tests/gold_rush.rs`): loaded from disk, played by bots to a round won through the director,
+  identical on 1 and 4 threads, rollback-safe. Mode files are validated and hashed; an ABI 3 test module reads the mode view.
+- `cargo run --release -p ss_sim --example modes -- [players] [seed] [mode...]` plays each mode with bots and prints the rounds; it
+  was used to tune the defaults. Full workspace tests, clippy (default, steam, tracy) and rustfmt are clean.
+
+### Not verified
+- No mode has been play-tested by people. The defaults were tuned with bots on both sides; Survival is deliberately hard for bots
+  (bot humans win about a quarter of rounds).
+- Online play of the new modes ran only through the sim-level rollback tests, not over a real network.
+
 ## Game modes: ruleset, Teams, timed rounds
 
 | 2v2 Teams: team markers and tags, team scores, alive counts, round clock | Custom rules: grouped pages, preset defaults shown |

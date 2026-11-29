@@ -54,6 +54,9 @@ pub struct Map {
     pub spawns: Vec<Vec2>,
     /// How many spawns the map itself declared (the rest are derived).
     pub declared_spawns: usize,
+    /// Objective spots (King of the Hill zones, mod-mode spots), most central first.
+    /// Derived from the platforms unless the map declares its own ([`Map::with_zones`]).
+    pub zones: Vec<Vec2>,
     grid_w: u32,
     grid_h: u32,
     cell_start: Vec<u32>,
@@ -132,7 +135,27 @@ impl Map {
         for i in given..MAX_PLAYERS {
             spawns.push(spread_spawn(spawns[i % given], i / given, free));
         }
-        Ok(Self { name, size, rects, spawns, declared_spawns: given, grid_w, grid_h, cell_start: counts, cell_items: items })
+        let zones = derive_zones(size, &rects);
+        Ok(Self { name, size, rects, spawns, declared_spawns: given, zones, grid_w, grid_h, cell_start: counts, cell_items: items })
+    }
+
+    /// Replace the derived objective spots with declared ones (at most [`MAX_ZONES`],
+    /// each inside the map and not inside a solid). An empty list keeps the derived spots.
+    pub fn with_zones(mut self, zones: Vec<Vec2>) -> Result<Self, MapError> {
+        if zones.is_empty() {
+            return Ok(self);
+        }
+        if zones.len() > MAX_ZONES {
+            return Err(MapError(format!("map declares {} zones, at most {MAX_ZONES}", zones.len())));
+        }
+        for (i, z) in zones.iter().enumerate() {
+            let inside = z.x > 0.5 && z.y > 0.5 && z.x < self.size.x - 0.5 && z.y < self.size.y - 0.5;
+            if !inside || self.rects.iter().any(|r| r.overlaps_aabb(*z, PLAYER_HALF)) {
+                return Err(MapError(format!("zone {i} at {z:?} is outside the map or inside a solid")));
+            }
+        }
+        self.zones = zones;
+        Ok(self)
     }
 
     /// A readable warning when this map has fewer spawn points than `players`
@@ -242,6 +265,31 @@ impl Map {
         ];
         Self::new("Foundry", Vec2::new(w, h), rects, spawns).expect("built-in map is valid")
     }
+}
+
+/// Most objective spots a map has.
+pub const MAX_ZONES: usize = 8;
+
+/// Standing spots on top of every platform at least 3 m wide (1 m above its top
+/// edge, at its centre), most central first (ties: left first). Deterministic.
+fn derive_zones(size: Vec2, rects: &[Rect]) -> Vec<Vec2> {
+    let free = |p: Vec2| {
+        p.x > 0.5 && p.y > 0.5 && p.x < size.x - 0.5 && p.y < size.y - 0.5 && !rects.iter().any(|r| r.overlaps_aabb(p, PLAYER_HALF))
+    };
+    let centre = size * 0.5;
+    let mut spots: Vec<Vec2> = rects
+        .iter()
+        .filter(|r| r.max.x - r.min.x >= 3.0 && r.max.y < size.y - 1.5)
+        .map(|r| Vec2::new((r.min.x + r.max.x) * 0.5, r.max.y + 1.0))
+        .filter(|&p| free(p))
+        .collect();
+    if spots.is_empty() {
+        spots.push(centre);
+    }
+    spots.sort_by(|a, b| a.distance_squared(centre).total_cmp(&b.distance_squared(centre)).then(a.x.total_cmp(&b.x)));
+    spots.dedup_by(|a, b| a.distance_squared(*b) < 1.0);
+    spots.truncate(MAX_ZONES);
+    spots
 }
 
 /// Spawn for the `k`-th reuse (k >= 1) of `base`: alternately right / left of it in

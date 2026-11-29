@@ -874,6 +874,7 @@ impl ApplicationHandler for App {
         let size = window.inner_size();
         let surface = WindowSurface::configure(&gpu, surface, size.width, size.height, self.args.vsync).expect("configure surface");
         let mut mods = load_mods_with(&self.args, &platform.workshop_dirs());
+        crate::resolve_mode_query(&mut self.args, &mods);
         let (world, net, me) = crate::build_match(&self.args, &mut mods, self.net_boot.take());
         let mut renderer =
             Renderer::new_with_quality(&gpu.device, &gpu.queue, surface.config.format, size.width, size.height, &world, self.args.quality);
