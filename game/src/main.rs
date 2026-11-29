@@ -24,6 +24,7 @@
 //!   stackshot --adapter low-power|high-performance|NAME   pick the GPU (NAME = part of the adapter name, e.g. radeon)
 //!
 //!   stackshot --play / --menu                       skip the menu (match vs bot) / force the menu
+//!   stackshot --sandbox                             sandbox: give yourself any card (C / Select), invincibility, target dummy
 //!   stackshot --mute                                no audio; --audio-dump out.wav mixes a headless run to a WAV
 //!   stackshot --shot m.png --screen main            headless: render a menu screen (main, local, online, settings, ...)
 //!
@@ -105,6 +106,8 @@ pub(crate) struct Args {
     /// Skip the menu (match vs bot) / force the menu.
     play: bool,
     menu: bool,
+    /// Start in a sandbox match.
+    sandbox: bool,
     /// Headless: draw this front-end screen over the frame.
     screen: Option<String>,
     quality_set: bool,
@@ -158,6 +161,7 @@ fn parse_args() -> Args {
         mute: false,
         audio_dump: None,
         play: false,
+        sandbox: false,
         menu: false,
         screen: None,
         quality_set: false,
@@ -177,6 +181,7 @@ fn parse_args() -> Args {
                 a.vsync_set = true;
             }
             "--play" => a.play = true,
+            "--sandbox" => a.sandbox = true,
             "--menu" => a.menu = true,
             "--screen" => a.screen = it.next(),
             "--colorblind" => a.colorblind = true,
@@ -301,7 +306,7 @@ fn parse_args() -> Args {
             "--ff" => a.ruleset.friendly_fire_bullets = true,
             "--respawn" => a.ruleset.respawn_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5),
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(32).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(33).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             other => eprintln!("unknown argument: {other}"),
@@ -623,6 +628,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         "controls" => frontend::Screen::Controls,
         "mods" => frontend::Screen::Mods,
         "pause" => frontend::Screen::Pause,
+        "sandbox" => frontend::Screen::Sandbox,
         _ => frontend::Screen::Main,
     });
     if let Some(s) = screen {
@@ -703,6 +709,16 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
             hud_opts,
         );
         if front.active() {
+            // `--screen sandbox`: player 0's cards (`--cards0`) as the sandbox target.
+            let sb_view = frontend::SandboxView {
+                target: 0,
+                players: world.players.len(),
+                me: 0,
+                opponent_bot: false,
+                invincible: true,
+                drafts: false,
+                held: world.players[0].cards.iter().filter_map(|&c| world.cards.get(c).map(|c| c.id.clone())).collect(),
+            };
             let ctx = frontend::Ctx {
                 pads: &fake_pads,
                 maps: &maps,
@@ -713,6 +729,8 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
                 lobby_lines: &lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: None,
+                steam_lobby: false,
+                sandbox: (screen == Some(frontend::Screen::Sandbox)).then_some(&sb_view),
             };
             let mut set = set.clone();
             front.update(&[], "", None, &mut set, &ctx, 1.0 / 60.0);
@@ -863,6 +881,32 @@ fn workshop_upload(platform: &mut dyn ss_platform::Platform, dir: &std::path::Pa
     }
 }
 
+/// The window's event loop. On Linux under Steam the window is X11 (XWayland on a
+/// Wayland desktop): the Steam overlay (Shift+Tab: invites, "Join Game", chat) only
+/// draws over X11 windows, so a native Wayland window would silently lose it.
+/// `STACKSHOT_WAYLAND=1` keeps native Wayland; without a `DISPLAY` there is no choice.
+fn event_loop(steam: bool) -> EventLoop<()> {
+    #[cfg(target_os = "linux")]
+    if force_x11(steam, std::env::var_os("DISPLAY").is_some(), std::env::var_os("STACKSHOT_WAYLAND").is_some()) {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        match EventLoop::builder().with_x11().build() {
+            Ok(el) => {
+                println!("window: X11 (for the Steam overlay)");
+                return el;
+            }
+            Err(e) => eprintln!("window: X11 unavailable ({e}); the Steam overlay may not show"),
+        }
+    }
+    let _ = steam;
+    EventLoop::new().expect("event loop")
+}
+
+/// Use X11 instead of native Wayland: running with Steam, an X server (or XWayland) is there, not overridden.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn force_x11(steam: bool, display: bool, wayland_override: bool) -> bool {
+    steam && display && !wayland_override
+}
+
 fn main() {
     let args = parse_args();
     if let Some(path) = args.shot.clone() {
@@ -886,7 +930,7 @@ fn main() {
     let mut args = args;
     merge_settings(&mut args, &mut settings);
     ss_core::profile::start();
-    let event_loop = EventLoop::new().expect("event loop");
+    let event_loop = event_loop(platform.online_services());
     // `--host` / `--join` run the lobby inside the window (the menu's lobby screen), like the menu does.
     let mut app = app::App { args, game: None, net_boot: None, platform: Some(platform), settings };
     event_loop.run_app(&mut app).expect("run app");

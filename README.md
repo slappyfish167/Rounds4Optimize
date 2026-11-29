@@ -48,8 +48,9 @@ Everything is original: the shapes, faces, palette and names are ours; the refer
 Requires a Rust toolchain (stable, 1.85+) and a Vulkan, Metal or DX12 capable GPU.
 
 ```sh
-cargo run --release                         # main menu: quick match, local 2-16 players, online, settings, mods
+cargo run --release                         # main menu: quick match, local 2-16 players, sandbox, online, settings, mods
 cargo run --release -- --play               # skip the menu: keyboard + mouse vs bot
+cargo run --release -- --sandbox            # sandbox: give yourself any card (C / Select), invincibility, target dummy
 cargo run --release -- --play --players 4   # 4 players (you + 3 bots); controllers are assigned in the menu
 cargo run --release -- --bots --players 16  # a 16-bot free-for-all
 cargo run --release --features tracy        # with Tracy profiler zones (connect Tracy 0.15)
@@ -85,6 +86,22 @@ cargo run --release --features steam -- --workshop-upload mods/my_mod  # publish
 **Gamepad** (any standard pad; a Steam Deck through Steam Input's gamepad template): left stick / d-pad move · right stick aim
 (the last aim is kept) · `RT`/`RB` fire · `LT`/`B` tap = parry, hold = block · `A`/`LB` jump · `X`/`Y` ability · `Start` pause.
 In the card-pick and law-vote screens: `A`/`D` or the stick choose, `Space`/`LMB`/`A` confirm. Menus take keyboard, mouse and pads.
+
+### Sandbox
+
+**Main menu → SANDBOX** (or `--sandbox`) starts an endless practice match against a target dummy, with the card menu open. In the
+match, `C` (`Select` on a pad, or the pause menu) reopens it. From there you can:
+
+- **Give or take any card**, mods included: `Right`/`Enter`/`A` adds a copy, `Left`/`Backspace`/`X` removes one. Class and tier
+  requirements don't apply. **SEARCH** filters by name, id or class (`rubber`, `pyromancer`).
+- Pick **who gets the cards** (you or the opponent), and make either player **invincible**. Invincible players still take hits,
+  knockback and on-hit triggers, just no damage. You start invincible.
+- Switch the opponent between a **target dummy** (stands still) and a **bot that fights back**.
+- **Reset the round** (heal, respawn, clear the arena; cards stay) or **clear** a player's cards.
+- Turn **round-end drafts** back on (off by default, so the dummy doesn't pick up cards).
+
+Rounds restart forever (scores stay 0-0, no laws), and achievements are off. The sandbox is local only: invincibility lives in
+`World::invincible`, which online matches never set.
 
 ## Test & benchmark
 
@@ -435,7 +452,9 @@ Behind `--features steam` (steamworks-rs; the default build has no Steam depende
 lobbies with overlay invites and join-from-friends-list (verified mod set, version and initial state); P2P over Steam Datagram Relay
 for the rollback netcode; 15 achievements and 14 stats that only count confirmed frames; rich presence; Workshop (subscribed mods load
 automatically, `--workshop-upload`, auto-download of a host's mods); overlay pause; Steam Deck fullscreen; packaging and SteamPipe scripts; a
-golden cross-platform checksum test in CI. Details, the partner-site checklist and what still needs a real Steam account to verify:
+golden cross-platform checksum test in CI. Joining through the Shift+Tab overlay was hardened: on Linux the window is X11 under Steam so
+the overlay can draw, *Join Game* opens the lobby screen from anywhere (menus, local and sandbox matches), held keys are released when
+the overlay opens, and the pause / lobby menus have **INVITE FRIENDS**. Details, the partner-site checklist and what still needs a real Steam account to verify:
 [`STEAM.md`](STEAM.md).
 
 ## M6 report: rollback netcode

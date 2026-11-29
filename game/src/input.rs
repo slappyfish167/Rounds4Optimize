@@ -48,6 +48,9 @@ pub enum Action {
     Pause,
     /// Text fields.
     Backspace,
+    /// Select on a pad, C on the keyboard in a match: the sandbox card menu in a
+    /// sandbox match; menus treat it as Back.
+    Cards,
 }
 
 /// Keyboard + mouse held state.
@@ -186,7 +189,8 @@ impl Input {
                         Button::South => Some(Action::Confirm),
                         Button::East => Some(Action::Back),
                         Button::Start => Some(Action::Pause),
-                        Button::Select => Some(Action::Back),
+                        // Back in menus; opens the sandbox card menu in a sandbox match (B blocks there).
+                        Button::Select => Some(Action::Cards),
                         // Reset a rules row / delete a saved preset (Backspace on keyboards).
                         Button::West => Some(Action::Backspace),
                         Button::DPadUp => Some(Action::Up),

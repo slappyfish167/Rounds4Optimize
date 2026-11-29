@@ -13,8 +13,11 @@ use ss_net::lobby::{Client, ClientStatus, Host, HostStatus, Route, Setup, check_
 use ss_render::color::{Style, Theme};
 use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
 use ss_sim::bot::Bot;
+use ss_sim::card_filter::CardGroup;
 use ss_sim::events::VisualEvent;
-use ss_sim::{CardFilter, MAX_PLAYERS, PlayerInput, World};
+use ss_sim::ruleset::LawMode;
+use ss_sim::world::RoundPhase;
+use ss_sim::{CardFilter, MAX_PLAYERS, PlayerInput, Ruleset, World};
 use ss_vfx::{Quality, SliderKind};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -22,7 +25,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use crate::frontend::{Cmd, Ctx, Front, Screen, SlotChoice};
+use crate::frontend::{Cmd, Ctx, Front, SandboxCmd, SandboxView, Screen, SlotChoice};
 use crate::input::{Action, Input, Source};
 use crate::settings::Settings;
 use crate::{
@@ -36,15 +39,41 @@ pub enum Control {
     Keyboard,
     Pad(usize),
     Bot,
+    /// Sandbox target dummy: stands still while fighting (a bot still drafts / votes for it).
+    Dummy,
 }
 
 impl Control {
+    /// A person on this machine drives it.
+    fn human(self) -> bool {
+        matches!(self, Control::Keyboard | Control::Pad(_))
+    }
+
     fn from_source(s: Source) -> Self {
         match s {
             Source::Pad(p) => Control::Pad(p),
             _ => Control::Keyboard,
         }
     }
+}
+
+/// Sandbox match state (offline only; the world is rebuilt without it for any other match).
+#[derive(Clone, Copy, Debug)]
+struct Sandbox {
+    /// Player that gets the cards.
+    target: usize,
+    /// Invincible players (bit per index), mirrored into `World::invincible` every frame.
+    invincible: u32,
+    drafts: bool,
+}
+
+/// Every card group off: the draft is skipped (cards given directly ignore the filter).
+fn no_draft_filter() -> CardFilter {
+    let mut f = CardFilter::default();
+    for g in CardGroup::all() {
+        f.set_group(g, false);
+    }
+    f
 }
 
 /// A plain-UDP lobby in progress (polled every frame; never blocks the window).
@@ -110,6 +139,9 @@ pub struct Game {
     pads: Vec<(usize, String)>,
     hp_last: [f32; MAX_PLAYERS],
     alive_last: [bool; MAX_PLAYERS],
+    sandbox: Option<Sandbox>,
+    /// What the sandbox screen shows (refreshed each frame while a menu is open).
+    sandbox_view: SandboxView,
 }
 
 impl Game {
@@ -139,6 +171,7 @@ impl Game {
             let typed = std::mem::take(&mut self.input.typed);
             let maps = self.mods.map_names();
             let steam_note = "STEAM LOBBIES NEED A STEAM BUILD WITH THE STEAM CLIENT RUNNING";
+            self.refresh_sandbox_view();
             let ctx = Ctx {
                 pads: &self.pads,
                 maps: &maps,
@@ -149,6 +182,8 @@ impl Game {
                 lobby_lines: &self.lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: self.input.gilrs_error.as_deref(),
+                steam_lobby: self.glue.in_lobby(),
+                sandbox: self.sandbox.is_some().then_some(&self.sandbox_view),
             };
             let cmds = self.front.update(&actions, &typed, mouse, &mut self.settings, &ctx, dt as f32);
             for c in cmds {
@@ -158,6 +193,11 @@ impl Game {
             self.input.keys.release();
             self.front.open(Screen::Pause);
             self.audio.ui(ss_audio::SoundId::UiConfirm);
+        } else if self.sandbox.is_some() && actions.iter().any(|(_, a)| *a == Action::Cards) {
+            // C on the keyboard, Select on a pad (B blocks in a match, so not Back).
+            self.input.keys.release();
+            self.front.open(Screen::Sandbox);
+            self.audio.ui(ss_audio::SoundId::UiConfirm);
         }
         for s in self.front.sfx.drain(..) {
             self.audio.ui(s);
@@ -165,7 +205,7 @@ impl Game {
 
         // Platform: callbacks, lobby progress, invites, presence, stats.
         let mut reqs = std::mem::take(&mut self.requests);
-        self.glue.frame(&self.world, self.me, self.net.is_some(), self.mods.set.hash, &mut reqs);
+        self.glue.frame(&self.world, self.me, self.net.is_some(), &mut reqs);
         for r in reqs.drain(..) {
             self.handle_request(r);
         }
@@ -173,6 +213,9 @@ impl Game {
         self.poll_udp();
         if self.front.screen() == Some(Screen::Lobby) && self.udp.is_none() {
             self.lobby_lines = self.glue.lines();
+        }
+        if let Some(sb) = &self.sandbox {
+            self.world.invincible = sb.invincible;
         }
         // Offline matches pause under the pause menu and the Steam overlay (netplay can't pause).
         let paused = !self.attract && self.front.active();
@@ -225,6 +268,9 @@ impl Game {
         let c = if self.attract { Control::Bot } else { self.controls.get(i).copied().unwrap_or(Control::Bot) };
         match c {
             Control::Bot => self.bots[i].think(&self.world, i),
+            // The dummy stands still; drafts and votes still need someone to choose.
+            Control::Dummy if self.world.phase == RoundPhase::Fighting => PlayerInput::default(),
+            Control::Dummy => self.bots[i].think(&self.world, i),
             _ if menu_open => PlayerInput::default(),
             Control::Keyboard => self.input.keys.to_input(&self.world, &self.renderer, i),
             Control::Pad(p) => {
@@ -277,6 +323,13 @@ impl Game {
             };
             feed_visuals(&mut sinks, self.world.tick, self.world.visuals.as_slice());
             self.world.visuals.clear();
+            if self.sandbox.is_some() && self.world.phase == RoundPhase::Fighting {
+                // Endless: rounds restart forever (a match is won at `rounds_to_win`).
+                for p in &mut self.world.players {
+                    p.score = 0;
+                }
+                self.world.team_scores.fill(0);
+            }
             self.glue.observe(&self.world);
             self.glue.commit(self.world.tick);
         }
@@ -361,6 +414,8 @@ impl Game {
                 lobby_lines: &self.lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: self.input.gilrs_error.as_deref(),
+                steam_lobby: self.glue.in_lobby(),
+                sandbox: self.sandbox.is_some().then_some(&self.sandbox_view),
             };
             self.front.draw(&mut self.renderer, &self.settings, &ctx, !self.attract, &mut self.line);
         }
@@ -460,7 +515,95 @@ impl Game {
                 self.front.open(Screen::Mods);
                 self.perf.toast(format!("MODS RELOADED ({} problem(s))", self.mods.problems.len()));
             }
+            Cmd::Invite => {
+                if let Some(why) = self.glue.invite() {
+                    self.perf.toast(why);
+                }
+            }
+            Cmd::Sandbox(c) => self.sandbox_cmd(c),
         }
+    }
+
+    /// Start a sandbox: the given device vs a target dummy, endless rounds, no drafts,
+    /// invincible by default; cards come from the sandbox menu (C / Select).
+    pub fn start_sandbox(&mut self, me: Control) {
+        let mut rules = Ruleset { rounds_to_win: 20, law_mode: LawMode::Off, ..Ruleset::default() };
+        rules.validate();
+        let map = self.args.map.clone().or_else(|| self.mods.map_names().get(self.front.local.map).cloned());
+        self.start_local(vec![me, Control::Dummy], map, rules, &no_draft_filter());
+        self.glue.untrack();
+        self.sandbox = Some(Sandbox { target: self.me, invincible: 1 << self.me, drafts: false });
+        self.world.invincible = 1 << self.me;
+        let key = if matches!(me, Control::Pad(_)) { "SELECT" } else { "C" };
+        self.perf.toast(format!("SANDBOX: PRESS {key} TO GIVE YOURSELF CARDS"));
+        self.front.open(Screen::Sandbox);
+    }
+
+    fn refresh_sandbox_view(&mut self) {
+        let Some(sb) = &self.sandbox else { return };
+        let w = &self.world;
+        let target = sb.target.min(w.players.len().saturating_sub(1));
+        let v = &mut self.sandbox_view;
+        v.target = target;
+        v.players = w.players.len();
+        v.me = self.me;
+        v.opponent_bot = self.controls.iter().enumerate().any(|(i, c)| i != self.me && *c == Control::Bot);
+        v.invincible = sb.invincible & (1 << target) != 0;
+        v.drafts = sb.drafts;
+        v.held.clear();
+        if let Some(p) = w.players.get(target) {
+            v.held.extend(p.cards.iter().filter_map(|&c| w.cards.get(c).map(|c| c.id.clone())));
+        }
+    }
+
+    fn sandbox_cmd(&mut self, c: SandboxCmd) {
+        if let SandboxCmd::Start(src) = c {
+            self.start_sandbox(Control::from_source(src));
+            return;
+        }
+        let Some(sb) = self.sandbox.as_mut() else { return };
+        let n = self.world.players.len();
+        let target = sb.target.min(n - 1);
+        match c {
+            SandboxCmd::Start(_) => {}
+            SandboxCmd::Give(id) => match self.world.cards.index_of(&id) {
+                Some(card) => self.world.give_card(target, card),
+                None => self.perf.toast(format!("NO CARD {}", id.to_uppercase())),
+            },
+            SandboxCmd::Take(id) => {
+                if let Some(card) = self.world.cards.index_of(&id) {
+                    self.world.take_card(target, card);
+                }
+            }
+            SandboxCmd::Clear => self.world.clear_cards(target),
+            SandboxCmd::Target(d) => sb.target = (target as i32 + d).rem_euclid(n as i32) as usize,
+            SandboxCmd::Opponent => {
+                for (i, ctl) in self.controls.iter_mut().enumerate() {
+                    if i != self.me {
+                        *ctl = match *ctl {
+                            Control::Dummy => Control::Bot,
+                            Control::Bot => Control::Dummy,
+                            other => other,
+                        };
+                    }
+                }
+            }
+            SandboxCmd::Invincible => {
+                sb.invincible ^= 1 << target;
+                self.world.invincible = sb.invincible;
+            }
+            SandboxCmd::Drafts => {
+                sb.drafts = !sb.drafts;
+                let f = if sb.drafts { CardFilter::default() } else { no_draft_filter() };
+                self.world.cards.set_filter(f);
+            }
+            SandboxCmd::ResetRound => {
+                self.world.new_round();
+                self.visuals = Visuals::new();
+                self.input.keys.release();
+            }
+        }
+        self.refresh_sandbox_view();
     }
 
     fn reload_mods(&mut self) {
@@ -527,6 +670,7 @@ impl Game {
     }
 
     fn after_new_world(&mut self) {
+        self.sandbox = None;
         self.timestep = FixedTimestep::default();
         self.bots = (0..MAX_PLAYERS as u64).map(|i| Bot::new(random_seed() ^ (i + 1))).collect();
         self.audio.stop_all();
@@ -558,16 +702,16 @@ impl Game {
         self.net = None;
         self.udp = None;
         self.world = make_world_filtered(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), &ruleset, false, false, card_filter);
-        self.me = controls.iter().position(|c| *c != Control::Bot).unwrap_or(0);
+        self.me = controls.iter().position(|c| c.human()).unwrap_or(0);
         self.controls = controls;
         self.attract = false;
         self.front.close();
         self.after_new_world();
         self.glue.untrack();
-        if self.fair() && self.controls.iter().any(|c| *c != Control::Bot) {
+        if self.fair() && self.controls.iter().any(|c| c.human()) {
             self.glue.track(&self.world, self.me, false, ss_sim::cards::CardPool::builtin().len());
         }
-        let humans = self.controls.iter().filter(|c| **c != Control::Bot).count();
+        let humans = self.controls.iter().filter(|c| c.human()).count();
         let rs = &self.world.ruleset;
         let cards = if card_filter.is_empty() { String::new() } else { format!(", {}", card_filter.summary()) };
         match self.world.map.spawn_warning(n as usize) {
@@ -749,6 +893,15 @@ impl Game {
                 }
             }
             Request::Start { transport, me, setup } => self.start_online(transport, me, &setup),
+            Request::Join(id) => {
+                // From an invite or "Join Game" (Shift+Tab overlay or friends list): leave any
+                // local match or UDP lobby and show the Steam lobby screen.
+                if !self.attract || self.udp.is_some() {
+                    self.enter_attract();
+                }
+                self.command(Cmd::SteamJoin(id));
+            }
+            Request::ReleaseInput => self.input.keys.release(),
             Request::ReloadMods { lobby } => {
                 self.reload_mods();
                 let in_menu = self.attract;
@@ -845,6 +998,7 @@ impl App {
             || a.particles.is_some()
             || a.cards.iter().any(|c| !c.is_empty())
             || a.law.is_some()
+            || a.sandbox
             || a.map.is_some()
             || (a.quit_after.is_some() && !a.menu)
     }
@@ -945,6 +1099,8 @@ impl ApplicationHandler for App {
             pads: Vec::new(),
             hp_last: [0.0; MAX_PLAYERS],
             alive_last: [false; MAX_PLAYERS],
+            sandbox: None,
+            sandbox_view: SandboxView::default(),
         };
         game.front.presets = crate::settings::presets::load();
         game.apply_settings();
@@ -972,7 +1128,9 @@ impl ApplicationHandler for App {
                 }
                 _ => {}
             }
-            if let Some(players) = a.steam_host {
+            if a.sandbox {
+                game.start_sandbox(Control::Keyboard);
+            } else if let Some(players) = a.steam_host {
                 game.steam_host(players);
             } else if let Some(id) = a.steam_join.or_else(|| game.glue.p.launch_lobby()) {
                 game.enter_attract();
@@ -1081,6 +1239,9 @@ impl ApplicationHandler for App {
                     KeyCode::KeyW | KeyCode::Space | KeyCode::ArrowUp => k.jump = down,
                     KeyCode::KeyS => k.block = down,
                     KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::KeyE => k.ability = down,
+                    // Shift+Tab opens the Steam overlay: that Shift wasn't meant as the ability.
+                    KeyCode::Tab => k.ability = false,
+                    KeyCode::KeyC if down && !event.repeat => g.input.push(Source::Keyboard, Action::Cards),
                     KeyCode::F3 if down && !event.repeat => g.show_perf = !g.show_perf,
                     KeyCode::KeyT if down && !event.repeat => {
                         let next = g.renderer.theme.next();

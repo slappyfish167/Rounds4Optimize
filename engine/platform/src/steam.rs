@@ -12,6 +12,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,7 @@ use steamworks::networking_messages::NetworkingMessages;
 use steamworks::networking_types::{NetworkingIdentity, SendFlags};
 use steamworks::{
     AppId, CallbackHandle, Client, DownloadItemResult, FileType, GameLobbyJoinRequested, GameOverlayActivated,
-    GameRichPresenceJoinRequested, ItemState, LobbyId, LobbyType, PublishedFileId, SteamId,
+    GameRichPresenceJoinRequested, ItemState, LobbyId, LobbyType, NewUrlLaunchParameters, PublishedFileId, SteamId,
 };
 
 use crate::lobby_flow::LobbyBackend;
@@ -118,6 +119,8 @@ pub struct SteamPlatform {
     allowed: Arc<Mutex<Vec<u64>>>,
     deck: bool,
     name: String,
+    /// `steam://run/<app>//+connect_lobby <id>` arrived while running: read the launch command line.
+    url_launch: Arc<AtomicBool>,
 }
 
 impl SteamPlatform {
@@ -140,6 +143,10 @@ impl SteamPlatform {
                 push(&ev, PlatformEvent::JoinLobby(id));
             }
         }));
+        // "Join game" from a web page / chat link while the game runs.
+        let url_launch = Arc::new(AtomicBool::new(false));
+        let flag = url_launch.clone();
+        handles.push(client.register_callback(move |_: NewUrlLaunchParameters| flag.store(true, Ordering::Relaxed)));
         let ev = events.clone();
         handles.push(client.register_callback(move |e: DownloadItemResult| {
             if e.error.is_none() && e.app_id == AppId(app_id()) {
@@ -161,7 +168,7 @@ impl SteamPlatform {
         let deck = client.utils().is_steam_running_on_steam_deck() || std::env::var("SteamDeck").is_ok_and(|v| v == "1");
         let name = client.friends().name();
         let lobby = SteamLobby { client: client.clone(), id: Arc::new(Mutex::new(None)), me };
-        Ok(Started::Ready(Self { client, events, _handles: handles, lobby, allowed, deck, name }))
+        Ok(Started::Ready(Self { client, events, _handles: handles, lobby, allowed, deck, name, url_launch }))
     }
 
     pub fn client(&self) -> &Client {
@@ -269,6 +276,11 @@ impl Platform for SteamPlatform {
     }
     fn pump(&mut self) {
         self.client.run_callbacks();
+        if self.url_launch.swap(false, Ordering::Relaxed)
+            && let Some(id) = parse_connect(&self.client.apps().launch_command_line())
+        {
+            push(&self.events, PlatformEvent::JoinLobby(id));
+        }
     }
     fn poll_event(&mut self) -> Option<PlatformEvent> {
         self.events.lock().ok()?.pop_front()
@@ -303,6 +315,9 @@ impl Platform for SteamPlatform {
         if let Some(l) = self.lobby.lid() {
             self.client.friends().activate_invite_dialog(l);
         }
+    }
+    fn overlay_enabled(&self) -> Option<bool> {
+        Some(self.client.utils().is_overlay_enabled())
     }
 
     fn workshop_dirs(&self) -> Vec<PathBuf> {

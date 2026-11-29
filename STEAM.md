@@ -19,8 +19,8 @@ line. It never refuses to start.
 |---|---|
 | **Init / relaunch** | `SteamAPI_InitFlat` via `Client::init_app(app id)`. A shipped build (app id ≠ 480) started outside Steam calls `RestartAppIfNecessary` and exits so Steam relaunches it (`STACKSHOT_NO_RESTART=1` skips this while developing). |
 | **Callbacks** | Manual dispatch once per frame (`Platform::pump`). |
-| **Overlay** | Works with the Vulkan / DX12 / Metal swapchain (nothing to hook). Opening it **pauses** an offline match; online matches can't pause. |
-| **Lobbies + invites** | `--steam-host [N]` creates a friends-only lobby and opens the invite dialog. You play a practice match against a bot until friends arrive, then the online match starts. Accepting an invite or using *Join Game* in the friends list works while the game runs (`GameLobbyJoinRequested`, `GameRichPresenceJoinRequested`) and at launch (`+connect_lobby <id>`). |
+| **Overlay** | Works with the Vulkan / DX12 / Metal swapchain (nothing to hook). Opening it **pauses** an offline match; online matches can't pause. Held keys and buttons are released when it opens or closes (Shift+Tab starts with Shift, the ability key, and key-ups typed into the overlay never reach the game; `Tab` also cancels a held Shift). **Linux:** the Steam overlay only draws over X11 windows, so a Steam build opens an X11 window (XWayland on a Wayland desktop) whenever `DISPLAY` is set; `STACKSHOT_WAYLAND=1` keeps native Wayland, without the overlay. About 8 s after start the game asks Steam whether the overlay hooked the window (`IsOverlayEnabled`); if not, it says so once (toast + console) and the lobby hints point at the Steam friends list instead. |
+| **Lobbies + invites** | `--steam-host [N]` creates a friends-only lobby and opens the invite dialog. You play a practice match against a bot until friends arrive, then the online match starts. **INVITE FRIENDS** in the pause menu (while hosting) and on the lobby screen reopens the dialog. Accepting an invite or using *Join Game* (Shift+Tab overlay or the Steam friends list) works while the game runs (`GameLobbyJoinRequested`, `GameRichPresenceJoinRequested`, and `NewUrlLaunchParameters` for `steam://run/<app>//+connect_lobby <id>` links) and at launch (`+connect_lobby <id>`). A join from inside a local, sandbox or practice match leaves it and opens the lobby screen (with CANCEL); during an online match it's refused with a toast. Steam can report one click twice (lobby invite + rich presence connect), so a request for the lobby we're already in or joining is ignored. Every member of a lobby that's still filling up advertises it (`connect`), so friends of any member can join, not only the host's. |
 | **Match verification** | The host publishes sim version, mod-set hash, Workshop ids and the match setup as lobby data. Joiners refuse a different version or mod set, then compare the **initial state checksum** of the world they build, before the match starts (`lobby_flow.rs`). |
 | **P2P networking** | `SteamTransport` carries the rollback netcode's packets over `ISteamNetworkingMessages` (Steam Datagram Relay): NAT traversal, relayed routes, no IP addresses exposed. Unreliable, no Nagle; the netcode resends inputs itself. Only lobby members can open a session. |
 | **Achievements + stats** | 15 achievements, 14 stats (tables below). Progress comes from deterministic per-player counters in the sim (`World::career`). The tracker only **commits frames whose inputs are confirmed**, so a rollback can never award a mispredicted kill. Stats upload at most once a minute, or right away when something unlocks. Off for stress tests, debug cards / laws, bots and the VFX editor. |
@@ -105,6 +105,10 @@ Verified in this environment (Linux, no Steam client):
   - the rich-presence tokens exist in the VDF;
   - connect-string parsing;
   - `workshop_id` is written to `mod.toml`.
+  - the join glue over a fake platform (`game/src/platform_glue.rs`): *Join Game* reaches the game (which opens the lobby screen)
+    instead of joining behind the menu; a repeated request for the lobby being joined is ignored and a different one isn't;
+    joins wait for an online match to end; the overlay opening and closing releases held input; a missing overlay is reported once
+    and INVITE FRIENDS explains the friends-list fallback.
 - The golden checksums are identical with 1 and 8 threads and in debug and release builds.
 
 **Not verified** (needs a Steam account, a running Steam client and, for achievements, our own app id). None of these could run here:
@@ -112,7 +116,8 @@ Verified in this environment (Linux, no Steam client):
 - a real lobby, an invite, or a P2P match over Steam Datagram Relay;
 - achievements and stats reaching Steam, rich presence showing in the friends list;
 - Workshop create / upload / subscribe / download;
-- overlay pause;
+- overlay pause, and Shift+Tab *Join Game* / invites end to end (including the X11 window under Steam on a Wayland desktop, and
+  `IsOverlayEnabled` reporting true once the overlay hooks the window);
 - Steam Deck behaviour, including the built-in controls through Steam Input (no Deck or controller was available);
 - Windows / macOS packaging;
 - the CI workflow itself (it runs when pushed to GitHub).
