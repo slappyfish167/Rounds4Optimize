@@ -88,12 +88,11 @@ fn golden_teams_checksum() {
     assert_eq!(got, GOLDEN_TEAMS, "teams sim output changed (or this platform is not bit-identical)");
 }
 
-// SIM_VERSION 4: the 16-player cap and the ruleset/teams branch merged. Both branches
-// changed only the checksum layout for Classic matches (each verified that on its own);
-// the constants below were re-recorded on the merged build (duel, crowd and teams equal
-// the ruleset branch exactly, so the cap change left 2-player and teams matches unchanged).
-const GOLDEN_FOUR: u64 = 0x8bc901d667e0ad52;
-const GOLDEN_SIXTEEN: u64 = 0xc6d493371352b187;
-const GOLDEN_DUEL: u64 = 0x1541c61b677ada44;
-const GOLDEN_CROWD: u64 = 0x01c9cb32a773a451;
-const GOLDEN_TEAMS: u64 = 0x21f1ec2e6f4d3211;
+// SIM_VERSION 5: the 16-player cap, the ruleset/teams branch and card categories merged
+// (each branch verified its own change on its own); re-recorded on the merged build. The card
+// branch changes behaviour (new cards in the draft pool, stat order by card id), so every value moved.
+const GOLDEN_FOUR: u64 = 0x44596b3e42dd8093;
+const GOLDEN_SIXTEEN: u64 = 0xa445dc85b7532f6d;
+const GOLDEN_DUEL: u64 = 0xdad9af5bc7cf98b5;
+const GOLDEN_CROWD: u64 = 0xf234b3d5e5101916;
+const GOLDEN_TEAMS: u64 = 0xd4f21730f9ada046;

@@ -9,12 +9,26 @@ use ss_sim::bot::Bot;
 use ss_sim::{SimConfig, World};
 
 fn world(setup: &Setup) -> World {
-    World::new(SimConfig { seed: setup.seed, players: setup.players, ruleset: setup.ruleset, ..Default::default() })
+    World::new(SimConfig {
+        seed: setup.seed,
+        players: setup.players,
+        ruleset: setup.ruleset,
+        card_filter: setup.card_filter.clone(),
+        ..Default::default()
+    })
 }
 
 fn setup() -> (Setup, u64) {
     let ruleset = ss_sim::Ruleset { rounds_to_win: 3, ..Default::default() };
-    let mut s = Setup { seed: 4242, players: 2, input_delay: 3, map: "Foundry".into(), ruleset, initial_checksum: 0 };
+    let mut s = Setup {
+        seed: 4242,
+        players: 2,
+        input_delay: 3,
+        map: "Foundry".into(),
+        ruleset,
+        initial_checksum: 0,
+        card_filter: Default::default(),
+    };
     s.initial_checksum = world(&s).checksum();
     (s, 0xFEED_FACE_CAFE_BEEF)
 }
@@ -120,6 +134,32 @@ fn initial_state_mismatch_is_refused_by_the_client() {
     assert!(client.confirm(s.initial_checksum ^ 1).unwrap_err().contains("initial state mismatch"));
     // A refused client reports the reason and the host forgets it.
     assert!(matches!(client.poll(), ClientStatus::Rejected(_)));
+}
+
+#[test]
+fn welcome_carries_the_card_filter() {
+    let (mut s, hash) = setup();
+    s.card_filter.set_category(ss_sim::cards::Category::Ability, false);
+    for id in ["core:berserker", "core:minelayer", "parry:mirror_split"] {
+        s.card_filter.set_card(id, false);
+    }
+    s.initial_checksum = world(&s).checksum();
+    let mut host = Host::new("127.0.0.1:0", s.clone(), hash).unwrap();
+    let mut client = Client::connect(&host.local_addr().to_string(), hash).unwrap();
+    let (_, got) = wait("welcome", || {
+        host.poll();
+        match client.poll() {
+            ClientStatus::Welcomed(i, st) => Some((i, st)),
+            _ => None,
+        }
+    });
+    assert_eq!(got.card_filter.disabled_categories, s.card_filter.disabled_categories);
+    assert_eq!(got.card_filter.disabled_cards.len(), 3);
+    // The client's world, built from the received setup, passes the initial-state check;
+    // a client that ignored the filter would not.
+    client.confirm(world(&got).checksum()).unwrap();
+    let plain = Setup { card_filter: Default::default(), ..got };
+    assert_ne!(world(&plain).checksum(), s.initial_checksum);
 }
 
 #[test]

@@ -16,7 +16,9 @@ use ss_render::Renderer;
 use ss_render::color::{Style, hex};
 use ss_render::text::TextBatch;
 use ss_render::ui::{XInst, uik};
+use ss_sim::CardFilter;
 use ss_sim::MAX_PLAYERS;
+use ss_sim::cards::{CardPool, Category, Rarity};
 use ss_sim::laws::Law;
 use ss_sim::ruleset::{DraftStyle, LawMode, Mode, RULESET_SLOTS, Ruleset, StartAbility, TeamAssign, TimeoutRule};
 use ss_vfx::Quality;
@@ -41,6 +43,8 @@ pub enum Screen {
     Rules,
     RulesPage(RulesPage),
     Presets,
+    /// Host's draft filter: categories and single cards on/off.
+    CardPool,
 }
 
 impl Screen {
@@ -60,6 +64,7 @@ impl Screen {
             Screen::Rules => "MATCH RULES",
             Screen::RulesPage(p) => p.title(),
             Screen::Presets => "SAVED PRESETS",
+            Screen::CardPool => "CARD POOL",
         }
     }
 }
@@ -81,6 +86,15 @@ pub struct LocalSetup {
     pub map: usize,
     /// Mode and every custom rule (`rounds_to_win` is the FIRST TO row).
     pub ruleset: Ruleset,
+}
+
+/// One card in the card-pool screen (built from the loaded pool, mods included).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardRow {
+    pub id: String,
+    pub name: String,
+    pub rarity: Rarity,
+    pub category: Category,
 }
 
 /// What the game must do.
@@ -169,6 +183,13 @@ enum Id {
     PresetName,
     SavePreset,
     LoadPreset(u8),
+    CardPool,
+    CardsAll,
+    CardsReset,
+    /// Index into `Category::ALL`.
+    Category(u8),
+    /// Index into `Front::cards`.
+    Card(u16),
 }
 
 struct Item {
@@ -219,13 +240,19 @@ pub struct Front {
     pub text_focus: bool,
     /// Sounds to play (drained by the game).
     pub sfx: Vec<SoundId>,
+    /// The draft filter for local matches and games this player hosts.
+    pub card_filter: CardFilter,
+    /// Every loadable card, grouped by category (see [`Front::set_card_catalog`]).
+    cards: Vec<CardRow>,
+    /// The filter as it was when the card-pool screen opened ("reset").
+    filter_on_open: CardFilter,
+    /// First item drawn on screens too long to fit (Local with 16 slots, the card pool).
+    scroll: usize,
     hover: [f32; MAX_ROWS],
     opened_t: f32,
     time: f32,
     /// Drawn rows: (item index, centre, half size), for mouse hit tests.
     rows: Vec<(usize, Vec2, Vec2)>,
-    /// First item shown when a screen has more rows than fit (Local with 16 slots).
-    scroll: usize,
 }
 
 const MAX_ROWS: usize = 32;
@@ -253,11 +280,14 @@ impl Front {
             steam_id_text: String::new(),
             text_focus: false,
             sfx: Vec::new(),
+            card_filter: CardFilter::default(),
+            cards: Vec::new(),
+            filter_on_open: CardFilter::default(),
+            scroll: 0,
             hover: [0.0; MAX_ROWS],
             opened_t: 0.0,
             time: 0.0,
             rows: Vec::with_capacity(MAX_ROWS),
-            scroll: 0,
         }
     }
 
@@ -341,6 +371,7 @@ impl Front {
                 v.push(value(Id::Mode, "MODE", self.local.ruleset.mode.name().to_uppercase()));
                 v.push(value(Id::Rounds, "FIRST TO", rule_text(Rule::Rounds, &self.local.ruleset)));
                 v.push(item(Id::Rules, "CUSTOM RULES"));
+                v.push(self.card_pool_item());
                 v.push(item(Id::Start, "START"));
                 v.push(item(Id::Back, "BACK"));
                 v
@@ -350,6 +381,7 @@ impl Front {
                     value(Id::HostPlayers, "PLAYERS", self.host_players.to_string()),
                     value(Id::HostMode, "HOST MODE", self.host_rules.mode.name().to_uppercase()),
                     item(Id::HostRules, "HOST RULES"),
+                    self.card_pool_item(),
                     Item { text: true, ..value(Id::HostPort, "PORT", self.port_text.clone()) },
                     item(Id::Host, "HOST (LAN / UDP)"),
                     Item { text: true, ..value(Id::JoinAddr, "ADDRESS", self.join_text.clone()) },
@@ -396,6 +428,7 @@ impl Front {
             ],
             Screen::Controls => vec![item(Id::Back, "BACK")],
             Screen::Mods => vec![item(Id::Reload, "RELOAD MODS"), item(Id::Back, "BACK")],
+            Screen::CardPool => self.card_pool_items(),
             Screen::Pause => {
                 let mut v = vec![item(Id::Resume, "RESUME"), item(Id::Settings, "SETTINGS"), item(Id::Controls, "CONTROLS")];
                 v.push(item(Id::ToMenu, if ctx.online_match { "LEAVE MATCH" } else { "QUIT TO MENU" }));
@@ -538,8 +571,9 @@ impl Front {
         }
         // Hover easing.
         let k = 1.0 - (-dt * 16.0).exp();
+        let scroll = self.scroll;
         for (i, h) in self.hover.iter_mut().enumerate() {
-            let t = if i == cur { 1.0 } else { 0.0 };
+            let t = if i + scroll == cur { 1.0 } else { 0.0 };
             *h += (t - *h) * k;
         }
         out
@@ -612,6 +646,18 @@ impl Front {
             | Id::ResetPage
             | Id::SavePreset
             | Id::LoadPreset(_) => self.rules_activate(id),
+            Id::CardPool => {
+                self.filter_on_open = self.card_filter.clone();
+                go(self, Screen::CardPool)
+            }
+            Id::CardsAll => {
+                self.card_filter = CardFilter::default();
+                None
+            }
+            Id::CardsReset => {
+                self.card_filter = self.filter_on_open.clone();
+                None
+            }
             _ => None,
         }
     }
@@ -714,6 +760,7 @@ impl Front {
             Id::Colorblind => flip(&mut s.colorblind),
             Id::Tags => flip(&mut s.player_tags),
             Id::Rumble => flip(&mut s.rumble),
+            Id::Category(_) | Id::Card(_) => self.toggle_pool(id),
             _ => false,
         }
     }
@@ -782,6 +829,8 @@ impl Front {
             "TYPE TO EDIT   BACKSPACE DELETE   UP/DOWN MOVE"
         } else if matches!(screen, Screen::RulesPage(_) | Screen::Presets) {
             "UP/DOWN MOVE   LEFT/RIGHT CHANGE   BACKSPACE / X RESET   ESC / B BACK"
+        } else if screen == Screen::CardPool {
+            "UP/DOWN MOVE   LEFT/RIGHT OR ENTER / A: TOGGLE   ESC / B BACK"
         } else if screen == Screen::Local {
             "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER / A SELECT   START ON A PAD: JOIN   ESC / B BACK"
         } else {
@@ -804,26 +853,29 @@ impl Front {
             Some(v) => format!("< {v} >"),
             None => String::new(),
         };
+        // Long lists (the card pool) scroll at full text size; short ones shrink to fit.
+        let long = items.len() > MAX_ROWS;
         let mut rts = ts;
         let row_h = loop {
             let h = (12.0 * rts + 10.0 * u).max(20.0 * u);
-            if rts <= 1.0 || y + h * items.len() as f32 <= footer_top {
+            if long || rts <= 1.0 || y + h * items.len() as f32 <= footer_top {
                 break h;
             }
             rts -= 1.0;
         };
-        // Still too many rows (16 player slots on a small screen): show a window that
-        // follows the cursor, with "more" markers above / below.
-        let n_items = items.len().min(MAX_ROWS);
-        let mut visible = n_items;
+        // Too many rows (16 player slots on a small screen, the card pool): show a window
+        // that follows the cursor, with "more" markers above / below.
+        let n_items = items.len();
+        let mut visible = n_items.min(MAX_ROWS);
         let marker_h = 10.0 * rts;
-        if y + row_h * n_items as f32 > footer_top {
+        if n_items > MAX_ROWS || y + row_h * visible as f32 > footer_top {
             // Reserve a line above and below the window for the "more" markers.
             y += marker_h;
             visible = ((footer_top - y - marker_h) / row_h).floor().max(0.0) as usize;
-            visible = visible.clamp(3, n_items);
+            visible = visible.clamp(3.min(n_items), n_items.min(MAX_ROWS));
         }
-        let first = scroll_window(&mut self.scroll, cur, visible, n_items);
+        self.scroll = scroll_for(cur, self.scroll, visible, n_items);
+        let first = self.scroll;
         let more_above = first > 0;
         let more_below = first + visible < n_items;
         let ts_full = ts;
@@ -844,12 +896,13 @@ impl Front {
             let m = "^ MORE";
             r.text.draw(wf * 0.5 - TextBatch::width(m, ts) * 0.5, y - marker_h + 1.0 * u, ts, more_col, m);
         }
+        // `k`: item index (rows, cursor, mouse); `j`: shown row (slide-in, hover easing).
         for (j, (k, it)) in items.iter().enumerate().skip(first).take(visible).enumerate() {
             let slide = ((self.opened_t * 6.0 - j as f32 * 0.25).clamp(0.0, 1.0) - 1.0) * 30.0 * u;
             let c = Vec2::new(wf * 0.5 + slide, y + row_h * 0.5);
             let half = Vec2::new(half_w, row_h * 0.5 - gap * 0.5);
             self.rows.push((k, c, half));
-            let hv = self.hover[k];
+            let hv = self.hover[j];
             let sel = k == cur;
             let fill = if sel { [0.08 + 0.05 * hv, 0.09 + 0.05 * hv, 0.16 + 0.08 * hv, 0.92] } else { [0.03, 0.035, 0.07, 0.78] };
             let border = if sel { accent } else { [0.25, 0.28, 0.4, 0.6] };
@@ -972,24 +1025,10 @@ impl Front {
             Screen::Access => vec!["CHANGES APPLY IMMEDIATELY AND ARE SAVED WHEN YOU LEAVE".into()],
             Screen::Rules | Screen::RulesPage(_) | Screen::Presets => self.rules_info(s),
             Screen::Pause if ctx.online_match => vec!["ONLINE MATCHES KEEP RUNNING WHILE THIS MENU IS OPEN".into()],
+            Screen::CardPool => self.card_pool_info(),
             _ => Vec::new(),
         }
     }
-}
-
-/// Keep `cur` inside a `visible`-row window over `n` rows; returns the first shown row.
-fn scroll_window(scroll: &mut usize, cur: usize, visible: usize, n: usize) -> usize {
-    if visible >= n {
-        *scroll = 0;
-        return 0;
-    }
-    if cur < *scroll {
-        *scroll = cur;
-    } else if cur >= *scroll + visible {
-        *scroll = cur + 1 - visible;
-    }
-    *scroll = (*scroll).min(n - visible);
-    *scroll
 }
 
 // ---------------------------------------------------------------------- match rules
@@ -1615,6 +1654,120 @@ impl Front {
     }
 }
 
+/// Keep `cur` inside the `visible` rows starting at the returned index.
+fn scroll_for(cur: usize, scroll: usize, visible: usize, n: usize) -> usize {
+    if visible == 0 || n <= visible {
+        return 0;
+    }
+    // One row of context above/below the cursor where possible.
+    let lo = cur.saturating_sub(1);
+    let hi = (cur + 2).min(n);
+    let s = if lo < scroll {
+        lo
+    } else if hi > scroll + visible {
+        hi - visible
+    } else {
+        scroll
+    };
+    s.min(n - visible)
+}
+
+// ---------------------------------------------------------------- card pool screen
+
+impl Front {
+    /// The cards the card-pool screen lists (call after loading or reloading mods).
+    pub fn set_card_catalog(&mut self, pool: &CardPool) {
+        let mut rows: Vec<CardRow> = pool
+            .cards
+            .iter()
+            .map(|c| CardRow { id: c.id.clone(), name: c.name.clone(), rarity: c.rarity, category: c.category() })
+            .collect();
+        rows.sort_by(|a, b| (a.category, &a.name, &a.id).cmp(&(b.category, &b.name, &b.id)));
+        self.cards = rows;
+    }
+
+    /// Cards the current filter leaves in the draft (of the catalog).
+    pub fn enabled_cards(&self) -> usize {
+        self.cards.iter().filter(|c| self.card_enabled(c)).count()
+    }
+
+    fn card_enabled(&self, c: &CardRow) -> bool {
+        self.card_filter.category_enabled(c.category) && !self.card_filter.card_listed(&c.id)
+    }
+
+    fn card_pool_item(&self) -> Item {
+        let summary = if self.card_filter.is_empty() {
+            "ALL CARDS".to_string()
+        } else if self.cards.is_empty() {
+            self.card_filter.summary()
+        } else {
+            format!("{} / {} CARDS", self.enabled_cards(), self.cards.len())
+        };
+        item(Id::CardPool, &format!("CARD POOL: {summary}"))
+    }
+
+    fn card_pool_items(&self) -> Vec<Item> {
+        let on = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
+        let mut v = vec![item(Id::CardsAll, "ENABLE ALL"), item(Id::CardsReset, "RESET (UNDO CHANGES)")];
+        for (k, cat) in Category::ALL.iter().enumerate() {
+            let n = self.cards.iter().filter(|c| c.category == *cat).count();
+            let cat_on = self.card_filter.category_enabled(*cat);
+            v.push(value(Id::Category(k as u8), &format!("== {} ({n}) ==", cat.label().to_uppercase()), on(cat_on)));
+            for (i, c) in self.cards.iter().enumerate().filter(|(_, c)| c.category == *cat) {
+                let label = format!("   {}  [{}]", c.name.to_uppercase(), rarity_name(c.rarity));
+                let shown = if cat_on { on(!self.card_filter.card_listed(&c.id)) } else { "CATEGORY OFF".to_string() };
+                v.push(Item { enabled: cat_on, ..value(Id::Card(i as u16), &label, shown) });
+            }
+        }
+        v.push(item(Id::Back, "BACK"));
+        v
+    }
+
+    fn card_pool_info(&self) -> Vec<String> {
+        let n = self.enabled_cards();
+        let mut v = vec![
+            format!("{n} OF {} CARDS IN THE DRAFT", self.cards.len()),
+            "FOR LOCAL MATCHES AND GAMES YOU HOST (SENT TO EVERYONE WHO JOINS)".into(),
+        ];
+        if n == 0 && !self.cards.is_empty() {
+            v.push("! NO CARDS LEFT: CARD DRAFTS WILL BE SKIPPED".into());
+        }
+        v
+    }
+
+    /// Flip a category or card; returns whether anything changed.
+    fn toggle_pool(&mut self, id: Id) -> bool {
+        match id {
+            Id::Category(k) => match Category::ALL.get(k as usize) {
+                Some(&c) => {
+                    let on = self.card_filter.category_enabled(c);
+                    self.card_filter.set_category(c, !on);
+                    true
+                }
+                None => false,
+            },
+            Id::Card(i) => match self.cards.get(i as usize) {
+                Some(c) if self.card_filter.category_enabled(c.category) => {
+                    let id = c.id.clone();
+                    let on = !self.card_filter.card_listed(&id);
+                    self.card_filter.set_card(&id, !on);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+fn rarity_name(r: Rarity) -> &'static str {
+    match r {
+        Rarity::Common => "COMMON",
+        Rarity::Uncommon => "UNCOMMON",
+        Rarity::Rare => "RARE",
+    }
+}
+
 fn slot_name(s: SlotChoice, ctx: &Ctx) -> String {
     match s {
         SlotChoice::Off => "OFF".into(),
@@ -1684,8 +1837,8 @@ mod tests {
         }
         press(&mut f, &mut set, &c, k, Action::Right);
         assert_eq!(f.local.map, 1);
-        for _ in 0..4 {
-            press(&mut f, &mut set, &c, k, Action::Down); // mode, first to, custom rules, start
+        for _ in 0..5 {
+            press(&mut f, &mut set, &c, k, Action::Down); // mode, first to, custom rules, card pool, start
         }
         assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::StartLocal]);
         // Back returns to main.
@@ -1716,27 +1869,15 @@ mod tests {
         }
         assert_eq!(f.local_players(), 3);
         assert!(f.local.slots[..3].iter().all(|s| matches!(s, SlotChoice::Keyboard | SlotChoice::Pad(_))));
-        // Player 16 is reachable (Up wraps: BACK, START, CUSTOM RULES, FIRST TO, MODE, MAP, PLAYER 16) and can be a bot,
-        // but no third pad exists for it.
-        for _ in 0..7 {
+        // Player 16 is reachable (Up wraps: BACK, START, CARD POOL, CUSTOM RULES, FIRST TO, MODE, MAP,
+        // PLAYER 16) and can be a bot, but no third pad exists for it.
+        for _ in 0..8 {
             press(&mut f, &mut set, &c, k, Action::Up);
         }
         press(&mut f, &mut set, &c, k, Action::Right);
         assert_eq!(f.local.slots[MAX_PLAYERS - 1], SlotChoice::Bot);
         press(&mut f, &mut set, &c, k, Action::Right);
         assert_eq!(f.local.slots[MAX_PLAYERS - 1], SlotChoice::Off, "keyboard and pads are taken");
-    }
-
-    #[test]
-    fn scroll_window_follows_the_cursor() {
-        let mut s = 0;
-        assert_eq!(scroll_window(&mut s, 0, 8, 21), 0);
-        assert_eq!(scroll_window(&mut s, 7, 8, 21), 0);
-        assert_eq!(scroll_window(&mut s, 8, 8, 21), 1);
-        assert_eq!(scroll_window(&mut s, 20, 8, 21), 13);
-        assert_eq!(scroll_window(&mut s, 14, 8, 21), 13);
-        assert_eq!(scroll_window(&mut s, 2, 8, 21), 2);
-        assert_eq!(scroll_window(&mut s, 2, 30, 21), 0, "everything fits");
     }
 
     #[test]
@@ -1782,7 +1923,8 @@ mod tests {
         let mut f = Front::new(&set);
         f.reset_to(Screen::Online);
         let k = Source::Keyboard;
-        for _ in 0..5 {
+        // PLAYERS, HOST MODE, HOST RULES, CARD POOL, PORT, HOST, ADDRESS
+        for _ in 0..6 {
             press(&mut f, &mut set, &c, k, Action::Down);
         }
         assert!(f.text_focus, "address field");
@@ -1969,6 +2111,72 @@ mod tests {
         assert!(s.contains("ROUND TIMER 90 S, THEN MOST HP WINS"), "{s}");
         assert!(s.contains("DAMAGE 150%"), "{s}");
         assert!(rules_summary(&Ruleset::default()).iter().all(|l| !l.starts_with("CUSTOM")));
+    }
+
+    #[test]
+    fn card_pool_screen_toggles_categories_and_cards() {
+        let c = ctx(&[], &[]);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        let pool = CardPool::builtin();
+        f.set_card_catalog(&pool);
+        let total = pool.len();
+        f.reset_to(Screen::Local);
+        let k = Source::Keyboard;
+        // Up wraps from the top: BACK, START, CARD POOL.
+        for _ in 0..3 {
+            press(&mut f, &mut set, &c, k, Action::Up);
+        }
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.screen(), Some(Screen::CardPool));
+        assert_eq!(f.enabled_cards(), total);
+        // Rows: ENABLE ALL, RESET, then "== OFFENSE ==".
+        press(&mut f, &mut set, &c, k, Action::Down);
+        press(&mut f, &mut set, &c, k, Action::Down);
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert!(!f.card_filter.category_enabled(Category::Offense));
+        let offense = pool.cards.iter().filter(|c| c.category() == Category::Offense).count();
+        assert_eq!(f.enabled_cards(), total - offense);
+        // Offense card rows are greyed out: Down skips to the Defense header, then its first card.
+        press(&mut f, &mut set, &c, k, Action::Down);
+        press(&mut f, &mut set, &c, k, Action::Down);
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.card_filter.disabled_cards.len(), 1);
+        let off = &f.card_filter.disabled_cards[0];
+        assert_eq!(pool.cards[pool.index_of(off).unwrap() as usize].category(), Category::Defense);
+        assert_eq!(f.enabled_cards(), total - offense - 1);
+        // Long list: the view scrolled to keep the cursor visible.
+        for _ in 0..40 {
+            press(&mut f, &mut set, &c, k, Action::Down);
+        }
+        // Reset undoes everything changed since the screen opened; enable-all clears.
+        let mut f2 = Front::new(&set);
+        f2.set_card_catalog(&pool);
+        f2.card_filter = f.card_filter.clone();
+        f2.reset_to(Screen::Local);
+        f2.activate(Id::CardPool, k, &mut set);
+        f2.card_filter.set_category(Category::Chaos, false);
+        f2.activate(Id::CardsReset, k, &mut set);
+        assert_eq!(f2.card_filter, f.card_filter);
+        f2.activate(Id::CardsAll, k, &mut set);
+        assert!(f2.card_filter.is_empty());
+        // The setup row shows the count.
+        press(&mut f, &mut set, &c, k, Action::Back);
+        assert_eq!(f.screen(), Some(Screen::Local));
+        assert_eq!(f.card_pool_item().label, format!("CARD POOL: {} / {total} CARDS", total - offense - 1));
+    }
+
+    #[test]
+    fn scrolling_keeps_the_cursor_visible() {
+        assert_eq!(scroll_for(0, 0, 10, 5), 0);
+        assert_eq!(scroll_for(9, 0, 10, 50), 1);
+        assert_eq!(scroll_for(30, 0, 10, 50), 22);
+        assert_eq!(scroll_for(5, 22, 10, 50), 4);
+        assert_eq!(scroll_for(49, 0, 10, 50), 40);
+        for cur in 0..50 {
+            let s = scroll_for(cur, 0, 10, 50);
+            assert!(s <= cur && cur < s + 10);
+        }
     }
 
     #[test]

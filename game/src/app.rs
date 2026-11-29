@@ -14,7 +14,7 @@ use ss_render::color::{Style, Theme};
 use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
 use ss_sim::bot::Bot;
 use ss_sim::events::VisualEvent;
-use ss_sim::{MAX_PLAYERS, PlayerInput, World};
+use ss_sim::{CardFilter, MAX_PLAYERS, PlayerInput, World};
 use ss_vfx::{Quality, SliderKind};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -26,7 +26,8 @@ use crate::frontend::{Cmd, Ctx, Front, Screen, SlotChoice};
 use crate::input::{Action, Input, Source};
 use crate::settings::Settings;
 use crate::{
-    Args, NetBoot, Sinks, editor, feed_visuals, hud, load_mods_with, make_world_spec, mods, netplay, platform_glue, random_seed, sound,
+    Args, NetBoot, Sinks, editor, feed_visuals, hud, load_mods_with, make_world_filtered, make_world_spec, mods, netplay, platform_glue,
+    random_seed, sound,
 };
 
 /// Who drives a sim player on this machine.
@@ -399,7 +400,9 @@ impl Game {
             println!("menu: {c:?}");
         }
         match c {
-            Cmd::Quick(src) => self.start_local(vec![Control::from_source(src), Control::Bot], None, Default::default()),
+            Cmd::Quick(src) => {
+                self.start_local(vec![Control::from_source(src), Control::Bot], None, Default::default(), &CardFilter::default())
+            }
             Cmd::StartLocal => {
                 let l = self.front.local.clone();
                 let controls: Vec<Control> = l
@@ -413,7 +416,8 @@ impl Game {
                     })
                     .collect();
                 let map = self.mods.map_names().get(l.map).cloned();
-                self.start_local(controls, map, l.ruleset);
+                let filter = self.front.card_filter.clone();
+                self.start_local(controls, map, l.ruleset, &filter);
             }
             Cmd::HostUdp { port, players } => self.host_udp(port, players),
             Cmd::JoinUdp(addr) => self.join_udp(addr),
@@ -463,6 +467,7 @@ impl Game {
         let dirs = self.glue.p.workshop_dirs();
         self.mods = load_mods_with(&self.args, &dirs);
         self.mod_lines = self.mods.lines();
+        self.front.set_card_catalog(&self.mods.set.cards);
     }
 
     /// Settings -> audio, renderer, window.
@@ -543,7 +548,7 @@ impl Game {
             && crate::frontend::fair_rules(&self.world.ruleset)
     }
 
-    pub fn start_local(&mut self, controls: Vec<Control>, map: Option<String>, ruleset: ss_sim::Ruleset) {
+    pub fn start_local(&mut self, controls: Vec<Control>, map: Option<String>, ruleset: ss_sim::Ruleset, card_filter: &CardFilter) {
         let controls: Vec<Control> = controls.into_iter().take(MAX_PLAYERS).collect();
         let mut controls = controls;
         while controls.len() < 2 {
@@ -552,7 +557,7 @@ impl Game {
         let n = controls.len() as u8;
         self.net = None;
         self.udp = None;
-        self.world = make_world_spec(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), &ruleset, false, false);
+        self.world = make_world_filtered(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), &ruleset, false, false, card_filter);
         self.me = controls.iter().position(|c| *c != Control::Bot).unwrap_or(0);
         self.controls = controls;
         self.attract = false;
@@ -564,11 +569,15 @@ impl Game {
         }
         let humans = self.controls.iter().filter(|c| **c != Control::Bot).count();
         let rs = &self.world.ruleset;
+        let cards = if card_filter.is_empty() { String::new() } else { format!(", {}", card_filter.summary()) };
         match self.world.map.spawn_warning(n as usize) {
             Some(w) => self.perf.toast(format!("! {}", w.to_uppercase())),
-            None => {
-                self.perf.toast(format!("{}: {} PLAYERS, {humans} HUMAN: FIRST TO {}", rs.mode.name().to_uppercase(), n, rs.rounds_to_win))
-            }
+            None => self.perf.toast(format!(
+                "{}: {} PLAYERS, {humans} HUMAN: FIRST TO {}{cards}",
+                rs.mode.name().to_uppercase(),
+                n,
+                rs.rounds_to_win
+            )),
         }
     }
 
@@ -601,9 +610,9 @@ impl Game {
             map: self.args.map.clone().unwrap_or_else(|| "Foundry".into()),
             ruleset: self.front.host_rules,
             initial_checksum: 0,
+            card_filter: self.front.card_filter.clone(),
         };
-        setup.initial_checksum =
-            make_world_spec(&self.args, &mut self.mods, players, setup.seed, Some(&setup.map), &setup.ruleset, true, false).checksum();
+        setup.initial_checksum = self.setup_world(&setup).checksum();
         match Host::new(&format!("0.0.0.0:{port}"), setup.clone(), self.mods.set.hash) {
             Ok(h) => {
                 println!("hosting on {} for {players} players", h.local_addr());
@@ -661,17 +670,10 @@ impl Game {
                         self.lobby_lines =
                             vec![format!("WELCOME: YOU ARE PLAYER {} OF {}", i + 1, setup.players), "CHECKING MATCH DATA...".into()];
                         self.lobby_lines.extend(crate::frontend::rules_summary(&setup.ruleset));
-                        let sum = make_world_spec(
-                            &self.args,
-                            &mut self.mods,
-                            setup.players,
-                            setup.seed,
-                            Some(&setup.map),
-                            &setup.ruleset,
-                            true,
-                            false,
-                        )
-                        .checksum();
+                        if !setup.card_filter.is_empty() {
+                            self.lobby_lines.push(setup.card_filter.summary().to_uppercase());
+                        }
+                        let sum = crate::net_world(&self.args, &mut self.mods, &setup).checksum();
                         if let Err(e) = c.confirm(sum) {
                             fail = Some(e);
                         }
@@ -717,7 +719,7 @@ impl Game {
         }
         // Practice against a bot until friends arrive; the online match starts then.
         let primary = self.primary;
-        self.start_local(vec![primary, Control::Bot], None, Default::default());
+        self.start_local(vec![primary, Control::Bot], None, Default::default(), &CardFilter::default());
         let a = &self.args;
         let mut setup = Setup {
             seed: if a.seed_set { a.seed } else { random_seed() },
@@ -726,10 +728,9 @@ impl Game {
             map: a.map.clone().unwrap_or_else(|| "Foundry".into()),
             ruleset: self.front.host_rules,
             initial_checksum: 0,
+            card_filter: self.front.card_filter.clone(),
         };
-        setup.initial_checksum =
-            make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), &setup.ruleset, true, false)
-                .checksum();
+        setup.initial_checksum = self.setup_world(&setup).checksum();
         let ws = self.mods.set.workshop_ids();
         if let Err(e) = self.glue.host(setup, self.mods.set.hash, ws) {
             eprintln!("{e}");
@@ -742,9 +743,7 @@ impl Game {
         match r {
             Request::Toast(t) => self.perf.toast(t),
             Request::Check(setup) => {
-                let sum =
-                    make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), &setup.ruleset, true, false)
-                        .checksum();
+                let sum = self.setup_world(&setup).checksum();
                 if let Err(e) = self.glue.confirm(sum) {
                     self.perf.toast(format!("CAN'T JOIN: {}", e.to_uppercase()));
                 }
@@ -765,8 +764,13 @@ impl Game {
     }
 
     /// Switch to the online match a lobby just started.
+    /// The online match world a lobby `Setup` describes (host and clients alike).
+    fn setup_world(&mut self, setup: &Setup) -> World {
+        crate::net_world(&self.args, &mut self.mods, setup)
+    }
+
     pub fn start_online(&mut self, transport: Box<dyn ss_net::Transport>, me: u8, setup: &Setup) {
-        let world = make_world_spec(&self.args, &mut self.mods, setup.players, setup.seed, Some(&setup.map), &setup.ruleset, true, false);
+        let world = self.setup_world(setup);
         self.net = Some(netplay::NetPlay::from_transport(transport, me, setup, &world));
         self.world = world;
         self.me = me as usize;
@@ -943,6 +947,7 @@ impl ApplicationHandler for App {
         };
         game.front.presets = crate::settings::presets::load();
         game.apply_settings();
+        game.front.set_card_catalog(&game.mods.set.cards);
         if self.args.reduced {
             game.renderer.vfx.set_reduced(true);
         }

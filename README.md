@@ -6,6 +6,7 @@ It's built for **massive performance and stability** (bullet hell that never cra
 - [`PROMPT.md`](PROMPT.md): the full project brief.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): the design (tick pipeline, storage, budgets, degradation, render graph, mod API, determinism).
 - [`MODDING.md`](MODDING.md): how to make a mod (cards, maps, VFX, bullet shaders, WASM scripts).
+- [`docs/CARDS.md`](docs/CARDS.md): card categories, the host card-pool filter, and design notes for the second card batch.
 - [`NETCODE.md`](NETCODE.md): rollback netplay (lobby, prediction, rollback, desync detection, tests, soak).
 - [`docs/GAMEMODES.md`](docs/GAMEMODES.md): game modes design and rollout (ruleset, Teams, timed rounds; Hill, Potato, Survival, Last Stand next).
 - [`STEAM.md`](STEAM.md): Steamworks integration (lobbies + relay networking, achievements, rich presence, Workshop, Deck, packaging, partner-site checklist).
@@ -151,7 +152,8 @@ separate work.
 - **HUD**: team markers over players, team scores with alive counts, the round clock (red in the last 10 s), a sudden-death
   notice, the timeout reason, respawn countdowns at spawn points, and the mode name and blurb at round start.
 - **Netcode**: the lobby `Setup` carries the ruleset (UDP Welcome packet; Steam lobby key `rules`); clients build their world
-  from it; unreadable rules are refused with a reason. `SIM_VERSION` 2 to 3.
+  from it; unreadable rules are refused with a reason. `SIM_VERSION` 2 to 3 on its branch; 5 after merging with the
+  16-player cap and card categories.
 
 ### Verified here
 - With the default ruleset Classic is unchanged: the existing golden test passed **unchanged** after the ruleset replaced the

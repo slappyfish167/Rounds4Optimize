@@ -164,7 +164,7 @@ FFA last player standing. Unchanged behaviour when the ruleset is at defaults; t
 8. Respawn timers.
 9. All new state is deterministic (seeded `rng` only), allocation-free after warm-up (preallocate arrays at `MAX_PLAYERS`/`MAX_*` sizes), and included in `save`/`load`/`checksum`.
 
-When sim behaviour changes: update `engine/sim/tests/golden.rs` and bump `SIM_VERSION` in `engine/net/src/lobby.rs` (currently 2). Each milestone that changes sim behaviour bumps it once.
+When sim behaviour changes: update `engine/sim/tests/golden.rs` and bump `SIM_VERSION` in `engine/net/src/lobby.rs` (currently 5). Each milestone that changes sim behaviour bumps it once.
 
 ## Menu / front end changes
 
@@ -196,7 +196,7 @@ When sim behaviour changes: update `engine/sim/tests/golden.rs` and bump `SIM_VE
 ## Rollout order
 
 1. **Ruleset foundation** (done): `Ruleset` struct, replace `ROUNDS_TO_WIN`/hardcoded draft and law constants, lobby sync, checksum, `SIM_VERSION` bump. Classic behaviour unchanged. Custom settings screen with the Classic fields (rounds, timer, draft, laws, handicap, tuning).
-2. **Player cap**: `MAX_PLAYERS = 16` refactor, maps with 16 spawns, Steam 16 / UDP 8 lobby limits, perf measurements.
+2. **Player cap** (done): `MAX_PLAYERS = 16` refactor, maps with 16 spawns, Steam 16 / UDP 8 lobby limits, perf measurements.
 3. **Teams + timed rounds / sudden death** (done; Last Stand builds on teams).
 4. **King of the Hill** (zone, respawn timers).
 5. **Hot Potato**.
@@ -216,7 +216,10 @@ Each step ships with its tests, docs (`README.md`, `NETCODE.md`, `MODDING.md`) a
 
 ## Implementation status
 
-Steps 1 and 3 shipped together (`SIM_VERSION` 2 to 3).
+Steps 1, 2 and 3 are done. Steps 1 and 3 shipped together on `gamemode-ruleset` (`SIM_VERSION` 2 to 3), step 2 on
+`player-cap-16`, and card categories (`docs/CARDS.md`) on `cards-categories`; all three were merged into `gamemode-design`
+(`SIM_VERSION` 5). The ruleset's `banned_cards` is the card branch's `CardFilter`, carried next to the ruleset in `SimConfig`
+and the lobby `Setup` rather than inside `Ruleset` (it holds a variable-length id list; the ruleset encoding is fixed-size).
 
 **Where it lives**
 

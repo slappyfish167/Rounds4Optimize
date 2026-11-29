@@ -23,9 +23,10 @@ no port forwarding (see STEAM.md).
    checksum**). The rules are the host's `Ruleset` (mode, teams, timer, draft, laws, tuning: see `docs/GAMEMODES.md`) in a
    fixed-size versioned encoding (96 bytes); the host's rules are authoritative and clients can't edit them (the lobby shows them
    read-only). A client that can't decode them refuses with a reason ("update the game"). The client builds the world from that
-   setup and compares the checksum: it covers the seed, map, rules, card pool, mods and every sim constant, so a wrong build, rule
+   setup and compares the checksum: it covers the seed, map, rules, card pool, the host's draft filter (`Setup.card_filter`: disabled
+   categories plus disabled card ids, sent as id hashes), mods and every sim constant, so a wrong build, rule
    set or data set is refused before the match starts instead of desyncing in it. Start is retransmitted until every client
-   acknowledges it. Over Steam the same setup travels as lobby data (the rules as the hex key `rules`).
+   acknowledges it. Over Steam the same setup travels as lobby data (the rules as the hex key `rules`, the card filter as the text key `cards`).
 2. **Inputs.** Each peer simulates frame `f` and sends its input for frame `f + delay`. Frame `f` = the step from tick `f` to `f + 1`, so
    `world.tick == session.frame()`. A `PlayerInput` is 8 bytes. Each packet carries every input the peer has not acknowledged (at most
    64), so packet loss and reordering need no retransmit logic. A packet carries only its sender's inputs, so its size does not depend
@@ -80,7 +81,9 @@ about 120 MB.
 * **Mod-set hash.** The lobby compares it, and the initial-state checksum covers the mod data that affects the sim.
 * `--dev` hot reload, `--cards0/1`, `--law` and `--stress` are ignored in netplay (they would diverge the peers). The match rules
   (`--mode`, `--round-time`, ... or the HOST RULES menu) are not: they are the host's and are sent to every client.
-* `SIM_VERSION` (`engine/net/src/lobby.rs`) is 3: the ruleset, teams and round timer changed the sim and the state layout.
+* `SIM_VERSION` (`engine/net/src/lobby.rs`) is 5. The 16-player cap, the ruleset (teams, round timer) and card categories
+  (host card filter, new cards) were developed in parallel, each claiming 3; the merges took 4 and 5. The Welcome packet
+  (ruleset plus card filter) is tested to fit `MAX_DATAGRAM` (2048 bytes) in the worst case.
 
 ## Tests
 

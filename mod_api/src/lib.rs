@@ -45,8 +45,9 @@ pub const ABI_VERSION: i32 = 2;
 /// Oldest ABI version the host still runs.
 pub const MIN_ABI_VERSION: i32 = 1;
 /// Semver of the mod API; mods declare `api = "^1.0"` in `mod.toml`. 1.1 widened the
-/// world view to 16 players (binary ABI 2); 1.0 modules keep working unchanged.
-pub const API_SEMVER: &str = "1.1.0";
+/// world view to 16 players (binary ABI 2); 1.2 added card `category`/`tags` and the
+/// `Recoil` action. 1.0 modules keep working unchanged.
+pub const API_SEMVER: &str = "1.2.0";
 /// I/O buffer size.
 pub const IO_BYTES: usize = 64 * 1024;
 /// Where the guest writes commands.

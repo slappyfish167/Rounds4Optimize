@@ -18,6 +18,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use ss_sim::CardFilter;
+use ss_sim::card_filter::MAX_FILTER_CARDS;
 use ss_sim::ruleset::{RULESET_BYTES, Ruleset};
 
 use crate::transport::UdpTransport;
@@ -27,7 +29,9 @@ use crate::wire::{Kind, Reader, Writer};
 /// 3: 16-player cap (per-player state arrays, mod ABI 2) / `Ruleset` (in the Welcome packet and the
 ///    state checksum), teams, round timer (developed in parallel; never shipped as one build).
 /// 4: both of the above merged.
-pub const SIM_VERSION: u32 = 4;
+/// 5: card categories and the host's card filter (in the Welcome packet and the state checksum),
+///    stat order by card id, the `Recoil` action, 17 new cards.
+pub const SIM_VERSION: u32 = 5;
 
 /// How an online match's packets travel. Each route has its own player cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,10 +88,50 @@ pub struct Setup {
     pub ruleset: Ruleset,
     /// Checksum of the host's initial world (verified by every client).
     pub initial_checksum: u64,
+    /// Cards / categories the host switched off. Card ids travel as hashes, so a
+    /// client's copy holds `"#xxxxxxxx"` entries; it resolves to the same cards.
+    pub card_filter: CardFilter,
+}
+
+fn put_filter(w: &mut Writer, f: &CardFilter) {
+    let hashes = f.wire_hashes();
+    w.u16(f.disabled_categories).u16(hashes.len() as u16);
+    for h in hashes {
+        w.u32(h);
+    }
+}
+
+fn get_filter(r: &mut Reader) -> Option<CardFilter> {
+    let cats = r.u16()?;
+    let n = r.u16()? as usize;
+    if n > MAX_FILTER_CARDS {
+        return None;
+    }
+    let mut hashes = Vec::with_capacity(n);
+    for _ in 0..n {
+        hashes.push(r.u32()?);
+    }
+    Some(CardFilter::from_wire(cats, &hashes))
 }
 
 pub fn encode_ready(out: &mut Vec<u8>) {
     Writer::new(out).header(Kind::Ready);
+}
+
+/// Largest datagram a peer reads (`transport.rs` receive buffer). The Welcome packet must fit.
+pub const MAX_DATAGRAM: usize = 2048;
+
+fn encode_welcome(out: &mut Vec<u8>, player: u8, s: &Setup) {
+    let mut w = Writer::new(out);
+    w.header(Kind::Welcome)
+        .u8(player)
+        .u8(s.players)
+        .u64(s.seed)
+        .u32(s.input_delay)
+        .str(&s.map)
+        .u64(s.initial_checksum)
+        .bytes(&s.ruleset.encode());
+    put_filter(&mut w, &s.card_filter);
 }
 
 fn encode_reject(out: &mut Vec<u8>, why: &str) {
@@ -257,16 +301,7 @@ impl Host {
                 return;
             }
         };
-        let s = &self.setup;
-        Writer::new(&mut self.out)
-            .header(Kind::Welcome)
-            .u8(idx as u8 + 1)
-            .u8(s.players)
-            .u64(s.seed)
-            .u32(s.input_delay)
-            .str(&s.map)
-            .u64(s.initial_checksum)
-            .bytes(&s.ruleset.encode());
+        encode_welcome(&mut self.out, idx as u8 + 1, &self.setup);
         self.sock.send_to(from, &self.out);
     }
 
@@ -335,8 +370,8 @@ impl Client {
             let mut r = Reader::new(&buf);
             match r.header() {
                 Some(Kind::Welcome) => {
-                    if let (Some(idx), Some(players), Some(seed), Some(delay), Some(map), Some(sum), Some(rules)) =
-                        (r.u8(), r.u8(), r.u64(), r.u32(), r.str(), r.u64(), r.bytes(RULESET_BYTES))
+                    if let (Some(idx), Some(players), Some(seed), Some(delay), Some(map), Some(sum), Some(rules), Some(card_filter)) =
+                        (r.u8(), r.u8(), r.u64(), r.u32(), r.str(), r.u64(), r.bytes(RULESET_BYTES), get_filter(&mut r))
                         && idx < players
                         && idx > 0
                         && self.welcomed.is_none()
@@ -344,7 +379,7 @@ impl Client {
                         match (check_players(players, Route::Udp), Ruleset::decode(rules)) {
                             (Err(why), _) => self.rejected = Some(format!("host's match is not playable here: {why}")),
                             (Ok(()), Ok(ruleset)) => {
-                                let setup = Setup { seed, players, input_delay: delay, map, ruleset, initial_checksum: sum };
+                                let setup = Setup { seed, players, input_delay: delay, map, ruleset, initial_checksum: sum, card_filter };
                                 self.welcomed = Some((idx, setup));
                             }
                             (Ok(()), Err(e)) => {
@@ -439,5 +474,32 @@ impl Client {
             })
             .collect();
         Some((t, idx, setup))
+    }
+}
+
+#[cfg(test)]
+mod welcome_tests {
+    use super::*;
+
+    /// Worst case: longest map name, the 96-byte ruleset and a full card filter.
+    #[test]
+    fn largest_welcome_fits_a_datagram() {
+        let mut card_filter = CardFilter { disabled_categories: u16::MAX, ..Default::default() };
+        for i in 0..MAX_FILTER_CARDS + 10 {
+            card_filter.set_card(&format!("some_mod:a_rather_long_card_identifier_{i:04}"), false);
+        }
+        let setup = Setup {
+            seed: u64::MAX,
+            players: MAX_RELAY_PLAYERS,
+            input_delay: 12,
+            map: "m".repeat(300),
+            ruleset: Ruleset::default(),
+            initial_checksum: u64::MAX,
+            card_filter,
+        };
+        let mut out = Vec::new();
+        encode_welcome(&mut out, 1, &setup);
+        assert!(out.len() <= MAX_DATAGRAM, "welcome is {} bytes", out.len());
+        assert!(out.len() > 1800, "the worst case really is near the limit ({} bytes)", out.len());
     }
 }

@@ -37,7 +37,7 @@ impl UdpTransport {
     pub fn bind(addr: &str) -> std::io::Result<Self> {
         let socket = UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
-        Ok(Self { socket, peers: Vec::new(), scratch: vec![0; 2048] })
+        Ok(Self { socket, peers: Vec::new(), scratch: vec![0; crate::lobby::MAX_DATAGRAM] })
     }
 
     pub fn local_addr(&self) -> SocketAddr {

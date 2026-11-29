@@ -1,9 +1,10 @@
-// neon_pack cards. Card ids must start with "neon_pack:".
+// neon_pack cards. Card ids must start with "neon_pack:". Every card declares a `category`.
 (
   cards: [
     (
       id: "neon_pack:ricochet_sniper",
       name: "Ricochet Sniper",
+      category: Projectile,
       rarity: Uncommon,
       text: "Every bounce spits a perfect shot at the nearest enemy.",
       stats: [Add(Bounces, 2.0)],
@@ -14,6 +15,7 @@
     (
       id: "neon_pack:tether",
       name: "Tether Rounds",
+      category: Utility,
       rarity: Uncommon,
       text: "Hits yank the target toward you.",
       triggers: [(on: Hit, actions: [Script(name: "neon_pack:tether", param: 4.0)])],
@@ -22,6 +24,7 @@
     (
       id: "neon_pack:lucky_dice",
       name: "Lucky Dice",
+      category: Chaos,
       text: "One shot in six comes with friends.",
       triggers: [(on: Fire, actions: [Script(name: "neon_pack:dice")])],
       visuals: (color: "#FFE13D", icon: Spray),
@@ -29,6 +32,7 @@
     (
       id: "neon_pack:plasma_rounds",
       name: "Plasma Rounds",
+      category: Offense,
       text: "Custom bullet shader from shaders/plasma.wgsl.",
       stats: [Mul(Damage, 1.15), Mul(BulletSize, 1.3), Mul(Glow, 1.3)],
       visuals: (color: "#FF5DF5", icon: Bolt, bullet_style: Some("neon_pack:plasma")),
@@ -36,6 +40,7 @@
     (
       id: "neon_pack:supernova",
       name: "Supernova",
+      category: Chaos,
       rarity: Rare,
       text: "Kills detonate in a custom nova (vfx/neon.ron).",
       triggers: [(on: Kill, actions: [Explode(radius: 3.5, damage: 30.0, knockback: 14.0), Vfx(name: "neon_pack:nova", magnitude: 1.5)])],
@@ -44,6 +49,7 @@
     (
       id: "neon_pack:static_shell",
       name: "Static Shell",
+      category: Projectile,
       text: "Faster, bouncier, cracklier.",
       stats: [Add(Bounces, 1.0), Mul(BulletSpeed, 1.2)],
       triggers: [(on: Bounce, actions: [Vfx(name: "neon_pack:zap", magnitude: 0.6)])],
@@ -52,6 +58,7 @@
     (
       id: "neon_pack:void_step",
       name: "Void Step",
+      category: Ability,
       kind: AbilityModifier(Some(Movement)),
       rarity: Uncommon,
       text: "Your movement ability leaves a slowing void behind.",

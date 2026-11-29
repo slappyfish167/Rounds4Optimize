@@ -151,6 +151,7 @@ impl LobbyFlow {
                 ("map", setup.map.clone()),
                 ("check", format!("{:016x}", setup.initial_checksum)),
                 ("rules", rules_hex(&setup.ruleset)),
+                ("cards", setup.card_filter.to_text()),
             ] {
                 lobby.set_data(k, &v);
             }
@@ -252,6 +253,8 @@ impl LobbyFlow {
             map: lobby.data("map").unwrap_or_else(|| "Foundry".into()),
             ruleset: parse_rules(lobby.data("rules"))?,
             initial_checksum: parse_hex(lobby.data("check")).unwrap_or(0),
+            // Malformed or missing: no filter (the initial-state check then refuses a mismatch).
+            card_filter: lobby.data("cards").and_then(|c| ss_sim::CardFilter::from_text(&c)).unwrap_or_default(),
         })
     }
 }
@@ -339,7 +342,15 @@ mod tests {
 
     fn setup(players: u8) -> Setup {
         let ruleset = Ruleset { rounds_to_win: 7, ..Ruleset::preset(ss_sim::ruleset::Mode::Teams) };
-        Setup { seed: 42, players, input_delay: 3, map: "Foundry".into(), ruleset, initial_checksum: 0xABCD }
+        Setup {
+            seed: 42,
+            players,
+            input_delay: 3,
+            map: "Foundry".into(),
+            ruleset,
+            initial_checksum: 0xABCD,
+            card_filter: Default::default(),
+        }
     }
 
     #[test]
@@ -360,6 +371,24 @@ mod tests {
         let mut c = h.join(2);
         let FlowStatus::Refused { reason, .. } = LobbyFlow::client(5).poll(&mut c) else { panic!() };
         assert!(reason.contains("match rules"), "{reason}");
+    }
+
+    #[test]
+    fn card_filter_reaches_the_client() {
+        use ss_sim::cards::Category;
+        let mut s = setup(2);
+        s.card_filter.set_category(Category::Chaos, false);
+        s.card_filter.set_card("core:berserker", false);
+        let mut h = MemLobby::create(100);
+        LobbyFlow::host(s.clone(), 7, vec![]).poll(&mut h);
+        let mut c = h.join(55);
+        let FlowStatus::NeedsCheck(got) = LobbyFlow::client(7).poll(&mut c) else { panic!() };
+        // Ids arrive hashed; both resolve to the same cards.
+        let (mut a, mut b) = (ss_sim::cards::CardPool::builtin(), ss_sim::cards::CardPool::builtin());
+        a.set_filter(s.card_filter);
+        b.set_filter(got.card_filter.clone());
+        assert_eq!(a.filter_digest(), b.filter_digest());
+        assert!(!got.card_filter.category_enabled(Category::Chaos) && got.card_filter.card_listed("core:berserker"));
     }
 
     #[test]

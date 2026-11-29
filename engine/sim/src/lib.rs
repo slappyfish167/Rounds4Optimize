@@ -8,6 +8,7 @@
 
 pub mod abilities;
 pub mod bot;
+pub mod card_filter;
 pub mod cards;
 pub mod entities;
 pub mod events;
@@ -24,6 +25,7 @@ pub mod world;
 /// sim is sized by this; online lobbies may cap lower (see `ss_net::lobby`).
 pub const MAX_PLAYERS: usize = 16;
 
+pub use card_filter::CardFilter;
 pub use player::{PlayerInput, button};
 pub use ruleset::Ruleset;
 pub use world::{SimConfig, StressConfig, World};

@@ -9,10 +9,11 @@
 //           RunSpeed JumpPower AirJumps BlockCooldown(s) Trail Glow
 //           AbilityCooldown AbilityCharges AbilityAoe AbilityKnockback DeployableHp
 //           DeployableDuration DeployableExplode ParryWindow ReflectSpeed ReflectDamage DamageCap
+// Category: Offense Defense Mobility Projectile Utility Chaos Ability  (required here; `tags: [...]` optional)
 // Kinds:    Generic (default) | BaseAbility(<ability>) | AbilityModifier(None | Some(Movement|Deployable|Control))
 // Triggers: Fire Hit Bounce Kill Block Expire Ability Parry Guard RoundStart
 // Actions:  Split Ring Explode Zap Heal Slow Burn Bolt Reload ReduceCooldown Fuse Field Freeze
-//           ClearEnemyProjectiles Laser ChargeShot AoeImmunity Equalize
+//           ClearEnemyProjectiles Laser ChargeShot AoeImmunity Equalize Recoil
 // Icons:    Bullets Bounce Burst Bolt Heart Snow Flame Shield Arrow Clock Target Weight Ring Spray
 //           Dash Hook Ghost Drone Dome Anchor Mirror
 (
@@ -20,6 +21,8 @@
     (
       id: "core:rubber_rounds",
       name: "Rubber Rounds",
+
+      category: Projectile,
       text: "Physics is a suggestion.",
       stats: [Add(Bounces, 3.0), Mul(BulletSpeed, 1.1), Mul(Lifetime, 1.4)],
       visuals: (color: "#3DF5FF", icon: Bounce),
@@ -27,6 +30,8 @@
     (
       id: "core:scatterbrain",
       name: "Scatterbrain",
+
+      category: Projectile, tags: [Offense],
       text: "Aim is for people with plans.",
       stats: [Add(BulletsPerShot, 4.0), Add(Spread, 30.0), Mul(Damage, 0.45)],
       visuals: (color: "#FFB23D", icon: Spray),
@@ -34,6 +39,8 @@
     (
       id: "core:heavy_payload",
       name: "Heavy Payload",
+
+      category: Offense,
       text: "Slow mail. Big delivery.",
       stats: [Mul(Damage, 1.8), Mul(BulletSize, 1.7), Mul(BulletSpeed, 0.8), Add(ReloadTime, 0.4), Mul(Knockback, 1.8)],
       visuals: (color: "#9B7BFF", icon: Weight),
@@ -41,6 +48,8 @@
     (
       id: "core:seeker_swarm",
       name: "Seeker Swarm",
+
+      category: Projectile,
       rarity: Uncommon,
       text: "They know where you live.",
       stats: [Add(Homing, 2.5), Mul(Damage, 0.85), Mul(Lifetime, 1.5)],
@@ -49,6 +58,8 @@
     (
       id: "core:split_decision",
       name: "Split Decision",
+
+      category: Projectile,
       rarity: Uncommon,
       text: "Every wall is a fork in the road.",
       stats: [Add(Bounces, 1.0), Mul(Damage, 0.9)],
@@ -58,6 +69,8 @@
     (
       id: "core:pop_rocks",
       name: "Pop Rocks",
+
+      category: Offense,
       text: "Crackle on contact.",
       stats: [Mul(Damage, 0.85)],
       triggers: [(on: Hit, actions: [Explode(radius: 2.2, damage: 18.0, knockback: 6.0)])],
@@ -66,6 +79,8 @@
     (
       id: "core:static_leash",
       name: "Static Leash",
+
+      category: Projectile, tags: [Offense],
       rarity: Uncommon,
       text: "Ricochets sting from afar.",
       stats: [Add(Bounces, 2.0)],
@@ -75,6 +90,8 @@
     (
       id: "core:hair_trigger",
       name: "Hair Trigger",
+
+      category: Offense,
       text: "Fingers faster than thoughts.",
       stats: [Mul(FireRate, 2.0), Add(Ammo, 2.0), Mul(Damage, 0.7), Add(Spread, 6.0)],
       visuals: (color: "#FFD23D", icon: Clock),
@@ -82,6 +99,8 @@
     (
       id: "core:deep_pockets",
       name: "Deep Pockets",
+
+      category: Utility,
       text: "Where do they keep it all?",
       stats: [Add(Ammo, 5.0), Mul(ReloadTime, 1.25)],
       visuals: (color: "#C9A27A", icon: Bullets),
@@ -89,6 +108,8 @@
     (
       id: "core:snap_reload",
       name: "Snap Reload",
+
+      category: Utility,
       text: "Click-clack, back on track.",
       stats: [Mul(ReloadTime, 0.45), Add(Ammo, 1.0)],
       visuals: (color: "#3DFFB0", icon: Clock),
@@ -96,6 +117,8 @@
     (
       id: "core:laser_line",
       name: "Laser Line",
+
+      category: Projectile,
       text: "Gravity forgot about these.",
       stats: [Mul(BulletGravity, 0.0), Mul(BulletSpeed, 1.35), Mul(Trail, 2.0)],
       visuals: (color: "#FF5DF5", icon: Arrow),
@@ -103,6 +126,8 @@
     (
       id: "core:mortar_mood",
       name: "Mortar Mood",
+
+      category: Projectile, tags: [Offense],
       text: "Up, over, and onto your head.",
       stats: [Mul(BulletGravity, 4.0), Mul(Damage, 1.5), Add(Bounces, 2.0), Mul(BulletSize, 1.3)],
       triggers: [(on: Expire, actions: [Explode(radius: 2.5, damage: 20.0, knockback: 10.0)])],
@@ -111,6 +136,8 @@
     (
       id: "core:spring_heels",
       name: "Spring Heels",
+
+      category: Mobility,
       text: "Boing, but you.",
       stats: [Mul(JumpPower, 1.15), Add(AirJumps, 1.0), Mul(RunSpeed, 1.1)],
       visuals: (color: "#B6FF3D", icon: Arrow),
@@ -118,6 +145,8 @@
     (
       id: "core:blood_bank",
       name: "Blood Bank",
+
+      category: Defense, tags: [Offense],
       rarity: Uncommon,
       text: "Deposits from your enemies.",
       triggers: [(on: Hit, actions: [Heal(fraction: 0.3, flat: 0.0)])],
@@ -126,6 +155,8 @@
     (
       id: "core:frostbite",
       name: "Frostbite",
+
+      category: Utility,
       text: "Chill out. Permanently-ish.",
       stats: [Mul(BulletSpeed, 0.9)],
       triggers: [(on: Hit, actions: [Slow(amount: 0.45, seconds: 1.6)])],
@@ -134,6 +165,8 @@
     (
       id: "core:hot_sauce",
       name: "Hot Sauce",
+
+      category: Offense,
       text: "Extra spicy rounds.",
       triggers: [(on: Hit, actions: [Burn(dps: 9.0, seconds: 3.0)])],
       visuals: (color: "#FF5A1F", icon: Flame),
@@ -141,6 +174,8 @@
     (
       id: "core:spike_shield",
       name: "Spike Shield",
+
+      category: Defense, tags: [Offense],
       rarity: Uncommon,
       text: "Blocking is the best offence.",
       stats: [Mul(BlockCooldown, 0.85)],
@@ -150,6 +185,8 @@
     (
       id: "core:turtle_time",
       name: "Turtle Time",
+
+      category: Defense,
       text: "Duck and cover, faster.",
       stats: [Mul(BlockCooldown, 0.5), Add(MaxHp, 15.0)],
       visuals: (color: "#6CCB7E", icon: Shield),
@@ -157,6 +194,8 @@
     (
       id: "core:fireworks",
       name: "Fireworks",
+
+      category: Chaos, tags: [Projectile],
       rarity: Rare,
       text: "Every ending is a celebration.",
       stats: [Mul(Lifetime, 0.8)],
@@ -166,6 +205,8 @@
     (
       id: "core:berserker",
       name: "Berserker",
+
+      category: Offense,
       rarity: Uncommon,
       text: "All gas. No brakes. No HP.",
       stats: [Mul(Damage, 2.0), Mul(MaxHp, 0.55), Mul(RunSpeed, 1.1)],
@@ -174,6 +215,8 @@
     (
       id: "core:long_fuse",
       name: "Long Fuse",
+
+      category: Projectile,
       text: "They just keep going.",
       stats: [Mul(Lifetime, 2.0), Add(Bounces, 2.0), Mul(Drag, 0.0)],
       visuals: (color: "#A8B4FF", icon: Clock),
@@ -181,6 +224,8 @@
     (
       id: "core:overclock",
       name: "Overclock",
+
+      category: Offense, tags: [Chaos],
       rarity: Rare,
       text: "Warranty void if fired.",
       stats: [Mul(FireRate, 1.7), Add(BulletsPerShot, 1.0), Mul(Damage, 0.8), Add(Spread, 10.0), Mul(Glow, 1.4)],
@@ -189,6 +234,8 @@
     (
       id: "core:chain_letter",
       name: "Chain Letter",
+
+      category: Chaos, tags: [Offense],
       rarity: Rare,
       text: "Forward this to five enemies.",
       triggers: [(on: Kill, actions: [Ring(count: 16, damage_mul: 0.8, speed_mul: 1.2)]), (on: Hit, actions: [Zap(range: 10.0, damage: 6.0)])],
@@ -199,6 +246,8 @@
     (
       id: "ability:phase_dash",
       name: "Phase Dash",
+
+      category: Ability, tags: [Mobility],
       kind: BaseAbility(PhaseDash),
       rarity: Uncommon,
       text: "Dash through bullets and thin walls. Intangible for 0.25s.",
@@ -207,6 +256,8 @@
     (
       id: "ability:grapple_hook",
       name: "Grapple Hook",
+
+      category: Ability, tags: [Mobility],
       kind: BaseAbility(Grapple),
       rarity: Uncommon,
       text: "Tether to terrain to zip in, or yank an opponent to you.",
@@ -215,6 +266,8 @@
     (
       id: "ability:holo_decoy",
       name: "Holo-Decoy",
+
+      category: Ability, tags: [Defense],
       kind: BaseAbility(HoloDecoy),
       rarity: Uncommon,
       text: "A hologram that copies your aim and eats one shot.",
@@ -223,6 +276,8 @@
     (
       id: "ability:gravity_pulse",
       name: "Gravity Pulse",
+
+      category: Ability, tags: [Utility],
       kind: BaseAbility(GravityPulse),
       rarity: Uncommon,
       text: "Curves nearby bullets inward and shoves players away.",
@@ -231,6 +286,8 @@
     (
       id: "ability:mini_turret",
       name: "Mini-Turret",
+
+      category: Ability, tags: [Offense],
       kind: BaseAbility(MiniTurret),
       rarity: Uncommon,
       text: "A fragile drone that pesters the nearest enemy for 4s.",
@@ -239,6 +296,8 @@
     (
       id: "ability:nullify_pulse",
       name: "Nullify Pulse",
+
+      category: Ability, tags: [Defense],
       kind: BaseAbility(NullifyPulse),
       rarity: Rare,
       text: "A 2.5s dome that erases enemy bullets, blasts and fields.",
@@ -247,6 +306,8 @@
     (
       id: "ability:phase_anchor",
       name: "Phase Anchor",
+
+      category: Ability, tags: [Defense],
       kind: BaseAbility(PhaseAnchor),
       rarity: Rare,
       text: "Lethal hit within 4s? Rewind to the anchor at 40% HP. Once per round.",
@@ -257,6 +318,8 @@
     (
       id: "mod:overclocked_core",
       name: "Overclocked Core",
+
+      category: Ability,
       kind: AbilityModifier(None),
       text: "Run it hot.",
       stats: [Mul(AbilityCooldown, 0.7), Mul(MaxHp, 0.9)],
@@ -265,6 +328,8 @@
     (
       id: "mod:double_charge",
       name: "Double Charge",
+
+      category: Ability,
       kind: AbilityModifier(None),
       rarity: Rare,
       text: "Two in the chamber.",
@@ -274,6 +339,8 @@
     (
       id: "mod:kinetic_echo",
       name: "Kinetic Echo",
+
+      category: Ability, tags: [Offense],
       kind: AbilityModifier(None),
       rarity: Uncommon,
       text: "Every cast comes with a parting gift.",
@@ -283,6 +350,8 @@
     (
       id: "mod:siphoning_cast",
       name: "Siphoning Cast",
+
+      category: Ability, tags: [Defense],
       kind: AbilityModifier(None),
       rarity: Uncommon,
       text: "Casting is good for you.",
@@ -292,6 +361,8 @@
     (
       id: "mod:cooldown_link",
       name: "Cooldown Link",
+
+      category: Ability, tags: [Defense],
       kind: AbilityModifier(None),
       rarity: Rare,
       text: "Defence fuels offence fuels defence.",
@@ -305,6 +376,8 @@
     (
       id: "mod:volatile_exit",
       name: "Volatile Exit",
+
+      category: Ability, tags: [Offense],
       kind: AbilityModifier(None),
       text: "Leave a little something behind.",
       triggers: [(on: Ability, actions: [Fuse(delay: 0.6, radius: 2.0, damage: 22.0)])],
@@ -315,6 +388,8 @@
     (
       id: "mod:afterimage",
       name: "Afterimage",
+
+      category: Ability, tags: [Mobility],
       kind: AbilityModifier(Some(Movement)),
       rarity: Uncommon,
       text: "Where you were, bullets crawl.",
@@ -324,6 +399,8 @@
     (
       id: "mod:reinforced_frame",
       name: "Reinforced Frame",
+
+      category: Ability,
       kind: AbilityModifier(Some(Deployable)),
       rarity: Uncommon,
       text: "Built tougher. Goes out with a bang.",
@@ -333,6 +410,8 @@
     (
       id: "mod:amplified_radius",
       name: "Amplified Radius",
+
+      category: Ability,
       kind: AbilityModifier(Some(Control)),
       rarity: Uncommon,
       text: "Bigger circle, bigger shove.",
@@ -344,6 +423,8 @@
     (
       id: "parry:shockwave_clear",
       name: "Shockwave Clear",
+
+      category: Defense, tags: [Utility],
       rarity: Rare,
       text: "A perfect parry wipes the board.",
       triggers: [(on: Parry, actions: [ClearEnemyProjectiles])],
@@ -352,6 +433,8 @@
     (
       id: "parry:cryo_counter",
       name: "Cryo-Counter",
+
+      category: Defense, tags: [Utility],
       rarity: Rare,
       text: "Return to sender, frozen solid.",
       triggers: [(on: Parry, actions: [Freeze(seconds: 1.2)])],
@@ -360,6 +443,8 @@
     (
       id: "parry:hyper_reflect",
       name: "Hyper-Reflect",
+
+      category: Defense,
       text: "Sends it back harder.",
       stats: [Mul(ParryWindow, 1.15), Mul(ReflectSpeed, 2.5), Mul(ReflectDamage, 1.5)],
       visuals: (color: "#FFE13D", icon: Mirror),
@@ -367,6 +452,8 @@
     (
       id: "parry:mirror_split",
       name: "Mirror Split",
+
+      category: Defense, tags: [Offense],
       rarity: Rare,
       text: "One in, three out.",
       triggers: [(on: Parry, actions: [Split(count: 2, spread_deg: 30.0, damage_mul: 1.0, speed_mul: 1.0)])],
@@ -375,6 +462,8 @@
     (
       id: "parry:chain_parry",
       name: "Chain Parry",
+
+      category: Defense, tags: [Utility],
       rarity: Uncommon,
       text: "Rhythm is a weapon.",
       triggers: [(on: Parry, actions: [ReduceCooldown(block_frac: 1.0, ability_frac: 0.4)])],
@@ -383,6 +472,8 @@
     (
       id: "parry:phantom_counter",
       name: "Phantom Counter",
+
+      category: Defense, tags: [Offense],
       rarity: Uncommon,
       text: "A laser straight back down the barrel.",
       triggers: [(on: Parry, actions: [Laser(damage_frac: 1.0)])],
@@ -391,6 +482,8 @@
     (
       id: "parry:parry_siphon",
       name: "Parry Siphon",
+
+      category: Defense,
       text: "Feed on their timing.",
       triggers: [(on: Parry, actions: [Heal(max_hp_frac: 0.25), Reload(bullets: 0)])],
       visuals: (color: "#3DFF8F", icon: Heart),
@@ -398,6 +491,8 @@
     (
       id: "parry:kinetic_battery",
       name: "Kinetic Battery",
+
+      category: Defense, tags: [Offense],
       rarity: Uncommon,
       text: "Store the impact. Spend it on them.",
       triggers: [(on: Parry, actions: [ChargeShot(damage_mul: 1.35, size_mul: 1.2)])],
@@ -408,6 +503,8 @@
     (
       id: "core:thick_skin",
       name: "Thick Skin",
+
+      category: Defense,
       rarity: Uncommon,
       text: "No single hit takes more than a third of you.",
       stats: [Mul(MaxHp, 1.15), Mul(DamageCap, 0.35)],
@@ -416,6 +513,8 @@
     (
       id: "counter:reflective_ward",
       name: "Reflective Ward",
+
+      category: Defense,
       rarity: Uncommon,
       text: "Raise your guard, shrug off blasts, shoot back.",
       triggers: [(on: Guard, actions: [AoeImmunity(seconds: 0.5), Bolt(damage_frac: 0.5, speed: 60.0)])],
@@ -424,10 +523,185 @@
     (
       id: "counter:equalizer",
       name: "Equalizer",
+
+      category: Utility,
       rarity: Rare,
       text: "Each round, the leader's best card switches off for 6s.",
       triggers: [(on: RoundStart, actions: [Equalize(seconds: 6.0)])],
       visuals: (color: "#FFD23D", icon: Weight),
+    ),
+
+    // ---------------------------------------------------------------- Card batch 2 (see docs/CARDS.md)
+    // Mobility
+    (
+      id: "core:featherweight",
+      name: "Featherweight",
+      category: Mobility,
+      text: "Skip a meal, skip a bullet.",
+      stats: [Mul(RunSpeed, 1.15), Mul(JumpPower, 1.1), Mul(MaxHp, 0.9)],
+      visuals: (color: "#DFF7FF", icon: Arrow),
+    ),
+    (
+      id: "core:cloud_hopper",
+      name: "Cloud Hopper",
+      category: Mobility,
+      rarity: Uncommon,
+      text: "The floor is a suggestion too.",
+      stats: [Add(AirJumps, 2.0), Mul(JumpPower, 0.95)],
+      visuals: (color: "#BFE3FF", icon: Arrow),
+    ),
+    (
+      id: "core:recoil_jets",
+      name: "Recoil Jets",
+      category: Mobility,
+      tags: [Chaos],
+      rarity: Uncommon,
+      text: "Aim down. Pull the trigger. Fly.",
+      stats: [Mul(FireRate, 0.9)],
+      triggers: [(on: Fire, actions: [Recoil(speed: 9.0)])],
+      visuals: (color: "#FF9F3D", icon: Dash),
+    ),
+    (
+      id: "core:sidestep",
+      name: "Sidestep",
+      category: Mobility,
+      tags: [Defense],
+      text: "Raise your guard and hop out of the way.",
+      triggers: [(on: Guard, actions: [Recoil(speed: 13.0)])],
+      visuals: (color: "#9BFFCF", icon: Dash),
+    ),
+    (
+      id: "core:run_and_gun",
+      name: "Run and Gun",
+      category: Mobility,
+      tags: [Utility],
+      text: "Never stop moving. Never stop shooting.",
+      stats: [Mul(RunSpeed, 1.25), Add(Spread, 8.0), Mul(ReloadTime, 0.85)],
+      visuals: (color: "#FFE07A", icon: Dash),
+    ),
+
+    // Chaos
+    (
+      id: "core:loose_cannon",
+      name: "Loose Cannon",
+      category: Chaos,
+      tags: [Projectile],
+      rarity: Uncommon,
+      text: "Pointing is overrated.",
+      stats: [Add(BulletsPerShot, 2.0), Add(Spread, 70.0), Add(Bounces, 2.0), Mul(Damage, 0.6), Mul(Knockback, 1.5)],
+      visuals: (color: "#FF6BD6", icon: Spray),
+    ),
+    (
+      id: "core:minelayer",
+      name: "Minelayer",
+      category: Chaos,
+      tags: [Offense],
+      rarity: Uncommon,
+      text: "Every shot leaves a present at the muzzle.",
+      stats: [Mul(FireRate, 0.85)],
+      triggers: [(on: Fire, actions: [Fuse(delay: 1.2, radius: 1.8, damage: 14.0)])],
+      visuals: (color: "#FF8A3D", icon: Burst),
+    ),
+    (
+      id: "core:up_is_down",
+      name: "Up Is Down",
+      category: Chaos,
+      tags: [Projectile],
+      text: "Your bullets fall up.",
+      stats: [Add(BulletGravity, -0.7), Add(Bounces, 1.0), Mul(Damage, 1.15)],
+      visuals: (color: "#A07BFF", icon: Bounce),
+    ),
+    (
+      id: "core:event_horizon",
+      name: "Event Horizon",
+      category: Chaos,
+      tags: [Projectile],
+      rarity: Rare,
+      text: "Where your bullets die, all bullets follow.",
+      stats: [Mul(Lifetime, 0.8)],
+      triggers: [(on: Expire, actions: [Field(field: Attract, radius: 2.8, seconds: 1.2, strength: 35.0)])],
+      visuals: (color: "#5A3DFF", icon: Ring),
+    ),
+
+    // Utility
+    (
+      id: "core:scavenger",
+      name: "Scavenger",
+      category: Utility,
+      tags: [Defense],
+      rarity: Uncommon,
+      text: "Loot the fallen.",
+      triggers: [(on: Kill, actions: [Heal(max_hp_frac: 0.2), Reload(bullets: 0), ReduceCooldown(block_frac: 1.0)])],
+      visuals: (color: "#C9E27A", icon: Heart),
+    ),
+    (
+      id: "core:tar_rounds",
+      name: "Tar Rounds",
+      category: Utility,
+      text: "Sticky on contact, stickier on the walls.",
+      stats: [Mul(BulletSpeed, 0.9)],
+      triggers: [
+        (on: Hit, actions: [Slow(amount: 0.25, seconds: 1.0)]),
+        (on: Bounce, actions: [Field(field: SlowPlayers, radius: 1.6, seconds: 1.5, strength: 0.35)]),
+      ],
+      visuals: (color: "#6B5A3D", icon: Snow),
+    ),
+    (
+      id: "core:tactical_reload",
+      name: "Tactical Reload",
+      category: Utility,
+      tags: [Defense],
+      text: "Every block slips two rounds in.",
+      stats: [Mul(ReloadTime, 0.9)],
+      triggers: [(on: Block, actions: [Reload(bullets: 2)])],
+      visuals: (color: "#7AD8C9", icon: Clock),
+    ),
+    (
+      id: "core:smoke_screen",
+      name: "Smoke Screen",
+      category: Utility,
+      tags: [Defense],
+      rarity: Uncommon,
+      text: "Guard up, and the air turns to syrup.",
+      triggers: [(on: Guard, actions: [Field(field: SlowBullets, radius: 2.6, seconds: 1.2, strength: 3.0)])],
+      visuals: (color: "#B8BCC8", icon: Dome),
+    ),
+
+    // Offense
+    (
+      id: "core:marksman",
+      name: "Marksman",
+      category: Offense,
+      tags: [Projectile],
+      rarity: Uncommon,
+      text: "One shot. Make it count.",
+      stats: [Mul(Damage, 1.6), Mul(FireRate, 0.7), Mul(BulletSpeed, 1.4), Mul(Spread, 0.5)],
+      visuals: (color: "#FF4D4D", icon: Target),
+    ),
+    (
+      id: "core:double_tap",
+      name: "Double Tap",
+      category: Offense,
+      text: "Two is the polite number.",
+      stats: [Add(BulletsPerShot, 1.0), Add(Spread, 4.0), Mul(Damage, 0.7)],
+      visuals: (color: "#FFB0B0", icon: Bullets),
+    ),
+    (
+      id: "core:point_blank",
+      name: "Point Blank",
+      category: Offense,
+      text: "Hits like a truck. Drives like one too.",
+      stats: [Mul(Damage, 1.45), Mul(Lifetime, 0.45), Mul(Knockback, 1.6)],
+      visuals: (color: "#FF7A5C", icon: Weight),
+    ),
+    (
+      id: "core:executioner",
+      name: "Executioner",
+      category: Offense,
+      rarity: Rare,
+      text: "A kill loads something special.",
+      triggers: [(on: Kill, actions: [ChargeShot(damage_mul: 1.8, size_mul: 1.3), Reload(bullets: 0)])],
+      visuals: (color: "#B30F2A", icon: Target),
     ),
   ],
 )

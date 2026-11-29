@@ -474,6 +474,32 @@ mod tests {
     }
 
     #[test]
+    fn card_categories_are_validated_on_load() {
+        use ss_sim::cards::Category;
+        let root = tmp("category");
+        write(&root.join("good"), "mod.toml", &manifest("good", "1.0.0", "^1.0", ""));
+        write(
+            &root.join("good"),
+            "cards/x.ron",
+            r#"(cards: [(id: "good:a", name: "A", category: Mobility, tags: [Chaos]), (id: "good:b", name: "B")])"#,
+        );
+        write(&root.join("typo"), "mod.toml", &manifest("typo", "1.0.0", "^1.0", ""));
+        write(&root.join("typo"), "cards/x.ron", r#"(cards: [(id: "typo:a", name: "A", category: Speedy)])"#);
+        write(&root.join("dup"), "mod.toml", &manifest("dup", "1.0.0", "^1.0", ""));
+        write(&root.join("dup"), "cards/x.ron", r#"(cards: [(id: "dup:a", name: "A", category: Chaos, tags: [Chaos])])"#);
+        let set = load(std::slice::from_ref(&root), CardPool::builtin());
+        let ids: Vec<&str> = set.mods.iter().map(|m| m.manifest.id.as_str()).collect();
+        assert_eq!(ids, vec!["good"], "{:?}", set.errors);
+        let a = &set.cards.cards[set.cards.index_of("good:a").unwrap() as usize];
+        assert_eq!((a.category(), a.tags.as_slice()), (Category::Mobility, &[Category::Chaos][..]));
+        // Undeclared: the deterministic default for a generic card.
+        assert_eq!(set.cards.cards[set.cards.index_of("good:b").unwrap() as usize].category(), Category::Utility);
+        assert!(set.errors.iter().any(|e| e.contains("typo") && e.contains("Speedy")), "{:?}", set.errors);
+        assert!(set.errors.iter().any(|e| e.contains("repeats the primary category")), "{:?}", set.errors);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn workshop_id_is_recorded_in_the_manifest() {
         let root = tmp("ws");
         write(
