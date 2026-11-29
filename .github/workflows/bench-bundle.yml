@@ -1,0 +1,42 @@
+name: bench-bundle
+
+# Builds a Windows zip (stackshot.exe + the stress and soak benchmarks + tools/bench/run.bat)
+# that anyone can unzip and double-click to get a performance report file.
+# Run it from the Actions tab (workflow_dispatch) or push a change under tools/bench.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "tools/bench/**"
+      - ".github/workflows/bench-bundle.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bundle:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p stackshot
+      - run: cargo build --release -p ss_sim --example stress
+      - run: cargo build --release -p ss_net --example soak
+      - name: Assemble bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path bench | Out-Null
+          Copy-Item target/release/stackshot.exe bench/
+          Copy-Item target/release/examples/stress.exe bench/
+          Copy-Item target/release/examples/soak.exe bench/
+          Copy-Item tools/bench/run.bat, tools/bench/run.ps1 bench/
+      - name: Smoke test the bundle (CPU sections only; the runner has no GPU)
+        shell: pwsh
+        run: |
+          ./bench/stress.exe 2000
+          ./bench/soak.exe 2000 60 0.05 2 2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stackshot-bench-windows
+          path: bench
