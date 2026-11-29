@@ -172,9 +172,13 @@ the average tick grows with the target count. With the sequential draft a 16-bot
 budget with rollbacks. **At 50k bullets 16 players are over budget** (avg 8.6 ms, p99 21 ms per peer), as 2 players already were at p99.
 
 **Proposed fixes** (not done here; budgets are unchanged):
-1. *Merge spikes:* make L2 merging incremental (a quarter of the spatial cells per tick, deterministic order) or run its per-cell
-   merges in parallel (cells are independent; write results back in cell order). This removes the 10-28 ms single-tick spikes at
-   every player count.
+1. *Merge spikes:* **done.** The per-cell merges run in parallel (cells hold disjoint bullets, each cell keeps ascending index
+   order) and merged bullets are flagged and removed by one descending scan instead of sorting a list. Results are bit-identical
+   to the serial pass (same checksum digest on 1 and 4 threads, before and after; `merge_cost` example). 4-core container:
+   merge pass avg 13.4 -> 4.2 ms, max 25.3 -> 5.9 ms, ticks over 8.33 ms 149 -> 0 of 1200 (`merge_cost`); `melee 2 40 6` worst
+   tick 18.7 -> 8.5 ms, ticks over budget 14 -> 1. Covered by `merging_identical_across_thread_counts` and
+   `merging_ticks_do_not_allocate`. What is left in the worst tick is the hash build, the removal scan and dense cells
+   (one cell's merges stay serial).
 2. *Target scaling:* bin living targets into a coarse grid once per tick (16 players + deployables) so each bullet tests only nearby
    targets instead of all ~19; integer threat counts stay deterministic. Expected to bring the 16-player integrate back near the
    2-player cost.

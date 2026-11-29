@@ -8,6 +8,7 @@
 //! dead entities -> round flow. Pick / vote / match-over phases skip the fight.
 
 use glam::Vec2;
+use rayon::prelude::*;
 use ss_core::checksum::Checksum;
 use ss_core::dmath;
 use ss_core::rng::Pcg32;
@@ -374,6 +375,8 @@ pub struct World {
     script_batch: Vec<crate::script::CallRecord>,
     script_cmds: Vec<crate::script::Command>,
     merge_hash: SpatialHash,
+    /// L2 merge: 1 = merged away this pass (indexed like the pool, preallocated).
+    merge_gone: Vec<u8>,
     base_gun: Gun,
     base_tuning: MoveTuning,
     base_arch: ProjectileArchetype,
@@ -412,6 +415,7 @@ impl World {
             script_batch: Vec::with_capacity(crate::script::MAX_SCRIPT_CALLS),
             script_cmds: Vec::with_capacity(ss_mod_api::MAX_COMMANDS),
             merge_hash: SpatialHash::new(map.size, 0.5, cap),
+            merge_gone: Vec::with_capacity(cap),
             stress: cfg.stress,
             phase: RoundPhase::Fighting,
             round: 1,
@@ -2099,6 +2103,11 @@ impl World {
 
     /// L2 (damage-conserving): above `merge_above` of capacity, merge bullets that
     /// share a 0.5 m cell, owner, archetype and heading octant. Runs every 4th tick.
+    ///
+    /// Cells are merged in parallel: every bullet sits in exactly one cell, so cells
+    /// touch disjoint indices, and each cell runs in ascending index order, so the
+    /// result is bit-identical on any thread count. Merged-away bullets are flagged,
+    /// then removed by one descending scan (the same swap_remove order as a sorted list).
     fn merge_pass(&mut self) {
         let n = self.projectiles.len();
         let cap = self.projectiles.capacity();
@@ -2107,47 +2116,41 @@ impl World {
         }
         let pool = &mut self.projectiles;
         let hash = &mut self.merge_hash;
-        let dead = &mut self.dead;
-        let archs = &self.archetypes;
         hash.build(&pool.pos, |_| false);
-        dead.clear();
-        for c in 0..hash.cells() {
+        let gone = &mut self.merge_gone;
+        gone.clear();
+        gone.resize(n, 0); // within capacity: no allocation
+        let cols = MergeCols {
+            pos: pool.pos.as_mut_ptr(),
+            prev: pool.prev.as_mut_ptr(),
+            vel: pool.vel.as_mut_ptr(),
+            damage: pool.damage.as_mut_ptr(),
+            merged: pool.merged.as_mut_ptr(),
+            life: pool.life.as_mut_ptr(),
+            bounces: pool.bounces.as_mut_ptr(),
+            radius: pool.radius.as_mut_ptr(),
+            meta: pool.meta.as_ptr(),
+            gone: gone.as_mut_ptr(),
+        };
+        let hash = &*hash;
+        let archs = &self.archetypes[..];
+        (0..hash.cells()).into_par_iter().with_min_len(64).for_each(|c| {
             let items = hash.cell_items(c);
-            if items.len() < 2 {
-                continue;
+            if items.len() >= 2 {
+                // SAFETY: the hash puts each index in at most one cell, and every index
+                // is < n (the length of every column and of `gone`). Cells therefore
+                // read and write disjoint elements, and the columns outlive the loop.
+                unsafe { cols.merge_cell(items, archs) };
             }
-            let mut keys = [(0u32, 0u32); 16];
-            let mut nk = 0usize;
-            for &iu in items {
-                let i = iu as usize;
-                let v = pool.vel[i];
-                let oct = ((v.x < 0.0) as u32) << 2 | ((v.y < 0.0) as u32) << 1 | (v.x.abs() < v.y.abs()) as u32;
-                let key = (pool.meta[i] & 0x00FF_FFFF) | oct << 24;
-                if let Some(&(_, l)) = keys[..nk].iter().find(|(k, _)| *k == key) {
-                    let l = l as usize;
-                    let (ml, mi) = (pool.merged[l] as f32, pool.merged[i] as f32);
-                    let t = mi / (ml + mi);
-                    pool.pos[l] = pool.pos[l].lerp(pool.pos[i], t);
-                    pool.prev[l] = pool.prev[l].lerp(pool.prev[i], t);
-                    pool.vel[l] = pool.vel[l].lerp(pool.vel[i], t);
-                    pool.damage[l] += pool.damage[i];
-                    pool.merged[l] = pool.merged[l].saturating_add(pool.merged[i]);
-                    pool.life[l] = pool.life[l].max(pool.life[i]);
-                    pool.bounces[l] = pool.bounces[l].max(pool.bounces[i]);
-                    let base_r = archs[meta_arch(pool.meta[l]) as usize].radius;
-                    pool.radius[l] = (base_r * (pool.merged[l] as f32).sqrt()).min(0.5).max(base_r);
-                    dead.push(iu);
-                } else if nk < keys.len() {
-                    keys[nk] = (key, iu);
-                    nk += 1;
-                }
+        });
+        let mut count = 0u32;
+        for i in (0..n).rev() {
+            if self.merge_gone[i] != 0 {
+                self.projectiles.swap_remove(i);
+                count += 1;
             }
         }
-        dead.sort_unstable();
-        self.stats.merged = dead.len() as u32;
-        for k in (0..self.dead.len()).rev() {
-            self.projectiles.swap_remove(self.dead[k] as usize);
-        }
+        self.stats.merged = count;
     }
 
     fn sweep_entities(&mut self) {
@@ -3046,4 +3049,61 @@ enum RayHit {
     Terrain(Vec2),
     Player(usize),
     None,
+}
+
+/// Raw column pointers for the parallel L2 merge (see `World::merge_pass`).
+struct MergeCols {
+    pos: *mut Vec2,
+    prev: *mut Vec2,
+    vel: *mut Vec2,
+    damage: *mut f32,
+    merged: *mut u16,
+    life: *mut f32,
+    bounces: *mut u16,
+    radius: *mut f32,
+    meta: *const u32,
+    gone: *mut u8,
+}
+
+// SAFETY: shared across rayon workers only inside `merge_pass`, where each worker
+// touches the elements of its own cells and no two cells share an element.
+unsafe impl Send for MergeCols {}
+unsafe impl Sync for MergeCols {}
+
+impl MergeCols {
+    /// Merge one cell's bullets (ascending indices) by owner, archetype and heading octant.
+    ///
+    /// # Safety
+    /// Every index in `items` must be in bounds, and no other thread may access them.
+    #[inline]
+    unsafe fn merge_cell(&self, items: &[u32], archs: &[ProjectileArchetype]) {
+        unsafe {
+            let mut keys = [(0u32, 0u32); 16];
+            let mut nk = 0usize;
+            for &iu in items {
+                let i = iu as usize;
+                let v = *self.vel.add(i);
+                let oct = ((v.x < 0.0) as u32) << 2 | ((v.y < 0.0) as u32) << 1 | (v.x.abs() < v.y.abs()) as u32;
+                let key = (*self.meta.add(i) & 0x00FF_FFFF) | oct << 24;
+                if let Some(&(_, l)) = keys[..nk].iter().find(|(k, _)| *k == key) {
+                    let l = l as usize;
+                    let (ml, mi) = (*self.merged.add(l) as f32, *self.merged.add(i) as f32);
+                    let t = mi / (ml + mi);
+                    *self.pos.add(l) = (*self.pos.add(l)).lerp(*self.pos.add(i), t);
+                    *self.prev.add(l) = (*self.prev.add(l)).lerp(*self.prev.add(i), t);
+                    *self.vel.add(l) = (*self.vel.add(l)).lerp(*self.vel.add(i), t);
+                    *self.damage.add(l) += *self.damage.add(i);
+                    *self.merged.add(l) = (*self.merged.add(l)).saturating_add(*self.merged.add(i));
+                    *self.life.add(l) = (*self.life.add(l)).max(*self.life.add(i));
+                    *self.bounces.add(l) = (*self.bounces.add(l)).max(*self.bounces.add(i));
+                    let base_r = archs[meta_arch(*self.meta.add(l)) as usize].radius;
+                    *self.radius.add(l) = (base_r * (*self.merged.add(l) as f32).sqrt()).min(0.5).max(base_r);
+                    *self.gone.add(i) = 1;
+                } else if nk < keys.len() {
+                    keys[nk] = (key, iu);
+                    nk += 1;
+                }
+            }
+        }
+    }
 }

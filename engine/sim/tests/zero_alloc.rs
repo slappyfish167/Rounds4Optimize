@@ -47,10 +47,14 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn measure(threads: usize, target: usize, players: u8) -> u64 {
+    measure_with(threads, target, players, Default::default())
+}
+
+fn measure_with(threads: usize, target: usize, players: u8, budgets: ss_sim::world::Budgets) -> u64 {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
     pool.install(|| {
         let stress = Some(StressConfig { target, rate: 4_000, invulnerable: true });
-        let mut w = World::new(SimConfig { seed: 7, players, stress, ..Default::default() });
+        let mut w = World::new(SimConfig { seed: 7, players, stress, budgets, ..Default::default() });
         let mut bots: Vec<Bot> = (0..players as u64).map(|i| Bot::new(i + 1)).collect();
         let mut inputs = [ss_sim::PlayerInput::default(); ss_sim::MAX_PLAYERS];
         let n = players as usize;
@@ -83,6 +87,17 @@ fn steady_state_tick_does_not_allocate() {
     assert_eq!(multi, 0, "parallel sim allocated {multi} times in 600 ticks");
     let sixteen = measure(4, 30_000, 16);
     assert_eq!(sixteen, 0, "16-player sim allocated {sixteen} times in 600 ticks");
+}
+
+/// The parallel L2 merge pass (engaged here above 30% of a 40k pool).
+#[test]
+fn merging_ticks_do_not_allocate() {
+    let _serial = serial();
+    let budgets = || ss_sim::world::Budgets { max_projectiles: 40_000, merge_above: 0.3, ..Default::default() };
+    for threads in [1, 4] {
+        let n = measure_with(threads, 40_000, 2, budgets());
+        assert_eq!(n, 0, "merging sim allocated {n} times in 600 ticks on {threads} threads");
+    }
 }
 
 #[test]
