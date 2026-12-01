@@ -611,6 +611,23 @@ fn fs_ui(i: XOut) -> @location(0) vec4<f32> {
             o = blend(o, P.outline.rgb, aa_fill(dist - 1.5, aa));
             o = blend(o, i.b.rgb, max(aa_fill(dist, aa) * voted, ring));
         }
+        case 5u: {
+            // Phase wipe: the screen starts covered and a slanted edge sweeps
+            // left to right, revealing the new phase. Accent stripes ride the edge.
+            let k = i.c.y;
+            let e = k * k * (3.0 - 2.0 * k);
+            let s = p.x / hs.x + p.y / hs.y * 0.28;
+            let edge = mix(-1.35, 1.45, e);
+            let px = 2.0 / hs.x;
+            let cover = smoothstep(edge - px, edge + px, s);
+            o = blend(o, i.b.rgb, cover * i.b.a * 0.96);
+            let band = 1.0 - smoothstep(0.0, px * 2.0, abs(s - edge - 0.06) - 0.06);
+            let thin = 1.0 - smoothstep(0.0, px * 2.0, abs(s - edge - 0.2) - 0.015);
+            o = blend(o, i.d.rgb, max(band, thin * 0.9));
+            // Faint diagonal hatching on the cover so it reads as a panel.
+            let hatch = step(0.5, fract((p.x + p.y * 0.6) / 18.0));
+            o = blend(o, i.d.rgb, cover * hatch * 0.05);
+        }
         default: {}
     }
     return to_output(o);
