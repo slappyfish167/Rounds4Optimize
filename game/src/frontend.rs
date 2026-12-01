@@ -159,6 +159,7 @@ enum Id {
     Master,
     Sfx,
     Ui,
+    Music,
     Quality,
     Theme,
     Fullscreen,
@@ -409,6 +410,7 @@ impl Front {
             Screen::Audio => vec![
                 value(Id::Master, "MASTER VOLUME", pct(set.master)),
                 value(Id::Sfx, "EFFECTS", pct(set.sfx)),
+                value(Id::Music, "MUSIC", pct(set.music)),
                 value(Id::Ui, "MENUS AND JINGLES", pct(set.ui)),
                 item(Id::Back, "BACK"),
             ],
@@ -745,6 +747,7 @@ impl Front {
             Id::Master => step(&mut s.master, d * 10),
             Id::Sfx => step(&mut s.sfx, d * 10),
             Id::Ui => step(&mut s.ui, d * 10),
+            Id::Music => step(&mut s.music, d * 10),
             Id::Shake => step(&mut s.shake, d * 25),
             Id::Flashes => step(&mut s.flashes, d * 25),
             Id::AimAssist => step(&mut s.aim_assist, d * 20),
