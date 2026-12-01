@@ -10,7 +10,7 @@ use ss_render::color::{Style, hex};
 use ss_render::text::TextBatch;
 use ss_render::ui::{XInst, uik};
 use ss_sim::World;
-use ss_sim::cards::{Card, CardKind, Rarity};
+use ss_sim::cards::{Card, CardAnim, CardKind, Icon};
 use ss_sim::laws::Law;
 use ss_sim::world::{PICK_REVEAL, RoundPhase, VOTE_REVEAL, VOTE_TIME, Winner};
 
@@ -379,31 +379,35 @@ fn law_color(l: Law) -> [f32; 4] {
     })
 }
 
-/// What a card slot shows.
+/// What a card slot shows. The face itself stays clean (art, name, one line);
+/// the full stat list and flavour go in the details panel of the highlighted card.
 struct Face<'a> {
     name: &'a str,
     tag: String,
     tag_color: [f32; 3],
-    lines: Vec<(String, i8)>,
+    /// The one-line effect.
+    headline: String,
+    /// The main drawback, if any (red, under the headline).
+    downside: Option<String>,
+    /// Every stat / trigger line, for the details panel.
+    details: Vec<(String, i8)>,
     flavour: &'a str,
     color: [f32; 4],
     icon: f32,
     rarity: f32,
     kind: f32,
+    /// Animated-art motif (`CardAnim` index).
+    anim: f32,
 }
 
 fn card_face(c: &Card) -> Face<'_> {
-    let rarity = match c.rarity {
-        Rarity::Common => "",
-        Rarity::Uncommon => "UNCOMMON",
-        Rarity::Rare => "RARE",
+    let kind = match c.kind {
+        CardKind::Generic => 0.0,
+        CardKind::BaseAbility(_) => 1.0,
+        CardKind::AbilityModifier(_) => 2.0,
     };
-    let (tag, kind) = match c.kind {
-        CardKind::Generic => (rarity.to_string(), 0.0),
-        CardKind::BaseAbility(_) => ("ABILITY".to_string(), 1.0),
-        CardKind::AbilityModifier(_) => ("ABILITY MOD".to_string(), 2.0),
-    };
-    // Class cards: "PYROMANCER ENTRY", "MEDIC T2", "DUELIST CAPSTONE", in the class colour.
+    // Class cards: "PYROMANCER ENTRY", "MEDIC T2", "DUELIST CAPSTONE", in the class
+    // colour. Ability cards say so; rarity is shown by the gems and border instead.
     let (tag, tag_color) = match c.class {
         Some(cl) => {
             let tier = match (c.class_entry, c.tier()) {
@@ -415,19 +419,67 @@ fn card_face(c: &Card) -> Face<'_> {
             let col = parse_hex(cl.color());
             (format!("{}{tier}", cl.label().to_uppercase()), [col[0], col[1], col[2]])
         }
-        None => (tag, [1.0, 0.95, 0.75]),
+        None => match c.kind {
+            CardKind::Generic => (String::new(), [1.0, 0.95, 0.75]),
+            CardKind::BaseAbility(_) => ("ABILITY".to_string(), [0.95, 0.7, 1.0]),
+            CardKind::AbilityModifier(_) => ("ABILITY MOD".to_string(), [0.95, 0.7, 1.0]),
+        },
     };
-    let lines = c.lines();
+    let (headline, downside) = c.headline();
     Face {
         name: &c.name,
         tag,
         tag_color,
-        lines,
+        headline,
+        downside,
+        details: c.lines(),
         flavour: &c.text,
         color: parse_hex(&c.visuals.color),
-        icon: c.visuals.icon as u8 as f32,
+        icon: face_icon(c) as u8 as f32,
         rarity: c.rarity as u8 as f32,
         kind,
+        anim: c.anim() as u8 as f32,
+    }
+}
+
+/// The icon on the face: the card's own, except that cards left on the default
+/// bullets icon get one matching their art motif (a heal card shows a heart).
+fn face_icon(c: &Card) -> Icon {
+    if c.visuals.icon != Icon::Bullets {
+        return c.visuals.icon;
+    }
+    match c.anim() {
+        CardAnim::Ricochet => Icon::Bounce,
+        CardAnim::Seeker => Icon::Target,
+        CardAnim::Split | CardAnim::Volley => Icon::Spray,
+        CardAnim::Nova => Icon::Ring,
+        CardAnim::Blast => Icon::Burst,
+        CardAnim::Arc => Icon::Bolt,
+        CardAnim::Fire => Icon::Flame,
+        CardAnim::Frost => Icon::Snow,
+        CardAnim::Heal => Icon::Heart,
+        CardAnim::Shield => Icon::Shield,
+        CardAnim::Speed => Icon::Dash,
+        CardAnim::Gears => Icon::Clock,
+        CardAnim::Charge => Icon::Bolt,
+        CardAnim::Ghost => Icon::Ghost,
+        CardAnim::Drones => Icon::Drone,
+        CardAnim::Vortex => Icon::Dome,
+        CardAnim::Hook => Icon::Hook,
+        CardAnim::Impact | CardAnim::Beam | CardAnim::Chaos | CardAnim::Grow => Icon::Bullets,
+    }
+}
+
+fn law_anim(l: Law) -> CardAnim {
+    match l {
+        Law::LowGravity => CardAnim::Vortex,
+        Law::RicochetArena => CardAnim::Ricochet,
+        Law::BulletTime => CardAnim::Gears,
+        Law::GlassWorld => CardAnim::Shield,
+        Law::HyperCooldowns => CardAnim::Charge,
+        Law::ClosingRing => CardAnim::Nova,
+        Law::BountyOnLeader => CardAnim::Seeker,
+        Law::VolatileMap => CardAnim::Blast,
     }
 }
 
@@ -436,82 +488,132 @@ fn law_face(l: Law) -> Face<'static> {
         name: l.name(),
         tag: "ARENA LAW".to_string(),
         tag_color: [1.0, 0.95, 0.75],
-        lines: vec![(l.lines().join(" "), 0)],
+        headline: l.lines().join(" "),
+        downside: None,
+        details: Vec::new(),
         flavour: "Active for 2 rounds.",
         color: law_color(l),
         icon: law_icon(l),
         rarity: 2.0,
         kind: 3.0,
+        anim: law_anim(l) as u8 as f32,
     }
 }
 
-/// Draw one card (shape + text). `t` = seconds since the menu opened.
+/// Card size in UI units (half extents); multiply by the HUD's `u`.
+const CARD_HALF: Vec2 = Vec2::new(100.0, 128.0);
+
+/// Lines of `s` wrapped to `max_chars`, at most `max_lines` (the last one
+/// ellipsised when cut).
+fn wrap_max(s: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let mut w = wrap(s, max_chars);
+    if w.len() > max_lines {
+        w.truncate(max_lines);
+        if let Some(last) = w.last_mut() {
+            while last.chars().count() + 2 > max_chars && last.pop().is_some() {}
+            last.push_str("..");
+        }
+    }
+    w
+}
+
+/// Draw one card (shape + text). Big animated art, the name and a one-line
+/// effect; details live in [`draw_details`].
 #[allow(clippy::too_many_arguments)]
 fn draw_card(r: &mut Renderer, face: &Face, center: Vec2, u: f32, flip: f32, hover: f32, chosen: f32, alpha: f32, seed: f32) {
-    let half = Vec2::new(100.0 * u, 128.0 * u);
     let lift = hover * 12.0 * u + chosen * 26.0 * u;
     let c = center - Vec2::new(0.0, lift);
-    let scale = 1.0 + hover * 0.04 + chosen * 0.06;
-    let half = half * scale;
+    let scale = 1.0 + hover * 0.04 + chosen * 0.08;
+    let half = CARD_HALF * u * scale;
     r.extras.ui.push(XInst {
         a: [c.x, c.y, half.x, half.y],
         b: [face.color[0], face.color[1], face.color[2], alpha],
         c: [uik::CARD, flip, hover, face.icon],
-        d: [face.rarity, seed, chosen, face.kind],
+        d: [face.rarity, seed, chosen, face.kind + 4.0 * face.anim],
     });
     // Text only on the front face, fading in after the flip.
     let ta = ((flip - 0.6) / 0.3).clamp(0.0, 1.0) * alpha;
     if ta <= 0.01 {
         return;
     }
-    let big = (u.round()).max(1.0);
     let small = u.round().max(1.0);
-    let big = big.max(small);
     let top = c.y - half.y;
-    let inner = half.x * 2.0 - 14.0 * u;
+    let inner = half.x * 2.0 - 16.0 * u;
     if !face.tag.is_empty() {
         let tw = TextBatch::width(&face.tag, small);
         let [cr, cg, cb] = face.tag_color;
-        r.text.draw(c.x - tw * 0.5, top + 7.0 * u, small, [cr, cg, cb, ta], &face.tag);
+        r.text.draw(c.x - tw * 0.5, top + half.y * 0.07 - 4.0 * small, small, [cr, cg, cb, ta], &face.tag);
     }
-    // Title: one line at full size, else two wrapped lines, else shrink.
-    let title_lines = if TextBatch::width(face.name, big) <= inner {
-        vec![face.name.to_string()]
-    } else {
-        let w = wrap(face.name, (inner / (8.0 * big)).floor().max(4.0) as usize);
-        if w.len() <= 2 { w } else { vec![face.name.to_string()] }
-    };
-    let mut ts = big;
-    while ts > 1.0 && title_lines.iter().any(|l| TextBatch::width(l, ts) > inner) {
-        ts -= 1.0;
+    // Name: as big as fits on one line, else two lines at the small size.
+    let mut y = c.y + half.y * 0.38;
+    let sizes = [small * 2.0, (small * 1.5).round(), small];
+    match sizes.iter().find(|&&s| TextBatch::width(face.name, s) <= inner) {
+        Some(&ts) => {
+            let nw = TextBatch::width(face.name, ts);
+            r.text.draw(c.x - nw * 0.5 + ts * 0.5, y + ts * 0.5, ts, [0.0, 0.0, 0.0, ta * 0.6], face.name);
+            r.text.draw(c.x - nw * 0.5, y, ts, [1.0, 1.0, 1.0, ta], face.name);
+            y += 8.0 * ts + 7.0 * u;
+        }
+        None => {
+            for l in wrap_max(face.name, (inner / (8.0 * small)).floor().max(4.0) as usize, 2) {
+                let nw = TextBatch::width(&l, small);
+                r.text.draw(c.x - nw * 0.5, y, small, [1.0, 1.0, 1.0, ta], &l);
+                y += 10.0 * small;
+            }
+            y += 5.0 * u;
+        }
     }
-    for (k, l) in title_lines.iter().enumerate() {
-        let nw = TextBatch::width(l, ts);
-        r.text.draw(c.x - nw * 0.5, top + 19.0 * u + k as f32 * 10.0 * ts, ts, [1.0, 1.0, 1.0, ta], l);
-    }
+    // The one-line effect (two at most), then the drawback.
     let max_chars = (inner / (8.0 * small)).floor().max(8.0) as usize;
-    let mut y = c.y + 10.0 * u;
+    let lift_col = |c: f32| 0.55 + 0.45 * c;
+    let accent = [lift_col(face.color[0]), lift_col(face.color[1]), lift_col(face.color[2]), ta];
+    for l in wrap_max(&face.headline, max_chars, 2) {
+        let w = TextBatch::width(&l, small);
+        r.text.draw(c.x - w * 0.5, y, small, accent, &l);
+        y += 10.0 * small;
+    }
+    if let Some(down) = &face.downside {
+        for l in wrap_max(down, max_chars, 1) {
+            let w = TextBatch::width(&l, small);
+            r.text.draw(c.x - w * 0.5, y + 2.0 * u, small, [1.0, 0.45, 0.45, ta * 0.9], &l);
+        }
+    }
+}
+
+/// The highlighted card's full stats and flavour, in a panel under the hand.
+fn draw_details(r: &mut Renderer, face: &Face, cx: f32, top: f32, u: f32, wf: f32, alpha: f32) {
+    if alpha <= 0.01 || (face.details.is_empty() && face.flavour.is_empty()) {
+        return;
+    }
+    let small = u.round().max(1.0);
     let line_h = 10.0 * small;
-    for (txt, pol) in &face.lines {
+    let max_chars = 34usize;
+    let mut rows: Vec<(String, [f32; 4])> = Vec::new();
+    for (txt, pol) in &face.details {
         let col = match pol {
-            1 => [0.45, 1.0, 0.55, ta],
-            -1 => [1.0, 0.42, 0.42, ta],
-            _ => [0.92, 0.92, 1.0, ta],
+            1 => [0.45, 1.0, 0.55, alpha],
+            -1 => [1.0, 0.45, 0.45, alpha],
+            _ => [0.9, 0.92, 1.0, alpha],
         };
         for l in wrap(txt, max_chars) {
-            if y > c.y + half.y - line_h {
-                break;
-            }
-            r.text.draw(c.x - half.x + 7.0 * u, y, small, col, &l);
-            y += line_h;
+            rows.push((l, col));
         }
     }
-    y += line_h * 0.4;
     for l in wrap(face.flavour, max_chars) {
-        if y > c.y + half.y - line_h {
-            break;
-        }
-        r.text.draw(c.x - half.x + 7.0 * u, y, small, [0.62, 0.64, 0.74, ta], &l);
+        rows.push((l, [0.62, 0.64, 0.76, alpha]));
+    }
+    let w = rows.iter().map(|(l, _)| TextBatch::width(l, small)).fold(0.0, f32::max) + 24.0 * u;
+    let h = rows.len() as f32 * line_h + 14.0 * u;
+    let x = cx.clamp(w * 0.5 + 8.0 * u, (wf - w * 0.5 - 8.0 * u).max(w * 0.5));
+    r.extras.ui.panel(
+        Vec2::new(x, top + h * 0.5),
+        Vec2::new(w * 0.5, h * 0.5),
+        [0.03, 0.035, 0.06, 0.92 * alpha],
+        [face.color[0], face.color[1], face.color[2], 0.8 * alpha],
+    );
+    let mut y = top + 7.0 * u + small;
+    for (l, col) in &rows {
+        r.text.draw(x - w * 0.5 + 12.0 * u, y, small, *col, l);
         y += line_h;
     }
 }
@@ -584,6 +686,63 @@ fn backdrop(r: &mut Renderer, a: f32) {
 fn slot_x(i: usize, n: usize, w: f32, u: f32) -> f32 {
     let gap = 222.0 * u;
     w * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * gap
+}
+
+/// Headless review sheet: page `page` of a grid of every loaded card (faces,
+/// animated art at the current time), instead of the HUD.
+pub fn card_gallery(r: &mut Renderer, world: &World, page: usize) {
+    let (w, h) = r.size();
+    let (wf, hf) = (w as f32, h as f32);
+    r.text.clear();
+    r.extras.ui.clear();
+    r.extras.ui.push(XInst {
+        a: [wf * 0.5, hf * 0.5, wf * 0.5, hf * 0.5],
+        b: [0.02, 0.022, 0.04, 1.0],
+        c: [uik::BACKDROP, 0.0, 0.0, 0.0],
+        d: [0.0; 4],
+    });
+    let u = (hf / 900.0).max(0.6);
+    let cell = Vec2::new(CARD_HALF.x * 2.0 + 14.0, CARD_HALF.y * 2.0 + 14.0) * u;
+    let cols = ((wf - 20.0 * u) / cell.x).floor().max(1.0) as usize;
+    let rows = ((hf - 40.0 * u) / cell.y).floor().max(1.0) as usize;
+    let per = cols * rows;
+    let cards = &world.cards.cards;
+    let pages = cards.len().div_ceil(per);
+    let ui = u.round().max(1.0);
+    let title = format!("CARD GALLERY  PAGE {} / {}  ({} CARDS)", page + 1, pages.max(1), cards.len());
+    r.text.draw(12.0 * u, 10.0 * u, ui, [0.8, 0.85, 1.0, 1.0], &title);
+    let x0 = (wf - cols as f32 * cell.x) * 0.5 + cell.x * 0.5;
+    for (k, card) in cards.iter().skip(page * per).take(per).enumerate() {
+        let (cx, cy) = (k % cols, k / cols);
+        let c = Vec2::new(x0 + cx as f32 * cell.x, 30.0 * u + cell.y * 0.5 + cy as f32 * cell.y);
+        draw_card(r, &card_face(card), c, u, 1.0, 0.0, 0.0, 1.0, k as f32 * 0.37);
+    }
+}
+
+/// Headless review: a pick-screen hand of three cards starting at pool index
+/// `first`, laid out exactly like the real picker, the middle one highlighted
+/// (details panel shown) or, with `taken`, mid-way through being taken.
+pub fn card_hand(r: &mut Renderer, world: &World, first: usize, taken: bool) {
+    let (w, h) = r.size();
+    let (wf, hf) = (w as f32, h as f32);
+    let u = (hf / 540.0).max(0.6);
+    r.text.clear();
+    r.extras.ui.clear();
+    backdrop(r, 0.72);
+    let n = 3;
+    for i in 0..n {
+        let Some(card) = world.cards.cards.get(first + i) else { continue };
+        let hl = i == 1;
+        let (hover, chosen, fade) = match (taken, hl) {
+            (true, true) => (1.0, 0.55, 1.0),
+            (true, false) => (0.0, 0.0, 0.45),
+            (false, h) => (h as u8 as f32, 0.0, 1.0),
+        };
+        draw_card(r, &card_face(card), Vec2::new(slot_x(i, n, wf, u), hf * 0.47), u, 1.0, hover, chosen, fade, i as f32 * 0.37);
+    }
+    if !taken && let Some(card) = world.cards.cards.get(first + 1) {
+        draw_details(r, &card_face(card), slot_x(1, n, wf, u), hf * 0.47 + CARD_HALF.y * u + 14.0 * u, u, wf, 1.0);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -851,6 +1010,17 @@ pub fn build(
                     cx += (wf * 0.5 - cx) * e;
                 }
                 draw_card(r, &face, Vec2::new(cx, cy), u, flip, menu.hover[i], chosen, fade, i as f32 * 0.37 + ps.offers[i] as f32 * 0.11);
+            }
+            // Full stats of the highlighted card, under the hand (hidden once one is taken).
+            let cur = ps.cursor as usize;
+            if ps.chosen.is_none()
+                && cur < n
+                && let Some(card) = world.cards.get(ps.offers[cur])
+            {
+                let (deal, flip) = deal_in(t, cur);
+                let a = ((flip - 0.8) / 0.2).clamp(0.0, 1.0) * deal.min(1.0) * menu.hover.get(cur).copied().unwrap_or(1.0).max(0.6);
+                let top = hf * 0.47 + CARD_HALF.y * u + 14.0 * u;
+                draw_details(r, &card_face(card), slot_x(cur, n, wf, u), top, u, wf, a);
             }
             line.clear();
             let _ = write!(line, "{} PICKS A CARD", name(picker));

@@ -78,7 +78,8 @@ icon and card kind. Ids **must** start with `my_mod:`. A mod can't replace or de
         Vfx(name: "my_mod:zap", magnitude: 0.6),           // custom effect from vfx/*.ron
         Script(name: "my_mod:chain", param: 3.0),          // call into scripts/*.wasm
       ])],
-      visuals: (color: "#7CF8FF", icon: Bounce, bullet_style: Some("my_mod:plasma")),
+      visuals: (color: "#7CF8FF", icon: Bounce, bullet_style: Some("my_mod:plasma"),
+                anim: Split, summary: "Bounces split"),     // both optional
     ),
   ],
 )
@@ -94,6 +95,12 @@ icon and card kind. Ids **must** start with `my_mod:`. A mod can't replace or de
   the card gets `Ability` for `BaseAbility`/`AbilityModifier` kinds and `Utility` for everything else. An unknown category is a load error.
   `tags` (at most 3, no duplicates, not repeating the primary) are display only too. (Before API 1.4 the draft filter used categories;
   it now uses classes.)
+* **Card art** (`visuals`, display only, never read by the sim): `color` and `icon` style the card, and every card face shows a big
+  animated art window behind its icon plus a one-line effect (the full stat list shows in a panel under the highlighted card).
+  `anim` picks the art motif: `Ricochet`, `Volley`, `Impact`, `Seeker`, `Split`, `Nova`, `Blast`, `Arc`, `Fire`, `Frost`, `Heal`,
+  `Shield`, `Speed`, `Gears`, `Ghost`, `Drones`, `Vortex`, `Beam`, `Chaos`, `Hook`, `Grow`, `Charge`. Optional: without it the card
+  gets one from its first trigger action, base ability, first upgraded stat, icon and category (in that order), so mod cards animate
+  out of the box. `summary: "Bounces split"` overrides the auto-written one-line effect (keep it under ~22 characters).
 * **Optional fields** may leave out `Some(..)`: `class: Medic` and `class: Some(Medic)` both work.
 * **Triggers** (`on:`): `Fire`, `Hit`, `Bounce`, `Kill`, `Block`, `Expire`, `Ability`, `Parry`, `Guard`, `RoundStart`, and (API 1.4)
   `Hurt` (the holder took damage, not from burn or the ring; `Slow`, `Burn` and `Freeze` then hit the attacker), `Reload` (the magazine

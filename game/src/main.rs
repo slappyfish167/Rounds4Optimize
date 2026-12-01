@@ -27,6 +27,8 @@
 //!   stackshot --play / --menu                       skip the menu (match vs bot) / force the menu
 //!   stackshot --mute                                no audio; --audio-dump out.wav mixes a headless run to a WAV
 //!   stackshot --shot m.png --screen main            headless: render a menu screen (main, local, online, settings, ...)
+//!   stackshot --shot g.png --card-gallery 0          headless: page 0 of a grid of every loaded card (faces + animated art)
+//!   stackshot --shot h.png --card-hand 12[:taken]    headless: a pick-screen hand from card 12 (middle highlighted, or being taken)
 //!
 //! Without match options the game opens on the main menu. Controls: A/D move, W/Space jump, mouse aim, LMB fire,
 //! RMB/S tap = parry / hold = block, Shift/E ability, Esc pause; gamepads: see input.rs. F3 overlay, T theme,
@@ -110,6 +112,10 @@ pub(crate) struct Args {
     menu: bool,
     /// Headless: draw this front-end screen over the frame.
     screen: Option<String>,
+    /// Headless: draw page N of a grid of every loaded card instead of the HUD.
+    card_gallery: Option<usize>,
+    /// Headless: a pick-screen hand starting at this card (`N` or `N:taken`).
+    card_hand: Option<(usize, bool)>,
     quality_set: bool,
     theme_set: bool,
     vsync_set: bool,
@@ -164,6 +170,8 @@ fn parse_args() -> Args {
         play: false,
         menu: false,
         screen: None,
+        card_gallery: None,
+        card_hand: None,
         quality_set: false,
         theme_set: false,
         vsync_set: false,
@@ -217,6 +225,13 @@ fn parse_args() -> Args {
                 None => eprintln!("--quality expects low|medium|high|insane"),
             },
             "--until" => a.until = it.next(),
+            "--card-gallery" => a.card_gallery = it.next().and_then(|v| v.parse().ok()),
+            "--card-hand" => {
+                a.card_hand = it.next().and_then(|v| {
+                    let (n, taken) = v.split_once(':').map_or((v.as_str(), false), |(n, t)| (n, t == "taken"));
+                    n.parse().ok().map(|n| (n, taken))
+                })
+            }
             "--mods" => a.mods.extend(it.next().map(std::path::PathBuf::from)),
             "--no-mods" => a.no_mods = true,
             "--map" => a.map = it.next(),
@@ -710,19 +725,25 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         renderer.refresh_palette(&gpu.queue, world);
         let mut all = mod_lines.clone();
         all.extend(net_lines.borrow().iter().cloned());
-        hud::build(
-            renderer,
-            world,
-            perf,
-            &mut menu,
-            1.0 / 60.0,
-            alpha,
-            args.stress.is_some() || args.net.is_some(),
-            &adapter,
-            &all,
-            &mut line,
-            hud_opts,
-        );
+        if let Some(page) = args.card_gallery {
+            hud::card_gallery(renderer, world, page);
+        } else if let Some((first, taken)) = args.card_hand {
+            hud::card_hand(renderer, world, first, taken);
+        } else {
+            hud::build(
+                renderer,
+                world,
+                perf,
+                &mut menu,
+                1.0 / 60.0,
+                alpha,
+                args.stress.is_some() || args.net.is_some(),
+                &adapter,
+                &all,
+                &mut line,
+                hud_opts,
+            );
+        }
         if front.active() {
             let ctx = frontend::Ctx {
                 pads: &fake_pads,
