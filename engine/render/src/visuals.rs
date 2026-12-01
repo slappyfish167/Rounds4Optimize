@@ -40,9 +40,37 @@ pub struct PlayerAnim {
     pub blink: f32,
     last_hp: f32,
     pub shield: f32,
+    /// Seconds since this player (re)spawned; drives the pop-in.
+    pub spawn_age: f32,
+    was_alive: bool,
+    /// HP fraction shown by the trailing "recent damage" chip on the HP bar.
+    pub hp_lag: f32,
+    hp_lag_hold: f32,
 }
 
+/// Length of the spawn pop-in (seconds).
+pub const SPAWN_TIME: f32 = 0.42;
+
 impl PlayerAnim {
+    /// Uniform spawn scale: a short delay, then an overshooting pop
+    /// (ease-out-back), settling at 1.
+    pub fn spawn_scale(&self) -> f32 {
+        let t = ((self.spawn_age - 0.05) / (SPAWN_TIME - 0.05)).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            return 1.0;
+        }
+        let c1 = 2.2;
+        let c3 = c1 + 1.0;
+        let u = t - 1.0;
+        (1.0 + c3 * u * u * u + c1 * u * u).max(0.0)
+    }
+
+    /// White-hot glow that fades as the pop settles (0..1).
+    pub fn spawn_glow(&self) -> f32 {
+        let t = (self.spawn_age / (SPAWN_TIME * 1.4)).clamp(0.0, 1.0);
+        (1.0 - t) * (1.0 - t)
+    }
+
     /// (x, y) body scale. Roughly volume-preserving.
     pub fn scale(&self) -> Vec2 {
         let s = self.squash.clamp(-0.5, 0.5);
@@ -60,6 +88,10 @@ pub struct Visuals {
     owner_colors: [[f32; 3]; OWNER_COLORS],
     rng: u32,
     pub dropped: u64,
+    last_round: u32,
+    /// Players that (re)spawned during the last `update`: (position, owner).
+    /// The game forwards these to the GPU particle system.
+    pub spawned: Vec<(Vec2, u8)>,
 }
 
 impl Default for Visuals {
@@ -78,11 +110,13 @@ impl Visuals {
             flashes: Vec::with_capacity(8192),
             max_flashes: 8192,
             spawn_per_frame: 768,
-            players: [PlayerAnim { blink_timer: 2.0, last_hp: -1.0, ..Default::default() }; MAX_PLAYERS],
+            players: [PlayerAnim { blink_timer: 2.0, last_hp: -1.0, spawn_age: 10.0, hp_lag: 1.0, ..Default::default() }; MAX_PLAYERS],
             time: 0.0,
             owner_colors,
             rng: 0x9E37_79B9,
             dropped: 0,
+            last_round: u32::MAX,
+            spawned: Vec::with_capacity(MAX_PLAYERS),
         }
     }
 
@@ -483,6 +517,57 @@ impl Visuals {
         }
     }
 
+    /// Spawn flash: a white core, an owner-colour shockwave ring and a puff of
+    /// dust at the feet.
+    fn spawn_flashes(&mut self, pos: Vec2, owner: u8) {
+        let c = self.color(owner);
+        let s = self.rand();
+        self.push(Flash {
+            pos,
+            dir: Vec2::ZERO,
+            color: c,
+            radius: 3.2,
+            age: 0.0,
+            life: 0.45,
+            kind: flash_kind::RING,
+            intensity: 3.0,
+            seed: s,
+        });
+        self.push(Flash {
+            pos,
+            dir: Vec2::ZERO,
+            color: [1.0, 1.0, 1.0],
+            radius: 1.6,
+            age: 0.0,
+            life: 0.22,
+            kind: flash_kind::BURST,
+            intensity: 3.5,
+            seed: s * 0.7 + 0.1,
+        });
+        self.push(Flash {
+            pos,
+            dir: Vec2::Y,
+            color: c,
+            radius: 1.8,
+            age: 0.0,
+            life: 0.35,
+            kind: flash_kind::SPARK,
+            intensity: 2.5,
+            seed: s * 0.4 + 0.3,
+        });
+        self.push(Flash {
+            pos: pos - Vec2::new(0.0, 0.45),
+            dir: Vec2::Y,
+            color: [0.55, 0.6, 0.7],
+            radius: 0.9,
+            age: 0.0,
+            life: 0.35,
+            kind: flash_kind::DUST,
+            intensity: 1.0,
+            seed: s * 0.3,
+        });
+    }
+
     /// Advance cosmetic animation by real frame time.
     pub fn update(&mut self, dt: f32, world: &World) {
         self.time += dt;
@@ -491,8 +576,25 @@ impl Visuals {
         }
         self.flashes.retain(|f| f.age < f.life);
 
+        // A new round respawns everyone at once (they may never have been
+        // "dead" from our point of view, e.g. the round winner).
+        let new_round = world.round != self.last_round;
+        self.last_round = world.round;
+        self.spawned.clear();
         for (i, p) in world.players.iter().enumerate().take(MAX_PLAYERS) {
             let mut a = self.players[i];
+            if p.alive && (!a.was_alive || new_round) {
+                a.spawn_age = 0.0;
+                a.squash = 0.0;
+                a.squash_vel = 0.0;
+                a.hit_flash = 0.0;
+                a.hp_lag = 1.0;
+                a.last_hp = p.hp;
+                self.spawned.push((p.pos, p.index));
+                self.spawn_flashes(p.pos, p.index);
+            }
+            a.was_alive = p.alive;
+            a.spawn_age += dt;
             // Stretch with vertical speed while airborne; spring back to neutral.
             let target = if p.grounded { 0.0 } else { (p.vel.y * 0.012).clamp(-0.18, 0.22) };
             // Underdamped spring: the blob jiggles for a moment after every landing or hit.
@@ -513,6 +615,18 @@ impl Visuals {
                 a.squash_vel -= 3.5;
             }
             a.last_hp = p.hp;
+            // Recent-damage chip: holds briefly, then drains down to the real HP.
+            let frac = (p.hp / p.max_hp.max(1.0)).clamp(0.0, 1.0);
+            if frac >= a.hp_lag {
+                a.hp_lag = frac;
+                a.hp_lag_hold = 0.0;
+            } else if a.hit_flash > 0.95 {
+                a.hp_lag_hold = 0.35;
+            } else if a.hp_lag_hold > 0.0 {
+                a.hp_lag_hold -= dt;
+            } else {
+                a.hp_lag = (a.hp_lag - dt * 1.2).max(frac);
+            }
             let shield_target = if p.blocking() { 1.0 } else { 0.0 };
             a.shield += (shield_target - a.shield) * (1.0 - (-dt * 25.0).exp());
             // Blink every few seconds.

@@ -16,7 +16,9 @@ use ss_sim::events::{VisualEvent, VisualKind};
 
 use crate::budget::VfxBudget;
 use crate::dedupe::EventDedupe;
-use crate::effects::{DecalKind, DirMode, EffectDef, EmitterDef, MAX_EMITTERS, Priority, default_effects, default_emitters, em};
+use crate::effects::{
+    DecalKind, DirMode, EffectDef, EmitterDef, MAX_EMITTERS, Priority, default_effects, default_emitters, em, spawn_effect,
+};
 use crate::juice::{CameraFx, Juice};
 use crate::quality::{MAX_DECALS, MAX_LIGHTS, MAX_SHOCKWAVES, Quality, QualityParams, Reduced, Sliders};
 
@@ -151,6 +153,7 @@ pub struct Vfx {
     comfort: Reduced,
     emitters: Vec<EmitterDef>,
     effects: Vec<EffectDef>,
+    spawn_fx: EffectDef,
     /// Named (mod) effects for `VisualKind::Custom`: (name hash, name, def).
     custom: Vec<(u32, String, EffectDef)>,
     /// Custom events whose effect name is unknown (counted, never fatal).
@@ -206,6 +209,7 @@ impl Vfx {
             comfort: Reduced::OFF,
             emitters: default_emitters(),
             effects: default_effects(),
+            spawn_fx: spawn_effect(),
             custom: Vec::new(),
             unknown_custom: 0,
             owner_colors,
@@ -379,6 +383,15 @@ impl Vfx {
     pub fn on_new_round(&mut self) {
         self.clear_decals = true;
         self.decals.clear();
+    }
+
+    /// A player popped into the arena (round start or respawn). Render-side
+    /// only: the sim has no spawn event, so there is nothing to dedupe.
+    pub fn on_spawn(&mut self, pos: Vec2, owner: u8) {
+        let fx = std::mem::replace(&mut self.spawn_fx, EffectDef::empty());
+        let ev = VisualEvent { kind: VisualKind::Deploy, owner, pos, dir: Vec2::Y, magnitude: 1.0, id: 0, effect: 0 };
+        self.handle(&fx, &ev);
+        self.spawn_fx = fx;
     }
 
     /// Round just ended: gentle camera punch toward the winner/arena.

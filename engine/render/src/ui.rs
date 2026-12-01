@@ -50,6 +50,8 @@ pub mod uik {
     pub const BLOB: f32 = 2.0;
     pub const PANEL: f32 = 3.0;
     pub const MARKER: f32 = 4.0;
+    /// Full-screen phase wipe: `c.y` progress 0..1, `b` fill, `d` accent colour.
+    pub const WIPE: f32 = 5.0;
 }
 
 /// Screen-space UI instances, filled by the HUD each frame.

@@ -77,13 +77,63 @@ impl Default for HudOpts {
     }
 }
 
-/// Cosmetic menu animation state (hover easing).
-#[derive(Default)]
+/// Cosmetic menu animation state (hover easing, phase-change wipes).
 pub struct MenuAnim {
     hover: [f32; 4],
+    /// Phase (and picker) seen last frame; a change starts a wipe.
+    phase_key: u16,
+    /// Seconds since the current wipe started (>= WIPE_TIME: none).
+    wipe_t: f32,
+    wipe_col: [f32; 4],
+}
+
+impl Default for MenuAnim {
+    fn default() -> Self {
+        Self { hover: [0.0; 4], phase_key: u16::MAX, wipe_t: WIPE_TIME, wipe_col: [1.0; 4] }
+    }
+}
+
+/// Length of the screen wipe between round phases (seconds).
+const WIPE_TIME: f32 = 0.55;
+
+fn phase_key(world: &World) -> u16 {
+    match world.phase {
+        RoundPhase::Fighting => 0,
+        RoundPhase::Ending { .. } => 1,
+        RoundPhase::Picking(ps) => 0x100 | ps.picker as u16,
+        RoundPhase::Voting(_) => 3,
+        RoundPhase::MatchOver { .. } => 4,
+    }
 }
 
 impl MenuAnim {
+    /// Start a colour wipe whenever the round phase (or the picker) changes,
+    /// except Fighting -> Ending, which keeps the arena in view for the kill.
+    fn track_phase(&mut self, world: &World, dt: f32) {
+        self.wipe_t = (self.wipe_t + dt).min(WIPE_TIME);
+        let key = phase_key(world);
+        if key == self.phase_key {
+            return;
+        }
+        let first = self.phase_key == u16::MAX;
+        self.phase_key = key;
+        if first || key == 1 {
+            return;
+        }
+        self.wipe_t = 0.0;
+        self.wipe_col = match world.phase {
+            RoundPhase::Picking(ps) => owner(ps.picker as usize),
+            RoundPhase::MatchOver { winner, .. } => winner_name(world, winner).1,
+            RoundPhase::Voting(_) => [1.0, 0.75, 0.55, 1.0],
+            _ => [0.86, 0.9, 1.0, 1.0],
+        };
+    }
+
+    /// Wipe progress 0..1 (1 = finished).
+    fn wipe(&self) -> f32 {
+        (self.wipe_t / WIPE_TIME).clamp(0.0, 1.0)
+    }
+
     fn ease(&mut self, cursor: Option<u8>, dt: f32) {
         let k = 1.0 - (-dt * 14.0).exp();
         for (i, h) in self.hover.iter_mut().enumerate() {
@@ -466,6 +516,54 @@ fn draw_card(r: &mut Renderer, face: &Face, center: Vec2, u: f32, flip: f32, hov
     }
 }
 
+/// Card `i` of a hand: (deal 0..1 with overshoot, flip 0..1) at `t` seconds
+/// after the hand opened. Cards fly up one by one, then turn face up.
+fn deal_in(t: f32, i: usize) -> (f32, f32) {
+    let d = (t - 0.15 - 0.08 * i as f32) / 0.32;
+    let deal = if d <= 0.0 { 0.0 } else { pop(d) };
+    let flip = ((t - 0.4 - 0.1 * i as f32) / 0.3).clamp(0.0, 1.0);
+    (deal, flip)
+}
+
+/// Ticks the round-start banner stays up.
+const BANNER_TICKS: u32 = 150;
+
+/// Overshooting 0 -> 1 pop (ease-out-back).
+fn pop(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let u = t - 1.0;
+    1.0 + 2.70158 * u * u * u + 1.70158 * u * u
+}
+
+/// "ROUND N" then "FIGHT!", sized by a pop and faded out at the end.
+fn round_banner(r: &mut Renderer, world: &World, alpha: f32, hf: f32, ui: f32, line: &mut String) {
+    let t = (world.round_ticks as f32 + alpha) / 120.0;
+    let fade = (1.0 - (t - 0.95) / 0.3).clamp(0.0, 1.0);
+    if fade <= 0.0 {
+        return;
+    }
+    let classic = world.ruleset.mode == ss_sim::ruleset::Mode::Classic && world.mod_mode.is_none();
+    // Non-Classic modes show their own banner at 0.3: sit above it.
+    let y = if classic { hf * 0.3 } else { hf * 0.16 };
+    line.clear();
+    let _ = write!(line, "ROUND {}", world.round);
+    let s1 = ui * 3.0 * pop(t / 0.22);
+    // A quick slide down from above while popping.
+    let dy = (1.0 - pop(t / 0.22)) * -24.0 * ui;
+    centered(r, y + dy + 3.0 * ui, s1, [0.0, 0.0, 0.0, 0.6 * fade], line);
+    centered(r, y + dy, s1, [0.92, 0.95, 1.0, fade], line);
+    if classic && t > 0.35 {
+        let k = (t - 0.35) / 0.18;
+        let s2 = ui * 4.0 * pop(k);
+        // Flash white on arrival, then settle to warm orange.
+        let w = (1.0 - (k - 1.0).max(0.0) * 3.0).clamp(0.0, 1.0);
+        let col = [1.0, 0.55 + 0.45 * w, 0.25 + 0.75 * w, fade];
+        let fy = y + 34.0 * ui - (s2 - ui * 4.0) * 4.0;
+        centered(r, fy + 3.0 * ui, s2, [0.0, 0.0, 0.0, 0.6 * fade], "FIGHT!");
+        centered(r, fy, s2, col, "FIGHT!");
+    }
+}
+
 fn centered(r: &mut Renderer, y: f32, scale: f32, color: [f32; 4], text: &str) {
     let (w, _) = r.size();
     let tw = TextBatch::width(text, scale);
@@ -508,6 +606,7 @@ pub fn build(
     let u = (hf / 540.0).max(0.6);
     r.text.clear();
     r.extras.ui.clear();
+    menu.track_phase(world, dt);
     if opts.hidden {
         menu.ease(None, dt);
         if show_perf {
@@ -676,7 +775,7 @@ pub fn build(
         }
     }
     match world.phase {
-        RoundPhase::Ending { winner, .. } => {
+        RoundPhase::Ending { winner, timer_ticks } => {
             let (msg, col) = match winner {
                 Winner::Draw => ("DRAW".to_string(), [1.0; 4]),
                 w => {
@@ -684,7 +783,24 @@ pub fn build(
                     (format!("{name} TAKES THE ROUND"), col)
                 }
             };
-            centered(r, hf * 0.3, ui * 3.0, col, &msg);
+            // Punch in (after a beat, so the kill reads first) with a white flash.
+            let since = world.ruleset.ending_ticks as f32 - timer_ticks as f32 + alpha;
+            let k = (since - 18.0) / 26.0;
+            if k > 0.0 {
+                let sc = ui * 3.0 * pop(k);
+                let w = (1.0 - k).clamp(0.0, 1.0);
+                let c = [col[0] + (1.0 - col[0]) * w, col[1] + (1.0 - col[1]) * w, col[2] + (1.0 - col[2]) * w, 1.0];
+                // Panel strip behind the text, growing out from the centre.
+                let half_w = wf * 0.5 * pop(k * 1.4).min(1.0);
+                r.extras.ui.panel(
+                    Vec2::new(wf * 0.5, hf * 0.3 + 11.0 * ui),
+                    Vec2::new(half_w, 22.0 * ui),
+                    [0.01, 0.012, 0.03, 0.7],
+                    [col[0], col[1], col[2], 0.9],
+                );
+                centered(r, hf * 0.3 + 3.0 * ui, sc, [0.0, 0.0, 0.0, 0.6], &msg);
+                centered(r, hf * 0.3, sc, c, &msg);
+            }
             // Timed out: say why.
             if world.round_ticks_left() == Some(0) && world.ruleset.timeout_rule != ss_sim::ruleset::TimeoutRule::ForceRing {
                 use ss_sim::ruleset::Mode;
@@ -721,22 +837,20 @@ pub fn build(
             for i in 0..n {
                 let Some(card) = world.cards.get(ps.offers[i]) else { continue };
                 let face = card_face(card);
-                let flip = ((t - 0.12 * i as f32) / 0.35).clamp(0.0, 1.0);
+                // Dealt up from below one after another, then flipped face up.
+                let (deal, flip) = deal_in(t, i);
                 let is_chosen = ps.chosen == Some(i as u8);
                 let fade = if ps.chosen.is_some() && !is_chosen { 1.0 - reveal } else { 1.0 };
                 let chosen = if is_chosen { reveal.clamp(0.2, 1.0) } else { 0.0 };
-                let cy = hf * 0.47 + if ps.chosen.is_some() && !is_chosen { reveal * 40.0 * u } else { 0.0 };
-                draw_card(
-                    r,
-                    &face,
-                    Vec2::new(slot_x(i, n, wf, u), cy),
-                    u,
-                    flip,
-                    menu.hover[i],
-                    chosen,
-                    fade,
-                    i as f32 * 0.37 + ps.offers[i] as f32 * 0.11,
-                );
+                let mut cy = hf * 0.47 + if ps.chosen.is_some() && !is_chosen { reveal * 40.0 * u } else { 0.0 };
+                cy += (1.0 - deal) * hf * 0.75;
+                // The taken card glides to centre stage.
+                let mut cx = slot_x(i, n, wf, u);
+                if is_chosen {
+                    let e = reveal * reveal * (3.0 - 2.0 * reveal);
+                    cx += (wf * 0.5 - cx) * e;
+                }
+                draw_card(r, &face, Vec2::new(cx, cy), u, flip, menu.hover[i], chosen, fade, i as f32 * 0.37 + ps.offers[i] as f32 * 0.11);
             }
             line.clear();
             let _ = write!(line, "{} PICKS A CARD", name(picker));
@@ -780,12 +894,22 @@ pub fn build(
             for (i, &o) in vs.options[..n].iter().enumerate() {
                 let law = Law::ALL[o as usize];
                 let face = law_face(law);
-                let flip = ((t - 0.12 * i as f32) / 0.35).clamp(0.0, 1.0);
+                let (deal, flip) = deal_in(t, i);
                 let won = vs.result == Some(i as u8);
                 let fade = if vs.result.is_some() && !won { 1.0 - reveal * 0.8 } else { 1.0 };
                 let chosen = if won { reveal.max(0.2) } else { 0.0 };
                 let x = slot_x(i, n, wf, u);
-                draw_card(r, &face, Vec2::new(x, hf * 0.47), u, flip, menu.hover[i], chosen, fade, i as f32 * 0.5 + 3.0);
+                draw_card(
+                    r,
+                    &face,
+                    Vec2::new(x, hf * 0.47 + (1.0 - deal) * hf * 0.75),
+                    u,
+                    flip,
+                    menu.hover[i],
+                    chosen,
+                    fade,
+                    i as f32 * 0.5 + 3.0,
+                );
                 // Vote markers under the card: filled = voted, hollow = still choosing.
                 let np = world.players.len().min(vs.votes.len());
                 for p in 0..np {
@@ -837,6 +961,23 @@ pub fn build(
             menu.ease(None, dt);
         }
         RoundPhase::Fighting => menu.ease(None, dt),
+    }
+
+    // Round start: "ROUND N" punches in, then "FIGHT!".
+    if matches!(world.phase, RoundPhase::Fighting) && world.round_ticks < BANNER_TICKS {
+        round_banner(r, world, alpha, hf, ui, line);
+    }
+
+    // Phase-change wipe: a slanted band in the picker's / winner's colour
+    // sweeping off the screen. Drawn last so it covers cards and backdrop.
+    let wp = menu.wipe();
+    if wp < 1.0 {
+        r.extras.ui.push(XInst {
+            a: [wf * 0.5, hf * 0.5, wf * 0.5, hf * 0.5],
+            b: [0.015, 0.017, 0.035, 1.0],
+            c: [uik::WIPE, wp, 0.0, 0.0],
+            d: menu.wipe_col,
+        });
     }
 
     if perf.toast_t > 0.0 {
