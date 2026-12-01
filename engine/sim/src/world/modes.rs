@@ -639,7 +639,8 @@ impl World {
             let p = &mut self.players[i];
             p.respawn(spawn);
             p.intangible = RESPAWN_PROTECTION;
-            self.npc_bots[i] = Bot::new(self.tick ^ (i as u64) << 40 ^ (wave as u64) << 48);
+            let skill = crate::bot::Difficulty::from_index(self.ruleset.survival.bot_difficulty);
+            self.npc_bots[i] = Bot::with_difficulty(self.tick ^ (i as u64) << 40 ^ (wave as u64) << 48, skill);
             self.visuals.push(self.tick, VisualKind::Rewind, i as u8, spawn, Vec2::Y, 1.0);
         }
     }
