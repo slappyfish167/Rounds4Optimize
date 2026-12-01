@@ -24,7 +24,7 @@ mods/my_mod/
 cargo run --release                              # loads ./mods if it exists
 cargo run --release -- --mods path/to/mods --mods other/dir   # explicit roots (repeatable)
 cargo run --release -- --no-mods                 # vanilla
-cargo run --release -- --map twin                # pick a map by name prefix (Foundry or any mod map)
+cargo run --release -- --map twin                # pick a map by name or prefix (built-in or any mod map)
 cargo run --release -- --dev                     # hot reload: edit any mod file, it reloads within ~1 s
 cargo run --release -- --vfx-editor              # VFX previewer / tuner (see below)
 cargo run --release -- --cards0 neon_pack:plasma_rounds,neon_pack:supernova   # start with mod cards
@@ -135,6 +135,25 @@ so nobody starts stacked on someone else. When a match has more players than the
 
 Maps may also declare `zones: [(x, y), ...]` (at most 8): the objective spots for King of the Hill and mod modes, most central first.
 Without it the spots are derived from the platforms (the centre top of every platform at least 3 m wide, most central first).
+
+**Physics boxes and sawblades** (optional; the 24 built-in maps in [`assets/maps/`](assets/maps/) use the same format):
+
+```ron
+  crates:  [(10.0, 1.0, 1.0, 1.0)],          // wooden crates, (x, y, w, h): bottom-left corner + size
+  steel:   [(14.0, 1.0, 1.5, 1.5)],          // steel blocks: heavy, never break
+  barrels: [(18.0, 1.0)],                    // explosive barrels, bottom-centre (0.7 x 0.9 m)
+  saws: [
+    (at: (20.0, 1.2), to: (30.0, 1.2), radius: 1.0, secs: 5.0),   // glides a -> b -> a every 5 s
+    (at: (8.0, 12.0), to: (8.0, 18.0), secs: 3.0, phase: 0.5),     // half a cycle ahead (starts at `to`)
+    (at: (20.0, 2.0), radius: 2.0),                                // no `to`: stays put
+  ],
+```
+
+Boxes are placed at every round start: at most 16, each 0.5 to 4 m a side, inside the map, not inside a solid (resting on one is fine),
+not on a declared spawn and not overlapping another box. Stack them by giving each the top of the one below as its `y`. Saws: at most 8,
+radius 0.3 to 3 m (default 0.9), `secs` 1 to 60 for a full round trip (default 4) or 0 to keep it still, `phase` 0..1, and both ends
+inside the map (they may sit partly inside walls). Keep saws a few metres from spawns. Boxes share the prop budget with the Volatile Map
+law, which still adds its 8 props on top.
 
 ## VFX (`vfx/*.ron`)
 

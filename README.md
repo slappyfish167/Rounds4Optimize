@@ -67,7 +67,7 @@ cargo run --release -- --vfx-off lights,decals,distortion,particles  # A/B the c
 cargo run --release -- --cards0 ability:phase_dash,parry:mirror_split --law ricochet   # start with cards / a law
 cargo run --release -- --shot pick.png --until pick --shot-frames 45   # headless: run bots until the pick screen
 cargo run --release -- --no-mods            # vanilla (mods load from ./mods by default; --mods <dir> adds roots)
-cargo run --release -- --map twin           # pick a map by name prefix (Foundry or a mod map)
+cargo run --release -- --map sawmill        # pick a map by name (or prefix): a built-in or mod map
 cargo run --release -- --dev                # hot-reload mod files while playing
 cargo run --release -- --vfx-editor         # VFX previewer/tuner; S saves mod effects as RON (--vfx-out)
 cargo run --release -- --play --players 4 --mode teams --round-time 90 --respawn 3   # 2v2 Teams, 90 s rounds, respawns
@@ -117,6 +117,49 @@ mod_api         ss_mod_api the versioned mod ABI (no_std) + guest SDK (`export_m
 mods/examples   neon_pack  example mod using every feature
 game            stackshot  the binary: front end, input + gamepads, settings, HUD, local/online matches, headless modes
 ```
+
+## Maps: 24 new arenas, physics boxes and sawblades
+
+![the 24 new maps](docs/media/maps.jpg)
+
+Foundry now has 24 siblings (pick one in the match menu, or `--map <name>`). Two new interactive map features, available to mod maps too:
+
+- **Physics boxes**: wooden **crates** (pushable, shoved by shots and blasts, break after 90 damage), heavy **steel** blocks (4x the mass,
+  half the push speed, never break) and explosive **barrels**. Walk into a box to push it; stand on it, hide behind it, or knock it off a
+  ledge: a box landing hard on someone crushes them (up to 45 damage, credited to whoever last shoved it). Boxes reset every round.
+- **Sawblades**: spinning discs, still or gliding back and forth along a track (eased at the ends). A touch costs 22 HP and flings you
+  away (blockable, one hit per quarter second; the kill goes to the last enemy who hit you). Saws also grind through crates.
+- Both are deterministic and rollback-safe: boxes are integrated axis by axis in index order with a speed cap that rules out tunnelling,
+  and a saw's position is a pure function of the round tick (no state). They're snapshotted and checksummed, steady-state ticks still
+  allocate nothing, and maps without them simulate bit-identically to before (the golden checksums are unchanged).
+- Bots back away from nearby saws and hop over ones coming along the floor.
+
+| Map | Features | |
+|---|---|---|
+| Avalanche | crates, steel, barrels | Steel and crates perch on high shelves. Knock them down onto whoever is below. |
+| Box Fort | crates, steel | Each side starts behind a crate fort. Blow a hole in theirs. |
+| Buzzsaw Run | crates, saws | A low corridor with blades running the floor and ceiling. Keep moving. |
+| Crate Yard | crates, steel, barrels | A loading yard full of crates and steel. Push your cover around, or knock it down on someone. |
+| Crossfire | crates, saws | Two blades cut diagonal paths that cross in the middle. |
+| Grinder | crates, saws | A big blade spins at the bottom of the centre pit. Don't get knocked in. |
+| Hourglass | crates, saws | Wide at the top and bottom, a narrow neck in the middle guarded by a blade. |
+| Junkyard | crates, steel, barrels, saws | Scrap piles of every kind: crates, steel, barrels and one hungry blade. |
+| Longhall | crates, steel, barrels | A very wide hall for snipers and charge builds alike. |
+| Overpass | crates, barrels, saws | A long arena with two decks. The lower road has a blade on patrol. |
+| Pendulum | crates, saws | A blade rides the centre column up and down. Time your crossing. |
+| Pillars | crates | A hall of columns with ledges between them. Close quarters. |
+| Piston Hall | saws | Four blades pump up and down out of sync along the hall. |
+| Powder Keg | crates, barrels | Barrels everywhere. One stray shot sets off a chain. |
+| Sawmill | crates, steel, saws | Two blades sweep the floor; the lumber stacks up top are cover you can shove. |
+| Sawtooth | crates, saws | Still blades sit in the gaps of a jagged floor. Watch your landings. |
+| Scaffold | crates | A lattice of thin planks. Drop through the gaps, dash through the boards. |
+| Shaft | crates, steel, saws | A tall mine shaft. Fight your way up the ledges; crates fall a long way. |
+| Stacks | crates, barrels | Towers of crates on both sides. Shoot the bottom one and watch them topple. |
+| Staircase | crates, steel | Two stairways climb to a high landing. Boxes tumble down the steps. |
+| Steel Garden | steel | Heavy steel blocks that never break. Slow to push, perfect to hide behind. |
+| The Pit | crates, saws | High ground on the rim, a pit of blades below. Crates make shaky bridges. |
+| Twin Blades | crates, saws | Two blades cross the arena at different heights, in opposite rhythm. |
+| Ziggurat | crates, steel, saws | A stepped pyramid in the middle. Hold the top, if you can. |
 
 ## Card classes: 10 classes, 150 class cards
 
