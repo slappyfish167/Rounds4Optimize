@@ -604,7 +604,9 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     let lean = i.b.z;
     let recoil = i.b.w;
     let color = i.c.rgb;
-    let flash = i.c.w;
+    // c.w < 0: cloaked, |c.w| = visibility; otherwise the hit flash.
+    let flash = max(i.c.w, 0.0);
+    let vis = select(1.0, -i.c.w, i.c.w < 0.0);
     let hp = i.d.x;
     let shield = i.d.y;
     let blink = i.d.z;
@@ -759,7 +761,8 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     if (glow > 0.0 && col.a > 0.0) {
         col = vec4<f32>(mix(col.rgb, mix(color, vec3<f32>(1.0), 0.6) * col.a * 1.6, glow), col.a);
     }
-    return col;
+    // Premultiplied: scaling everything fades the whole player.
+    return col * vis;
 }
 
 // Drawn into HDR: contributes the rim/shield glow to bloom.

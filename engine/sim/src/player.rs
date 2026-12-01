@@ -117,6 +117,8 @@ pub const PARRY_CD_WHIFF: f32 = 4.5;
 /// A full shield meter sustains a held block for this long.
 pub const SHIELD_SECONDS: f32 = 1.6;
 pub const SHIELD_REGEN: f32 = 0.6;
+/// Cloaked players are visible to anyone this close (m).
+pub const CLOAK_REVEAL: f32 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Player {
@@ -198,6 +200,16 @@ pub struct Player {
     pub last_hit_by: u8,
     /// Seconds until a ghost ping is available (eliminated, 3+ players).
     pub ghost_cooldown: f32,
+    /// Body scale from cards (hitbox and look; the movement box never changes).
+    pub size: f32,
+    /// Invisible while > 0 (seconds). Firing ends it.
+    pub cloak: f32,
+    /// Delayed damage still to be taken, and who dealt it (kill credit).
+    pub pending_dmg: f32,
+    pub pending_by: u8,
+    /// Revives per life from cards, and how many are left this life.
+    pub revives: u8,
+    pub revives_left: u8,
     pub tuning: MoveTuning,
     pub gun: Gun,
 }
@@ -287,6 +299,12 @@ impl Player {
             aoe_immune: 0.0,
             last_hit_by: u8::MAX,
             ghost_cooldown: 0.0,
+            size: 1.0,
+            cloak: 0.0,
+            pending_dmg: 0.0,
+            pending_by: u8::MAX,
+            revives: 0,
+            revives_left: 0,
             tuning: MoveTuning::default(),
             gun,
         }
@@ -328,6 +346,10 @@ impl Player {
         self.freeze_timer = 0.0;
         self.aoe_immune = 0.0;
         self.last_hit_by = u8::MAX;
+        self.cloak = 0.0;
+        self.pending_dmg = 0.0;
+        self.pending_by = u8::MAX;
+        self.revives_left = self.revives;
         self.jump_buffer = 0.0;
         self.coyote = 0.0;
     }
@@ -336,6 +358,19 @@ impl Player {
     #[inline]
     pub fn blocking(&self) -> bool {
         self.parry_timer > 0.0 || self.guarding
+    }
+
+    /// Body hit radius (bullets, blasts, lasers), scaled by [`Player::size`].
+    #[inline]
+    pub fn hit_radius(&self) -> f32 {
+        PLAYER_HIT_RADIUS * self.size
+    }
+
+    /// Cloaked: can an opponent `dist2` (squared metres) away see this player?
+    /// Within [`CLOAK_REVEAL`] they always can.
+    #[inline]
+    pub fn visible_at(&self, dist2: f32) -> bool {
+        self.cloak <= 0.0 || dist2 < CLOAK_REVEAL * CLOAK_REVEAL
     }
 
     #[inline]
@@ -376,6 +411,9 @@ impl Player {
         self.aoe_immune = (self.aoe_immune - dt).max(0.0);
         self.intangible = (self.intangible - dt).max(0.0);
         self.ghost_cooldown = (self.ghost_cooldown - dt).max(0.0);
+        if self.cloak > 0.0 {
+            self.cloak = (self.cloak - dt).max(0.0);
+        }
         if self.anchor_timer > 0.0 {
             self.anchor_timer -= dt;
             if self.anchor_timer <= 0.0 {

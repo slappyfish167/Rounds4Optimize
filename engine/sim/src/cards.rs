@@ -74,9 +74,23 @@ pub enum Stat {
     ReflectDamage,
     /// Largest single hit you can take, as a fraction of Max HP.
     DamageCap,
+    /// Targets each bullet passes through before it stops (API 1.5).
+    Pierce,
+    /// Bullets gain this fraction of their base size and damage per second of
+    /// flight, up to [`crate::projectile::GROWTH_MAX`] times (API 1.5).
+    BulletGrowth,
+    /// Body scale: hitbox and look, 1 = normal. The movement box stays the same,
+    /// so no size can get a player stuck in a map (API 1.5).
+    PlayerSize,
+    /// HP regenerated per second (API 1.5).
+    Regen,
+    /// Fraction (0..0.9) of each hit that is taken over the next seconds instead of at once (API 1.5).
+    DelayedDamage,
+    /// Extra lives per round (per life in respawn modes): revive instead of dying (API 1.5).
+    Revives,
 }
 
-pub const STAT_COUNT: usize = Stat::DamageCap as usize + 1;
+pub const STAT_COUNT: usize = Stat::Revives as usize + 1;
 
 impl Stat {
     /// Human label for card text.
@@ -114,6 +128,12 @@ impl Stat {
             Stat::ReflectSpeed => "Reflect speed",
             Stat::ReflectDamage => "Reflect damage",
             Stat::DamageCap => "Max single hit",
+            Stat::Pierce => "Pierce",
+            Stat::BulletGrowth => "Bullet growth/s",
+            Stat::PlayerSize => "Body size",
+            Stat::Regen => "HP/s regen",
+            Stat::DelayedDamage => "of damage taken slowly",
+            Stat::Revives => "Revive",
         }
     }
 
@@ -121,7 +141,7 @@ impl Stat {
     pub fn polarity(self) -> i8 {
         match self {
             Stat::ReloadTime | Stat::BlockCooldown | Stat::Drag | Stat::AbilityCooldown | Stat::DamageCap => -1,
-            Stat::Spread | Stat::BulletGravity | Stat::Trail | Stat::Glow => 0,
+            Stat::Spread | Stat::BulletGravity | Stat::Trail | Stat::Glow | Stat::PlayerSize => 0,
             _ => 1,
         }
     }
@@ -270,6 +290,14 @@ pub enum Action {
     /// Speed the holder up by `amount` (0.5 = +50% run speed) for `seconds`. The
     /// strongest active haste applies; refreshing extends it.
     Haste { amount: f32, seconds: f32 },
+    /// Freeze every opponent within `radius` metres of the event for `seconds` (API 1.5).
+    FreezeArea { radius: f32, seconds: f32 },
+    /// Teleport the holder up to `distance` metres toward where they aim, stopping
+    /// short of walls (no phasing through them). Capped at [`MAX_BLINK`] (API 1.5).
+    Blink { distance: f32 },
+    /// Turn the holder invisible for `seconds` (capped at [`MAX_CLOAK`]): homing
+    /// bullets, zaps and bots lose track of them. Firing breaks it (API 1.5).
+    Cloak { seconds: f32 },
     /// Run a mod's WASM script: `name` is `"modid:script"`. Batched once per tick per mod.
     Script {
         #[serde(deserialize_with = "de_script")]
@@ -369,7 +397,10 @@ impl Action {
                 };
                 format!("{what} {seconds:.1}s")
             }
-            Action::Freeze { seconds } => format!("freeze shooter {seconds:.1}s"),
+            Action::Freeze { seconds } => format!("freeze {seconds:.1}s"),
+            Action::FreezeArea { radius, seconds } => format!("freeze foes within {radius:.0}m {seconds:.1}s"),
+            Action::Blink { distance } => format!("teleport {distance:.0}m"),
+            Action::Cloak { seconds } => format!("invisible {seconds:.1}s"),
             Action::ClearEnemyProjectiles => "clear all enemy shots".to_string(),
             Action::Laser { damage_frac } => format!("counter-laser {:.0}%", damage_frac * 100.0),
             Action::ChargeShot { damage_mul, .. } => format!("next shot +{:.0}%", (damage_mul - 1.0) * 100.0),
@@ -696,8 +727,11 @@ impl Card {
                 Modifier::Add(s, v) => (s, v, false),
                 Modifier::Mul(s, v) => (s, v, true),
             };
+            let frac_add = !mul && matches!(s, Stat::DelayedDamage | Stat::BulletGrowth);
             let txt = if s == Stat::DeployableExplode {
                 s.label().to_string()
+            } else if frac_add {
+                format!("{}{:.0}% {}", if v >= 0.0 { "+" } else { "" }, v * 100.0, s.label())
             } else if mul {
                 let pct = (v - 1.0) * 100.0;
                 format!("{}{:.0}% {}", if pct >= 0.0 { "+" } else { "" }, pct, s.label())
@@ -967,7 +1001,9 @@ fn validate(c: &Card) -> Result<(), CardError> {
                 Action::ReduceCooldown { block_frac, ability_frac, ability_secs } => &[*block_frac, *ability_frac, *ability_secs],
                 Action::Fuse { delay, radius, damage } => &[*delay, *radius, *damage],
                 Action::Field { radius, seconds, strength, .. } => &[*radius, *seconds, *strength],
-                Action::Freeze { seconds } | Action::AoeImmunity { seconds } | Action::Equalize { seconds } => {
+                Action::FreezeArea { radius, seconds } => &[*radius, *seconds],
+                Action::Blink { distance } => std::slice::from_ref(distance),
+                Action::Freeze { seconds } | Action::AoeImmunity { seconds } | Action::Equalize { seconds } | Action::Cloak { seconds } => {
                     std::slice::from_ref(seconds)
                 }
                 Action::Laser { damage_frac } => std::slice::from_ref(damage_frac),
@@ -1010,6 +1046,13 @@ pub const AOE_MAX: f32 = 7.0;
 /// Largest speed (m/s) a [`Action::Recoil`] can leave its holder with.
 pub const MAX_RECOIL_SPEED: f32 = 32.0;
 
+/// Longest [`Action::Blink`] (m).
+pub const MAX_BLINK: f32 = 14.0;
+/// Longest [`Action::Cloak`] (s).
+pub const MAX_CLOAK: f32 = 8.0;
+/// Most [`Stat::Revives`] a stack can reach.
+pub const MAX_REVIVES: f32 = 3.0;
+
 /// Max triggers per player (bounded so trigger dispatch is O(1)-ish per event).
 pub const MAX_TRIGGERS: usize = 64;
 
@@ -1039,6 +1082,14 @@ pub struct Loadout {
     pub damage_cap: f32,
     /// Incoming damage multiplier (Bounty on the Leader).
     pub damage_taken: f32,
+    /// Body scale (hitbox and look).
+    pub size: f32,
+    /// HP per second.
+    pub regen: f32,
+    /// Fraction of each hit taken over time.
+    pub delayed: f32,
+    /// Extra lives per round.
+    pub revives: u8,
 }
 
 pub const BASE_PARRY_WINDOW: f32 = 0.18;
@@ -1107,6 +1158,8 @@ impl Loadout {
         arch.trail = f(Stat::Trail, base_arch.trail, 0.0, 0.5);
         arch.glow = f(Stat::Glow, base_arch.glow, 0.1, 5.0);
         arch.style = style;
+        arch.pierce = f(Stat::Pierce, base_arch.pierce as f32, 0.0, 8.0).round() as u8;
+        arch.growth = f(Stat::BulletGrowth, base_arch.growth, 0.0, 4.0);
 
         let mut gun = *base_gun;
         gun.bullets_per_shot = f(Stat::BulletsPerShot, base_gun.bullets_per_shot as f32, 1.0, 10_000.0).round() as u16;
@@ -1145,6 +1198,10 @@ impl Loadout {
             reflect_damage: f(Stat::ReflectDamage, 1.0, 0.0, 10.0),
             damage_cap: f(Stat::DamageCap, 1.0, 0.2, 1.0),
             damage_taken: law.damage_taken,
+            size: f(Stat::PlayerSize, 1.0, 0.6, 1.8),
+            regen: f(Stat::Regen, 0.0, 0.0, 200.0),
+            delayed: f(Stat::DelayedDamage, 0.0, 0.0, 0.9),
+            revives: f(Stat::Revives, 0.0, 0.0, MAX_REVIVES).round() as u8,
         }
     }
 }

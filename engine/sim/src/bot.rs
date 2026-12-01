@@ -593,7 +593,14 @@ impl Bot {
     /// Sticky target choice: visible, close and hurt enemies first.
     fn choose_target(&mut self, world: &World, me: usize) -> Option<usize> {
         let p = &world.players[me];
-        let valid = |i: usize| i < world.players.len() && i != me && world.players[i].alive && world.enemies(me, i);
+        // Cloaked players are hidden unless they are close.
+        let valid = |i: usize| {
+            i < world.players.len()
+                && i != me
+                && world.players[i].alive
+                && world.enemies(me, i)
+                && world.players[i].visible_at(world.players[i].pos.distance_squared(p.pos))
+        };
         if self.target_lock > 0 && valid(self.target as usize) {
             self.target_lock -= 1;
             return Some(self.target as usize);
