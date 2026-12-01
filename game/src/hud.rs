@@ -816,11 +816,11 @@ pub fn build(
             centered(r, hf * 0.36, ui * 3.0, col, line);
             line.clear();
             if team_scores {
-                for t in 0..world.ruleset.team_count as usize {
+                for (t, score) in world.team_scores.iter().enumerate().take(world.ruleset.team_count as usize) {
                     if t > 0 {
                         line.push_str("  -  ");
                     }
-                    let _ = write!(line, "{}", world.team_scores[t]);
+                    let _ = write!(line, "{score}");
                 }
                 centered(r, hf * 0.36 + 34.0 * ui, ui * 2.0, [0.9, 0.92, 1.0, 1.0], line);
             } else if world.players.len() <= 4 {

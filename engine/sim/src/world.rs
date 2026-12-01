@@ -532,8 +532,7 @@ impl World {
             w.apply_loadout(i);
         }
         w.deal_starting_cards();
-        for i in 0..np {
-            let p = &mut w.players[i];
+        for p in w.players.iter_mut().take(np) {
             p.hp = p.max_hp;
             p.ammo = p.gun.ammo_max;
         }
@@ -2593,9 +2592,7 @@ impl World {
             let ids: Vec<String> = p.cards.iter().filter_map(|&c| self.cards.get(c).map(|c| c.id.clone())).collect();
             p.cards = ids.iter().filter_map(|id| pool.index_of(id)).collect();
         }
-        for d in &mut self.disabled {
-            *d = None;
-        }
+        self.disabled.fill(None);
         self.cards = pool;
         // Offers shown in a pick screen may point at old indices: restart that pick.
         if let RoundPhase::Picking(ps) = self.phase {
@@ -3173,8 +3170,8 @@ impl World {
         self.hash_mode(&mut h);
         // The rules (constant per match, so this mostly guards the initial-state check).
         let rules = self.ruleset.encode();
-        for c in rules.chunks_exact(4) {
-            h.u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        for c in rules.as_chunks::<4>().0 {
+            h.u32(u32::from_le_bytes(*c));
         }
         // Menu state and statuses the fight checksum above doesn't otherwise see.
         match self.phase {

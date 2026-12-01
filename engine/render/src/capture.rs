@@ -64,11 +64,11 @@ impl Capture {
         for y in 0..self.height {
             let row = &data[(y * self.padded_row) as usize..(y * self.padded_row + self.width * 4) as usize];
             if bgra {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     out.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
             } else {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
             }

@@ -214,7 +214,7 @@ impl ScriptHost for WasmHost {
             return fail(m, &mut self.errors, format!("read commands: {e}"));
         }
         m.logs.append(&mut store.data_mut().logs);
-        out.extend(self.scratch[..bytes].chunks_exact(COMMAND_BYTES).map(bytemuck::pod_read_unaligned::<Command>));
+        out.extend(self.scratch[..bytes].as_chunks::<COMMAND_BYTES>().0.iter().map(|c| bytemuck::pod_read_unaligned::<Command>(c)));
         Ok(())
     }
 
