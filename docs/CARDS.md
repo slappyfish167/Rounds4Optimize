@@ -185,3 +185,24 @@ Rarity budget follows the existing pool: Common = one clear upside with a modest
 * All numbers above are first-pass values. They have not been playtested with humans. Bots draft them, and the full test suite plays matches with them.
 * Category sizes after the batch: Mobility 6, Chaos 6, Utility 8. Defense (13) is still the largest generic category because of the parry cards. Future batches should favour Projectile and Chaos.
 * Open: whether disabled-category cards should still be grantable through a future `starting_cards` ruleset field (the game-mode work). Today the filter only gates drafts.
+
+## Sim version 8 primitives (mod API 1.5)
+
+Effects that the data format could not express before, added as engine primitives so card packs stay pure data. All of them are
+deterministic, rollback-safe (player fields are snapshotted, the one new projectile column is copied with the rest) and allocation-free.
+They are hashed into the state checksum only while in use, so matches without these cards keep their old checksums (the golden tests are
+unchanged).
+
+| Primitive | Kind | Behaviour and bounds |
+|---|---|---|
+| `Pierce` | stat, 0..8 | Bullets pass through that many targets. A `pierce` column (pierces left + last target) stops a bullet re-hitting the body it is still inside. A held block still stops it. |
+| `BulletGrowth` | stat, 0..4 | Fraction of base size and damage gained per second of flight, capped at 3x (`GROWTH_MAX`); size never passes the bullet soft cap. |
+| `PlayerSize` | stat, 0.6..1.8 | Scales the hitbox (bullets, blasts, lasers) and the drawn body. The movement box never changes, so no size can wedge a player in a map. |
+| `Regen` | stat, HP/s | Heals every tick while alive, up to Max HP. |
+| `DelayedDamage` | stat, 0..0.9 | That share of each hit (after caps) is queued and drained at `pending / 1.5 s`, at least 6 HP/s. It can kill; the kill goes to whoever dealt it. Burn and ring ticks are never delayed. Cleared on death and respawn. |
+| `Revives` | stat, 0..3 | Extra lives per round (per life in respawn modes): at 0 HP you stay up with 40% HP and 1.2 s of protection. Phase Anchor rewinds take priority. |
+| `FreezeArea(radius, seconds)` | action | Freezes every opponent near the event (radius soft-capped like explosions; at most 3 s). `Freeze` itself already works on any trigger: the victim on `Hit`, the attacker on `Hurt` / `Parry`. |
+| `Blink(distance)` | action | Teleports the holder toward their aim, up to 14 m, walking the line in 0.1 m steps and stopping at the last spot the body fits: never into or through a wall, never out of the arena. Frozen holders can't blink. |
+| `Cloak(seconds)` | action | Invisible for up to 8 s: homing bullets don't steer at the player, zaps skip them, bots ignore them beyond 3 m, and the renderer draws a faint shimmer without overlays. Firing ends it. Bullets still hit. |
+
+The Classic Arsenal pack (`mods/classic_arsenal`) has 20 cards built on these.

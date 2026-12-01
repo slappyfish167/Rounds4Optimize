@@ -289,6 +289,10 @@ impl Extras {
             if !p.alive {
                 continue;
             }
+            // Cloaked players show no overlays (the body itself is drawn faint).
+            if p.cloak > 0.0 {
+                continue;
+            }
             let pos = p.prev.lerp(p.pos, alpha);
             let col = owner_col(p.index);
             if let Some(a) = p.grapple {

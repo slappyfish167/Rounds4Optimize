@@ -22,8 +22,8 @@ fn pack_loads_cleanly() {
     let set = ss_mods::load(&[mods_root()], CardPool::builtin());
     assert!(set.errors.is_empty(), "{:#?}", set.errors);
     let m = set.mods.iter().find(|m| m.manifest.id == "classic_arsenal").expect("classic_arsenal loads");
-    assert_eq!(m.cards, 50, "{m:?}");
-    assert_eq!(pack_ids(&set.cards).len(), 50);
+    assert_eq!(m.cards, 70, "{m:?}");
+    assert_eq!(pack_ids(&set.cards).len(), 70);
     // Names don't collide with the built-in pool.
     let core = CardPool::builtin();
     for c in set.cards.cards.iter().filter(|c| c.id.starts_with(PREFIX)) {

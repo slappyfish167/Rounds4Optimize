@@ -72,7 +72,7 @@ impl Bot {
         let target = world
             .players
             .iter()
-            .filter(|o| o.alive && o.index != p.index && o.team != p.team)
+            .filter(|o| o.alive && o.index != p.index && o.team != p.team && o.visible_at(o.pos.distance_squared(p.pos)))
             .min_by(|a, b| a.pos.distance_squared(p.pos).total_cmp(&b.pos.distance_squared(p.pos)));
         let mut input = PlayerInput { aim: dmath::dir_to_aim(p.aim), ..Default::default() };
         let Some(t) = target else { return input };
