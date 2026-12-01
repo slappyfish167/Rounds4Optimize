@@ -9,6 +9,11 @@
 //!   Ready ->
 //! ```
 //!
+//! Cosmetics ride along outside the sim: `Join` may end with the player's look
+//! (an opaque blob, at most [`MAX_LOOK`] bytes) and `Start` may end with every
+//! player's look in roster order. Older builds simply don't read the tail, so the
+//! format stays compatible; looks never enter the world or its checksum.
+//!
 //! The host verifies the **mod-set hash** and the **sim version**; the client
 //! verifies the **initial state checksum** (it covers seed, map, cards, mods and
 //! every sim constant). Any mismatch refuses the match with a readable reason
@@ -129,6 +134,24 @@ pub fn encode_ready(out: &mut Vec<u8>) {
 /// Largest datagram a peer reads (`transport.rs` receive buffer). The Welcome packet must fit.
 pub const MAX_DATAGRAM: usize = 2048;
 
+/// Largest cosmetic look blob a player may send (the character creator's wire format
+/// is smaller; longer blobs are dropped).
+pub const MAX_LOOK: usize = 150;
+
+fn put_look(w: &mut Writer, look: &[u8]) {
+    let look = if look.len() <= MAX_LOOK { look } else { &[] };
+    w.u8(look.len() as u8).bytes(look);
+}
+
+/// An optional trailing look: absent (older peers) reads as empty.
+fn get_look(r: &mut Reader) -> Vec<u8> {
+    let Some(n) = r.u8() else { return Vec::new() };
+    if n as usize > MAX_LOOK {
+        return Vec::new();
+    }
+    r.bytes(n as usize).map(|b| b.to_vec()).unwrap_or_default()
+}
+
 fn encode_welcome(out: &mut Vec<u8>, player: u8, s: &Setup) {
     let mut w = Writer::new(out);
     w.header(Kind::Welcome)
@@ -192,6 +215,9 @@ pub struct Host {
     /// `clients[i]` is player `i + 1`.
     clients: Vec<SocketAddr>,
     acked: Vec<bool>,
+    /// Cosmetic looks: the host's own, then one per client (empty = none sent).
+    own_look: Vec<u8>,
+    looks: Vec<Vec<u8>>,
     last_start: Option<Instant>,
     started_at: Option<Instant>,
     buf: Vec<u8>,
@@ -210,6 +236,8 @@ impl Host {
             mod_hash,
             clients: Vec::new(),
             acked: Vec::new(),
+            own_look: Vec::new(),
+            looks: Vec::new(),
             last_start: None,
             started_at: None,
             buf: Vec::new(),
@@ -222,12 +250,27 @@ impl Host {
         self.sock.local_addr()
     }
 
+    /// The host's own cosmetic look (sent to every client with the roster).
+    pub fn set_look(&mut self, look: Vec<u8>) {
+        self.own_look = look;
+    }
+
+    /// Every player's look blob by player index (host first; empty = none).
+    pub fn looks(&self) -> Vec<Vec<u8>> {
+        std::iter::once(self.own_look.clone()).chain(self.looks.iter().cloned()).collect()
+    }
+
     fn roster_packet(&mut self) {
         let mut w = Writer::new(&mut self.out);
         w.header(Kind::Start).u8(self.setup.players);
         put_addr(&mut w, None); // the host itself: clients use the address they dialled
         for c in &self.clients {
             put_addr(&mut w, Some(*c));
+        }
+        // Cosmetic tail: every player's look in roster order.
+        put_look(&mut w, &self.own_look);
+        for l in &self.looks {
+            put_look(&mut w, l);
         }
     }
 
@@ -249,6 +292,7 @@ impl Host {
                         let why = r.str().unwrap_or_default();
                         self.clients.remove(i);
                         self.acked.remove(i);
+                        self.looks.remove(i);
                         self.last_start = None;
                         self.started_at = None;
                         self.rejected.push(format!("client left: {why}"));
@@ -296,11 +340,16 @@ impl Host {
             self.rejected.push(why);
             return;
         }
+        let look = get_look(r);
         let idx = match self.clients.iter().position(|c| *c == from) {
-            Some(i) => i,
+            Some(i) => {
+                self.looks[i] = look;
+                i
+            }
             None if self.clients.len() < self.setup.players as usize - 1 => {
                 self.clients.push(from);
                 self.acked.push(false);
+                self.looks.push(look);
                 self.clients.len() - 1
             }
             None => {
@@ -343,6 +392,9 @@ pub struct Client {
     /// The caller verified the initial state; only then do we acknowledge Start.
     confirmed: bool,
     roster: Option<Vec<Option<SocketAddr>>>,
+    /// Our cosmetic look (sent with Join) and everyone's (from Start, by player index).
+    look: Vec<u8>,
+    looks: Vec<Vec<u8>>,
     rejected: Option<String>,
     buf: Vec<u8>,
     out: Vec<u8>,
@@ -363,6 +415,8 @@ impl Client {
             reported: false,
             confirmed: false,
             roster: None,
+            look: Vec::new(),
+            looks: Vec::new(),
             rejected: None,
             buf: Vec::new(),
             out: Vec::new(),
@@ -415,6 +469,7 @@ impl Client {
                             }
                         }
                         if roster.len() == n as usize {
+                            self.looks = (0..n).map(|_| get_look(&mut r)).collect();
                             self.roster = Some(roster);
                             encode_ready(&mut self.out);
                             self.sock.send_to(self.host, &self.out);
@@ -438,11 +493,23 @@ impl Client {
         }
         let now = Instant::now();
         if self.last_join.is_none_or(|t| now.duration_since(t) > Duration::from_millis(250)) {
-            Writer::new(&mut self.out).header(Kind::Join).u32(self.sim_version).u64(self.mod_hash);
+            let mut w = Writer::new(&mut self.out);
+            w.header(Kind::Join).u32(self.sim_version).u64(self.mod_hash);
+            put_look(&mut w, &self.look);
             self.sock.send_to(self.host, &self.out);
             self.last_join = Some(now);
         }
         ClientStatus::Connecting
+    }
+
+    /// Our cosmetic look, sent with every Join (set it before the first poll).
+    pub fn set_look(&mut self, look: Vec<u8>) {
+        self.look = look;
+    }
+
+    /// Every player's look blob by player index, once the roster arrived (empty = none).
+    pub fn looks(&self) -> Vec<Vec<u8>> {
+        self.looks.clone()
     }
 
     /// Compare our freshly built initial world with the host's. On mismatch the host is
@@ -488,6 +555,21 @@ impl Client {
 #[cfg(test)]
 mod welcome_tests {
     use super::*;
+
+    /// Worst case Start: a full UDP roster of IPv6 peers, each with the largest look.
+    #[test]
+    fn largest_start_fits_a_datagram() {
+        let mut out = Vec::new();
+        let mut w = Writer::new(&mut out);
+        w.header(Kind::Start).u8(MAX_UDP_PLAYERS);
+        for _ in 0..MAX_UDP_PLAYERS {
+            put_addr(&mut w, Some("[::1]:7777".parse().unwrap()));
+        }
+        for _ in 0..MAX_UDP_PLAYERS {
+            put_look(&mut w, &[0xAB; MAX_LOOK]);
+        }
+        assert!(out.len() <= MAX_DATAGRAM, "start is {} bytes", out.len());
+    }
 
     /// Worst case: longest map name, the 96-byte ruleset and a full card filter.
     #[test]

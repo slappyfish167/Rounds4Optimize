@@ -110,6 +110,13 @@ pub struct Game {
     pads: Vec<(usize, String)>,
     hp_last: [f32; MAX_PLAYERS],
     alive_last: [bool; MAX_PLAYERS],
+    /// Saved characters (`characters.ron`).
+    wardrobe: crate::looks::Wardrobe,
+    creator_actions: Vec<Action>,
+    /// The character creator, while it is open (over the main menu).
+    creator: Option<crate::creator::Creator>,
+    /// Looks the online lobby handed us, by player index (cosmetic, outside the sim).
+    net_looks: Vec<Option<ss_render::avatar::Look>>,
 }
 
 impl Game {
@@ -134,7 +141,10 @@ impl Game {
         {
             self.primary = Control::from_source(src);
         }
-        if self.front.active() {
+        if self.creator.is_some() {
+            // The creator runs (input + drawing) in `draw`, after the HUD is built.
+            self.creator_actions = actions.iter().map(|(_, a)| *a).collect();
+        } else if self.front.active() {
             let mouse = (self.input.mouse_moved || self.input.clicked).then_some((self.input.keys.cursor, self.input.clicked));
             let typed = std::mem::take(&mut self.input.typed);
             let maps = self.mods.map_names();
@@ -352,7 +362,28 @@ impl Game {
         if let Some(ed) = self.editor.as_mut() {
             ed.draw(&mut self.renderer, &mut self.line);
         }
-        if self.front.active() {
+        if let Some(c) = self.creator.as_mut() {
+            let f = crate::creator::Frame {
+                pointer: crate::creator::Pointer {
+                    pos: self.input.keys.cursor,
+                    down: self.input.mouse_down,
+                    pressed: self.input.clicked,
+                    wheel: self.input.wheel,
+                },
+                actions: &self.creator_actions,
+                typed: &self.input.typed,
+                dt,
+                text_mult: self.settings.hud_mult(),
+            };
+            let out = c.frame(&mut self.renderer, &f);
+            for s in c.sfx.drain(..) {
+                self.audio.ui(s);
+            }
+            self.creator_actions.clear();
+            if out == Some(crate::creator::Out::Done) {
+                self.close_creator();
+            }
+        } else if self.front.active() {
             let maps = self.mods.map_names();
             let ctx = Ctx {
                 pads: &self.pads,
@@ -452,6 +483,10 @@ impl Game {
                     self.perf.toast(format!("COULD NOT SAVE SETTINGS: {}", e.to_uppercase()));
                 }
             }
+            Cmd::Characters => {
+                self.creator = Some(crate::creator::Creator::new(self.wardrobe.clone()));
+                self.input.mouse_down = false;
+            }
             Cmd::SavePresets => {
                 if let Err(e) = crate::settings::presets::save(&self.front.presets) {
                     self.perf.toast(format!("COULD NOT SAVE RULES PRESETS: {}", e.to_uppercase()));
@@ -517,6 +552,7 @@ impl Game {
     /// The menu with a bot-vs-bot demo match behind it.
     pub fn enter_attract(&mut self) {
         self.net = None;
+        self.net_looks.clear();
         self.udp = None;
         self.glue.leave();
         self.glue.untrack();
@@ -544,6 +580,56 @@ impl Game {
         self.hp_last = [0.0; MAX_PLAYERS];
         self.alive_last = [false; MAX_PLAYERS];
         self.rebuild_renderer();
+        self.apply_looks();
+    }
+
+    /// Who wears what: local humans their saved characters (in slot order), bots a
+    /// built-in look, online players the looks the lobby exchanged. Cosmetic only.
+    fn apply_looks(&mut self) {
+        let mut looks: [Option<ss_render::avatar::Look>; MAX_PLAYERS] = Default::default();
+        let seed = random_seed();
+        let online = self.net.is_some();
+        let mut human = 0;
+        for (i, slot) in looks.iter_mut().enumerate().take(self.world.players.len()) {
+            let c = self.controls.get(i).copied().unwrap_or(Control::Bot);
+            *slot = if online {
+                match self.net_looks.get(i).cloned().flatten() {
+                    Some(l) => Some(l),
+                    None if i == self.me => self.wardrobe.look_for(0),
+                    None => None,
+                }
+            } else if self.attract || c == Control::Bot {
+                Some(crate::looks::bot_look(seed, i))
+            } else {
+                human += 1;
+                self.wardrobe.look_for(human - 1)
+            };
+        }
+        self.renderer.avatar.looks = looks;
+    }
+
+    /// Our character as a lobby blob (empty = the stock face).
+    fn my_look(&self) -> Vec<u8> {
+        self.wardrobe.look_for(0).map(|l| l.encode()).unwrap_or_default()
+    }
+
+    fn set_net_looks(&mut self, blobs: &[Vec<u8>]) {
+        self.net_looks = blobs.iter().map(|b| ss_render::avatar::Look::decode(b)).collect();
+    }
+
+    fn close_creator(&mut self) {
+        if let Some(c) = self.creator.take() {
+            self.wardrobe = c.wardrobe.sanitized();
+            if let Err(e) = self.wardrobe.save() {
+                self.perf.toast(format!("COULD NOT SAVE CHARACTERS: {}", e.to_uppercase()));
+            } else {
+                self.perf.toast("CHARACTERS SAVED".into());
+            }
+            self.audio.ui(ss_audio::SoundId::UiBack);
+            let look = self.my_look();
+            self.glue.set_look(look);
+            self.apply_looks();
+        }
     }
 
     fn fair(&self) -> bool {
@@ -596,6 +682,9 @@ impl Game {
             .map(|_| make_world_spec(&self.args, &mut self.mods, players, seed, None, &Default::default(), true, false))
             .collect();
         self.net = Some(netplay::NetPlay::simulated(players, link, self.args.net_delay, remote, &world));
+        let seed = random_seed();
+        self.net_looks =
+            (0..players as usize).map(|i| if i == 0 { self.wardrobe.look_for(0) } else { Some(crate::looks::bot_look(seed, i)) }).collect();
         self.world = world;
         self.me = 0;
         self.controls = vec![self.primary, Control::Bot];
@@ -629,7 +718,8 @@ impl Game {
         };
         setup.initial_checksum = self.setup_world(&setup).checksum();
         match Host::new(&format!("0.0.0.0:{port}"), setup.clone(), self.mods.set.hash) {
-            Ok(h) => {
+            Ok(mut h) => {
+                h.set_look(self.my_look());
                 println!("hosting on {} for {players} players", h.local_addr());
                 self.udp = Some(UdpLobby::Host { host: Some(h), setup, port, players });
                 self.lobby_lines = vec![format!("HOSTING ON PORT {port}")];
@@ -641,7 +731,8 @@ impl Game {
 
     pub fn join_udp(&mut self, addr: String) {
         match Client::connect(&addr, self.mods.set.hash) {
-            Ok(c) => {
+            Ok(mut c) => {
+                c.set_look(self.my_look());
                 println!("joining {addr}...");
                 self.udp = Some(UdpLobby::Join { client: Some(c), addr: addr.clone(), started: Instant::now(), rules: None });
                 self.lobby_lines = vec![format!("JOINING {addr}...")];
@@ -657,6 +748,7 @@ impl Game {
         let Some(l) = self.udp.as_mut() else { return };
         let mut done: Option<NetBoot> = None;
         let mut fail: Option<String> = None;
+        let mut net_looks: Vec<Vec<u8>> = Vec::new();
         match l {
             UdpLobby::Host { host, setup, port, players } => {
                 let h = host.as_mut().expect("present until finished");
@@ -671,7 +763,9 @@ impl Game {
                         self.lobby_lines = v;
                     }
                     HostStatus::Ready => {
-                        let (t, me) = host.take().expect("present").finish();
+                        let h = host.take().expect("present");
+                        net_looks = h.looks();
+                        let (t, me) = h.finish();
                         done = Some((Box::new(t), me, setup.clone()));
                     }
                     HostStatus::Failed(e) => fail = Some(e),
@@ -694,7 +788,10 @@ impl Game {
                         }
                     }
                     ClientStatus::Rejected(why) => fail = Some(format!("refused: {why}")),
-                    ClientStatus::Ready => match client.take().and_then(|c| c.finish()) {
+                    ClientStatus::Ready => match client.take().and_then(|c| {
+                        net_looks = c.looks();
+                        c.finish()
+                    }) {
                         Some((t, me, setup)) => done = Some((Box::new(t), me, setup)),
                         None => fail = Some("lobby ended without a roster".into()),
                     },
@@ -719,6 +816,7 @@ impl Game {
             self.perf.toast(format!("NETPLAY: {e}").to_uppercase());
         } else if let Some((t, me, setup)) = done {
             self.udp = None;
+            self.set_net_looks(&net_looks);
             self.start_online(t, me, &setup);
         }
     }
@@ -763,7 +861,10 @@ impl Game {
                     self.perf.toast(format!("CAN'T JOIN: {}", e.to_uppercase()));
                 }
             }
-            Request::Start { transport, me, setup } => self.start_online(transport, me, &setup),
+            Request::Start { transport, me, setup, looks } => {
+                self.set_net_looks(&looks);
+                self.start_online(transport, me, &setup)
+            }
             Request::ReloadMods { lobby } => {
                 self.reload_mods();
                 let in_menu = self.attract;
@@ -953,8 +1054,14 @@ impl ApplicationHandler for App {
             pads: Vec::new(),
             hp_last: [0.0; MAX_PLAYERS],
             alive_last: [false; MAX_PLAYERS],
+            wardrobe: crate::looks::Wardrobe::load(),
+            creator: None,
+            net_looks: Vec::new(),
+            creator_actions: Vec::new(),
         };
         game.front.presets = crate::settings::presets::load();
+        let look = game.my_look();
+        game.glue.set_look(look);
         game.apply_settings();
         game.front.set_card_catalog(&game.mods.set.cards, &game.mods.packs());
         if self.args.reduced {
@@ -1036,9 +1143,10 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
-                if g.front.active() {
-                    if down && button == MouseButton::Left {
-                        g.input.clicked = true;
+                if g.front.active() || g.creator.is_some() {
+                    if button == MouseButton::Left {
+                        g.input.clicked |= down;
+                        g.input.mouse_down = down;
                     }
                     return;
                 }
@@ -1048,10 +1156,43 @@ impl ApplicationHandler for App {
                     _ => {}
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                g.input.wheel += match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                };
+            }
             WindowEvent::ModifiersChanged(m) => g.shift = m.state().shift_key(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let down = event.state == ElementState::Pressed;
                 let PhysicalKey::Code(code) = event.physical_key else { return };
+                if let Some(c) = g.creator.as_ref() {
+                    // Creator: letters are shortcuts (or type the name); arrows / Esc / Del act.
+                    if down {
+                        if let Some(t) = &event.text {
+                            g.input.typed.push_str(t);
+                        }
+                        let nav = matches!(
+                            code,
+                            KeyCode::ArrowUp
+                                | KeyCode::ArrowDown
+                                | KeyCode::ArrowLeft
+                                | KeyCode::ArrowRight
+                                | KeyCode::Enter
+                                | KeyCode::NumpadEnter
+                                | KeyCode::Escape
+                                | KeyCode::Backspace
+                                | KeyCode::Delete
+                        );
+                        if nav
+                            || !c.typing()
+                                && !matches!(code, KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD | KeyCode::Space)
+                        {
+                            g.input.key(code, true);
+                        }
+                    }
+                    return;
+                }
                 if g.front.active() {
                     // Menus: letters type into a focused text field instead of navigating.
                     let typing = g.front.text_focus

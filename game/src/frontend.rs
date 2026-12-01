@@ -162,6 +162,8 @@ pub enum Cmd {
     ReloadMods,
     /// The saved rules presets changed: write `rulesets.ron`.
     SavePresets,
+    /// Open the character creator.
+    Characters,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +171,7 @@ enum Id {
     Quick,
     Local,
     Online,
+    Characters,
     Settings,
     Mods,
     Quit,
@@ -417,6 +420,7 @@ impl Front {
                 item(Id::Quick, "QUICK MATCH VS BOT"),
                 item(Id::Local, "LOCAL MATCH"),
                 item(Id::Online, "ONLINE"),
+                item(Id::Characters, "CHARACTERS"),
                 item(Id::Settings, "SETTINGS"),
                 item(Id::Mods, "MODS"),
                 item(Id::Quit, "QUIT"),
@@ -658,6 +662,7 @@ impl Front {
         };
         match id {
             Id::Quick => Some(Cmd::Quick(src)),
+            Id::Characters => Some(Cmd::Characters),
             Id::Local => go(self, Screen::Local),
             Id::Online => go(self, Screen::Online),
             Id::Settings => go(self, Screen::Settings),

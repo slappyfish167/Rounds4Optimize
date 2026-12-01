@@ -118,6 +118,27 @@ mods/examples   neon_pack  example mod using every feature
 game            stackshot  the binary: front end, input + gamepads, settings, HUD, local/online matches, headless modes
 ```
 
+## Character creator
+
+![the character creator](docs/media/creator.jpg)
+
+Main menu > **CHARACTERS** builds a look for your blob from 50 original procedural parts in five groups (eyes, brows,
+mouths, face details, headwear). Click a part to add it (or swap the selected part of the same kind), or drag it straight
+onto the blob. Drag parts around; the corner handle or mouse wheel resizes, the top handle or Q / E tilts, arrows nudge,
+Delete removes. **SYMMETRY** keeps mirrored pairs (eyes, brows, horns, ears) moving together. Each part takes one of 15
+colours, including **P** (the player's own team colour), and can be flipped, mirror-copied and layered (to front / back).
+
+- **Saved** in `characters.ron` next to `settings.ron` (up to 32 characters, 16 parts each). **WORN BY P1..P4** picks
+  which local human wears which character (humans in slot order); online, you wear P1's.
+- **Bots** wear one of 12 built-in characters (also the TEMPLATE button's starting points), so the menu demo and
+  local matches show the variety.
+- **Online** looks travel with the lobby handshake (a trailing blob on the UDP `Join` / `Start` packets, `look` member
+  data in Steam lobbies, at most 146 bytes). Older builds ignore the extra bytes and show the stock face.
+- **Render-side only.** A look never reaches the sim, its snapshots or checksums: parts are SDF shapes in
+  `engine/render/src/shaders/avatar.wgsl`, drawn by one instanced pipeline (one draw call for every part of every
+  player) over the LDR player pass. The HP bar rises over tall hats so it stays readable.
+- Headless: `stackshot --shot c.png --screen creator`, or `--looks` to dress every player in a match screenshot.
+
 ## Maps: 24 new arenas, physics boxes and sawblades
 
 ![the 24 new maps](docs/media/maps.jpg)
