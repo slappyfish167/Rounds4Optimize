@@ -189,6 +189,10 @@ fn save_load_allocs(players: u8) -> u64 {
 fn teams_match_ticks_and_snapshots_do_not_allocate() {
     use ss_sim::ruleset::{Mode, Ruleset, TimeoutRule};
     use ss_sim::world::Snapshot;
+    // The allocation counter is process-wide: without the lock, this test's set-up
+    // (World::new, a thread pool) could land inside another test's counting window,
+    // or theirs inside this one's (seen once on macOS CI as a single stray allocation).
+    let _serial = serial();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     let n = pool.install(|| {
         let ruleset = Ruleset {

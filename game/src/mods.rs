@@ -102,6 +102,12 @@ impl ModRuntime {
     pub fn apply_renderer(&mut self, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
         let styles: Vec<(String, String)> = self.set.shaders.iter().map(|s| (s.name.clone(), s.body.clone())).collect();
         self.problems.extend(renderer.set_bullet_styles(device, queue, world, &styles));
+        self.apply_vfx(renderer, queue);
+    }
+
+    /// Mod VFX definitions only (bullet styles live in pipelines that survive
+    /// [`Renderer::reset_for_world`]).
+    pub fn apply_vfx(&mut self, renderer: &mut Renderer, queue: &wgpu::Queue) {
         let vfx: Vec<(String, String)> = self.set.vfx.iter().map(|s| (s.path.display().to_string(), s.text.clone())).collect();
         self.problems.extend(renderer.load_vfx(queue, &vfx));
     }
