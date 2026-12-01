@@ -255,8 +255,8 @@ fn survival_adds_a_sleeping_horde_that_never_drafts_or_votes() {
     let w = world(Mode::Survival, 3, |_| {});
     assert_eq!(w.humans, 3);
     assert_eq!(w.players.len(), 3 + ss_sim::world::MAX_HORDE);
-    for i in 0..3 {
-        assert!(w.players[i].alive && w.players[i].team == 0);
+    for p in &w.players[..3] {
+        assert!(p.alive && p.team == 0);
     }
     for i in w.npc_range() {
         assert!(!w.players[i].alive && w.players[i].team == 1 && w.is_npc(i));
@@ -294,9 +294,9 @@ fn survival_waves_spawn_scale_and_clear() {
 fn survival_humans_lose_when_lives_run_out_and_win_after_the_last_wave() {
     // Every human down with nobody respawning: the horde takes the round.
     let mut w = world(Mode::Survival, 2, |r| r.survival.lives = 0);
-    for i in 0..2 {
-        w.players[i].hp = 0.0;
-        w.players[i].alive = false;
+    for p in &mut w.players[..2] {
+        p.hp = 0.0;
+        p.alive = false;
     }
     idle(&mut w, 1);
     assert_eq!(round_result(&w), Some(Winner::Team(1)));
