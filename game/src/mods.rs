@@ -78,6 +78,11 @@ impl ModRuntime {
         all().find(|m| norm(&m.name) == want).or_else(|| all().find(|m| norm(&m.name).starts_with(&want))).cloned()
     }
 
+    /// Loaded mods as (id, name): the card packs of the card-packs screen.
+    pub fn packs(&self) -> Vec<(String, String)> {
+        self.set.mods.iter().map(|m| (m.manifest.id.clone(), m.manifest.name.clone())).collect()
+    }
+
     /// Built-in maps (Foundry first), then mod maps.
     pub fn map_names(&self) -> Vec<String> {
         builtin_maps().iter().chain(self.set.maps.iter()).map(|m| m.name.clone()).collect()

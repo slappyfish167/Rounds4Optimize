@@ -418,7 +418,7 @@ impl Game {
                         SlotChoice::Bot => Some(Control::Bot),
                     })
                     .collect();
-                let map = self.mods.map_names().get(l.map).cloned();
+                let map = crate::frontend::resolve_map(l.map, &self.mods.map_names(), random_seed());
                 let filter = self.front.card_filter.clone();
                 self.start_local(controls, map, l.ruleset, &filter);
             }
@@ -470,7 +470,7 @@ impl Game {
         let dirs = self.glue.p.workshop_dirs();
         self.mods = load_mods_with(&self.args, &dirs);
         self.mod_lines = self.mods.lines();
-        self.front.set_card_catalog(&self.mods.set.cards);
+        self.front.set_card_catalog(&self.mods.set.cards, &self.mods.packs());
     }
 
     /// Settings -> audio, renderer, window.
@@ -600,6 +600,13 @@ impl Game {
         self.perf.toast("NETCODE DEMO: BOT OVER 80 MS / 30 MS JITTER / 8% LOSS".into());
     }
 
+    /// The map a hosted match uses: `--map`, else the host's menu choice (RANDOM rolls once here).
+    fn host_map(&self) -> String {
+        self.args.map.clone().unwrap_or_else(|| {
+            crate::frontend::resolve_map(self.front.host_map, &self.mods.map_names(), random_seed()).unwrap_or_else(|| "Foundry".into())
+        })
+    }
+
     fn host_udp(&mut self, port: u16, players: u8) {
         if let Err(why) = check_players(players, Route::Udp) {
             eprintln!("cannot host: {why}");
@@ -610,7 +617,7 @@ impl Game {
             seed: if self.args.seed_set { self.args.seed } else { random_seed() },
             players,
             input_delay: self.args.net_delay,
-            map: self.args.map.clone().unwrap_or_else(|| "Foundry".into()),
+            map: self.host_map(),
             ruleset: self.front.host_rules,
             initial_checksum: 0,
             card_filter: self.front.card_filter.clone(),
@@ -728,7 +735,7 @@ impl Game {
             seed: if a.seed_set { a.seed } else { random_seed() },
             players,
             input_delay: a.net_delay,
-            map: a.map.clone().unwrap_or_else(|| "Foundry".into()),
+            map: self.host_map(),
             ruleset: self.front.host_rules,
             initial_checksum: 0,
             card_filter: self.front.card_filter.clone(),
@@ -951,7 +958,7 @@ impl ApplicationHandler for App {
         };
         game.front.presets = crate::settings::presets::load();
         game.apply_settings();
-        game.front.set_card_catalog(&game.mods.set.cards);
+        game.front.set_card_catalog(&game.mods.set.cards, &game.mods.packs());
         if self.args.reduced {
             game.renderer.vfx.set_reduced(true);
         }

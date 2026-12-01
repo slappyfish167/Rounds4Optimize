@@ -266,8 +266,11 @@ separate work.
 - **Mode-dispatched round end**: `World::round_winner() -> Option<Winner>` (`Player`, `Team`, `Draw`).
 - **Timed rounds / sudden death**: a round timer with three timeout rules: most total HP wins, draw, or the Closing Ring appears
   and shrinks right away whatever the law (`ForceRing`).
-- **Front end**: MODE and CUSTOM RULES on the Local screen, HOST MODE and HOST RULES on Online. Rules pages (Match, Players &
-  Teams, Draft, Handicap, Arena Laws, Tuning) with steppers and toggles, the preset value shown next to changed rows, Backspace /
+- **Front end**: the Local screen lists only the players in use, then MODE, MAP (or RANDOM), FIRST TO and MATCH SETTINGS;
+  Online has HOST MODE and HOST MATCH SETTINGS. MATCH SETTINGS is one short page with the common options (mode, map, first to,
+  round timer, player HP, damage, cards offered, who picks, arena laws, card packs, the mode's own settings) and shows how many
+  rules differ from the mode defaults. ADVANCED RULES holds every rules page (Match, Players & Teams, Draft, Handicap, Arena
+  Laws, Tuning) with steppers and toggles, the preset value shown next to changed rows, Backspace /
   pad X resets a row, plus reset page and reset all. Named presets are saved in `rulesets.ron` next to `settings.ron`. Lobbies
   show the host's rules read-only (UDP and Steam). Tuned rules (global %, starting cards) turn achievements off.
 - **HUD**: team markers over players, team scores with alive counts, the round clock (red in the last 10 s), a sudden-death

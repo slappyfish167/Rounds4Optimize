@@ -104,7 +104,7 @@ bit meaning still applies.
 
 ### Menu
 
-`CARD POOL: …` on the Local screen and the Online screen (it applies to games you host) opens the card-pool screen:
+`CARD PACKS` on the MATCH SETTINGS page (local matches and games you host) opens the card-packs screen: one ON/OFF row per pack (the base game, then each loaded mod that adds cards; a mod's cards are the ones whose id starts with `modid:`). Switching a pack off puts its cards on the per-card list, so packs travel to clients with no wire change. `CLASSES AND SINGLE CARDS` below it opens the card-pool screen:
 
 * `ENABLE ALL` clears the filter. **`RESET` (decided here) undoes the changes made since the screen was opened.** There is no saved default, since the default is "everything on".
 * One `== CATEGORY (n) ==` toggle row per category, each followed by its cards (`NAME [RARITY]`, ON/OFF). Cards in a disabled category are greyed out and show `CATEGORY OFF`, and keyboard/pad navigation skips them.
