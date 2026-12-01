@@ -3,6 +3,7 @@
 //! Usage:
 //!   stackshot                       play (keyboard + mouse vs bot)
 //!   stackshot --bots [--players N]  watch N bots (2..16, default 2)
+//!   stackshot --bot-skill easy|normal|hard|expert   bot difficulty (also LOCAL MATCH > BOT SKILL; saved)
 //!   stackshot --stress 50000        stress scene (chaos projectiles, invulnerable players)
 //!   stackshot --novsync             uncapped frame rate
 //!   stackshot --theme ice           map skin: slate-pink (default), ice, sand   [T cycles]
@@ -56,6 +57,8 @@ use winit::event_loop::EventLoop;
 #[derive(Clone, Debug)]
 pub(crate) struct Args {
     bots: bool,
+    /// `--bot-skill`: bot difficulty 0..=3 (overrides the saved setting).
+    bot_skill: Option<u8>,
     stress: Option<usize>,
     vsync: bool,
     shot: Option<String>,
@@ -121,6 +124,7 @@ pub(crate) struct Args {
 fn parse_args() -> Args {
     let mut a = Args {
         bots: false,
+        bot_skill: None,
         stress: None,
         vsync: true,
         shot: None,
@@ -172,6 +176,15 @@ fn parse_args() -> Args {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--bots" => a.bots = true,
+            "--bot-skill" => {
+                a.bot_skill = it.next().and_then(|v| match v.to_ascii_lowercase().as_str() {
+                    "easy" | "0" => Some(0),
+                    "normal" | "1" => Some(1),
+                    "hard" | "2" => Some(2),
+                    "expert" | "3" => Some(3),
+                    _ => None,
+                })
+            }
             "--novsync" => {
                 a.vsync = false;
                 a.vsync_set = true;
@@ -352,6 +365,9 @@ fn merge_settings(a: &mut Args, s: &mut settings::Settings) {
     }
     if a.hud_scale > 0 {
         s.hud_scale = a.hud_scale;
+    }
+    if let Some(b) = a.bot_skill {
+        s.bot_skill = b;
     }
     Style::set_colorblind(s.colorblind);
 }

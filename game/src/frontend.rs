@@ -176,6 +176,8 @@ enum Id {
     Slot(u8),
     /// Total players: turns the first free slot into a bot / the last bot off.
     Players,
+    /// Difficulty of every bot (a saved setting).
+    BotSkill,
     Map,
     Rounds,
     Start,
@@ -429,6 +431,7 @@ impl Front {
                 v.push(value(Id::Mode, "MODE", mode_name(&self.local.ruleset)));
                 v.push(value(Id::Map, "MAP", map_label(self.local.map, ctx.maps)));
                 v.push(value(Id::Rounds, "FIRST TO", rule_text(Rule::Rounds, &self.local.ruleset)));
+                v.push(value(Id::BotSkill, "BOT SKILL", ss_sim::bot::Difficulty::from_index(set.bot_skill).label().into()));
                 v.push(link(Id::Rules, "MATCH SETTINGS", self.settings_summary(&self.local.ruleset)));
                 v.push(item(Id::Start, "START"));
                 v.push(item(Id::Back, "BACK"));
@@ -563,7 +566,7 @@ impl Front {
                     let d = if a == Action::Left { -1 } else { 1 };
                     if self.adjust(it.id, d, set, ctx) {
                         self.sfx.push(SoundId::UiMove);
-                        out.push(Cmd::Apply);
+                        out.push(if it.id == Id::BotSkill { Cmd::Save } else { Cmd::Apply });
                     }
                 }
                 Action::Backspace if self.text_focus => {
@@ -578,7 +581,7 @@ impl Front {
                     if it.value.is_some() && !it.text && !it.link {
                         if self.adjust(it.id, 1, set, ctx) {
                             self.sfx.push(SoundId::UiMove);
-                            out.push(Cmd::Apply);
+                            out.push(if it.id == Id::BotSkill { Cmd::Save } else { Cmd::Apply });
                         }
                     } else {
                         if let Some(c) = self.activate(it.id, src, set) {
@@ -812,6 +815,10 @@ impl Front {
             Id::Ui => step(&mut s.ui, d * 10),
             Id::Music => step(&mut s.music, d * 10),
             Id::Shake => step(&mut s.shake, d * 25),
+            Id::BotSkill => {
+                s.bot_skill = (s.bot_skill as i32 + d).rem_euclid(4) as u8;
+                true
+            }
             Id::Flashes => step(&mut s.flashes, d * 25),
             Id::AimAssist => step(&mut s.aim_assist, d * 20),
             Id::Quality => {
@@ -1444,7 +1451,7 @@ fn rule_label(rule: Rule) -> String {
         Rule::WaveCards => "HORDE CARD EVERY".into(),
         Rule::BossEvery => "BOSS EVERY".into(),
         Rule::Lives => "SHARED LIVES".into(),
-        Rule::Difficulty => "HORDE DAMAGE".into(),
+        Rule::Difficulty => "HORDE SKILL".into(),
         Rule::BossHp => "BOSS HP (AT 3 CHALLENGERS)".into(),
         Rule::BossDamage => "BOSS DAMAGE".into(),
         Rule::BossCards => "BOSS FREE CARDS".into(),
@@ -1588,7 +1595,9 @@ fn rule_text(rule: Rule, r: &Ruleset) -> String {
             n => format!("{n} WAVES"),
         },
         Rule::Lives => r.survival.lives.to_string(),
-        Rule::Difficulty => ["50%", "75%", "100%", "130%"][r.survival.bot_difficulty.min(3) as usize].into(),
+        Rule::Difficulty => ["EASY, 50% DAMAGE", "NORMAL, 75% DAMAGE", "HARD, 100% DAMAGE", "EXPERT, 130% DAMAGE"]
+            [r.survival.bot_difficulty.min(3) as usize]
+            .into(),
         Rule::BossHp => pc(r.last_stand.boss_hp_pct),
         Rule::BossDamage => pc(r.last_stand.boss_damage_pct),
         Rule::BossCards => r.last_stand.boss_free_cards.to_string(),
@@ -2361,8 +2370,8 @@ mod tests {
         press(&mut f, &mut set, &c, k, Action::Right);
         assert_eq!(f.local.map, 2, "past the last map: RANDOM");
         assert_eq!(row_value(&f, &set, &c, "MAP"), "RANDOM (2)");
-        for _ in 0..3 {
-            press(&mut f, &mut set, &c, k, Action::Down); // first to, match settings, start
+        for _ in 0..4 {
+            press(&mut f, &mut set, &c, k, Action::Down); // first to, bot skill, match settings, start
         }
         assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::StartLocal]);
         // Back returns to main.
@@ -2403,6 +2412,24 @@ mod tests {
         go_to(&mut f, &mut set, &c, "PLAYER 16");
         press(&mut f, &mut set, &c, k, Action::Right);
         assert_eq!(f.local.slots[MAX_PLAYERS - 1], SlotChoice::Bot, "keyboard and pads are taken");
+    }
+
+    #[test]
+    fn bot_skill_cycles_and_saves() {
+        let c = ctx(&[], &[]);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        f.reset_to(Screen::Main);
+        let k = Source::Keyboard;
+        press(&mut f, &mut set, &c, k, Action::Down);
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        go_to(&mut f, &mut set, &c, "BOT SKILL");
+        assert_eq!(set.bot_skill, 1, "normal by default");
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Right), vec![Cmd::Save]);
+        assert_eq!(set.bot_skill, 2);
+        press(&mut f, &mut set, &c, k, Action::Right);
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(set.bot_skill, 0, "wraps from expert to easy");
     }
 
     #[test]

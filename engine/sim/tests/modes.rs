@@ -595,7 +595,8 @@ fn teams_rules() -> Ruleset {
 
 fn teams_inputs(ticks: usize, seed: u64) -> Vec<Vec<PlayerInput>> {
     let mut w = World::new(SimConfig { seed, players: 4, ruleset: teams_rules(), ..Default::default() });
-    let mut bots: Vec<Bot> = (0..4).map(|i| Bot::new(seed + i)).collect();
+    // Easy bots: their rounds run long enough to reach the timer and sudden death.
+    let mut bots: Vec<Bot> = (0..4).map(|i| Bot::with_difficulty(seed + i, ss_sim::bot::Difficulty::Easy)).collect();
     let mut out = Vec::with_capacity(ticks);
     for _ in 0..ticks {
         let inputs: Vec<PlayerInput> = (0..4).map(|i| bots[i].think(&w, i)).collect();

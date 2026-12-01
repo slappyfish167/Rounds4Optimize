@@ -35,6 +35,9 @@ pub struct Settings {
     /// Controller aim assist (percent).
     pub aim_assist: u8,
     pub rumble: bool,
+    // Gameplay.
+    /// Bot difficulty: 0 = easy, 1 = normal, 2 = hard, 3 = expert.
+    pub bot_skill: u8,
     // Online.
     pub last_join: String,
     pub host_port: u16,
@@ -58,6 +61,7 @@ impl Default for Settings {
             hud_scale: 0,
             aim_assist: 40,
             rumble: true,
+            bot_skill: 1,
             last_join: "127.0.0.1:7777".into(),
             host_port: 7777,
         }
@@ -149,6 +153,7 @@ impl Settings {
             *v = (*v).min(100);
         }
         self.hud_scale = self.hud_scale.min(2);
+        self.bot_skill = self.bot_skill.min(3);
         if self.host_port == 0 {
             self.host_port = 7777;
         }

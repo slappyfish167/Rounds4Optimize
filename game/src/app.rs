@@ -12,7 +12,7 @@ use ss_core::time::FixedTimestep;
 use ss_net::lobby::{Client, ClientStatus, Host, HostStatus, Route, Setup, check_players};
 use ss_render::color::{Style, Theme};
 use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
-use ss_sim::bot::Bot;
+use ss_sim::bot::{Bot, Difficulty};
 use ss_sim::events::VisualEvent;
 use ss_sim::{CardFilter, MAX_PLAYERS, PlayerInput, World};
 use ss_vfx::{Quality, SliderKind};
@@ -477,6 +477,10 @@ impl Game {
     pub fn apply_settings(&mut self) {
         let s = self.settings.clone();
         self.audio.set_volumes(s.volumes());
+        let skill = Difficulty::from_index(s.bot_skill);
+        for b in &mut self.bots {
+            b.set_difficulty(skill);
+        }
         if let Some(q) = Quality::parse(&s.quality)
             && q != self.renderer.vfx.quality
         {
@@ -531,7 +535,8 @@ impl Game {
 
     fn after_new_world(&mut self) {
         self.timestep = FixedTimestep::default();
-        self.bots = (0..MAX_PLAYERS as u64).map(|i| Bot::new(random_seed() ^ (i + 1))).collect();
+        let skill = Difficulty::from_index(self.settings.bot_skill);
+        self.bots = (0..MAX_PLAYERS as u64).map(|i| Bot::with_difficulty(random_seed() ^ (i + 1), skill)).collect();
         self.audio.stop_all();
         self.audio.set_arena(self.world.map.size.x);
         self.cues.reset();
@@ -909,7 +914,9 @@ impl ApplicationHandler for App {
             renderer,
             world,
             visuals: Visuals::new(),
-            bots: (0..MAX_PLAYERS as u64).map(|i| Bot::new(self.args.seed ^ (i + 1))).collect(),
+            bots: (0..MAX_PLAYERS as u64)
+                .map(|i| Bot::with_difficulty(self.args.seed ^ (i + 1), Difficulty::from_index(settings.bot_skill)))
+                .collect(),
             net,
             me,
             controls,
