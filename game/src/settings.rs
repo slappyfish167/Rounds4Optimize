@@ -15,6 +15,7 @@ pub struct Settings {
     pub master: u8,
     pub sfx: u8,
     pub ui: u8,
+    pub music: u8,
     // Video.
     pub quality: String,
     pub theme: String,
@@ -45,6 +46,7 @@ impl Default for Settings {
             master: 80,
             sfx: 90,
             ui: 80,
+            music: 60,
             quality: "high".into(),
             theme: "slate-pink".into(),
             fullscreen: false,
@@ -142,7 +144,8 @@ impl Settings {
     }
 
     pub fn sanitized(mut self) -> Self {
-        for v in [&mut self.master, &mut self.sfx, &mut self.ui, &mut self.shake, &mut self.flashes, &mut self.aim_assist] {
+        for v in [&mut self.master, &mut self.sfx, &mut self.ui, &mut self.music, &mut self.shake, &mut self.flashes, &mut self.aim_assist]
+        {
             *v = (*v).min(100);
         }
         self.hud_scale = self.hud_scale.min(2);
@@ -153,7 +156,12 @@ impl Settings {
     }
 
     pub fn volumes(&self) -> ss_audio::Volumes {
-        ss_audio::Volumes { master: self.master as f32 / 100.0, sfx: self.sfx as f32 / 100.0, ui: self.ui as f32 / 100.0 }
+        ss_audio::Volumes {
+            master: self.master as f32 / 100.0,
+            sfx: self.sfx as f32 / 100.0,
+            ui: self.ui as f32 / 100.0,
+            music: self.music as f32 / 100.0,
+        }
     }
 
     pub fn hud_mult(&self) -> f32 {

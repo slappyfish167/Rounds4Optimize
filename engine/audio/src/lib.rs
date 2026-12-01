@@ -1,4 +1,4 @@
-//! Stackshot audio: procedural sounds, voice limiting, rollback-safe event feed.
+//! Stackshot audio: procedural sounds and music, voice limiting, rollback-safe event feed.
 //!
 //! Cosmetic only. The sim never reads anything from here. Sounds come from the
 //! same one-way [`VisualEvent`] stream the VFX consume (see ARCHITECTURE.md §6
@@ -24,9 +24,11 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod ambient;
 #[cfg(feature = "device")]
 pub mod device;
 pub mod mixer;
+pub mod music;
 pub mod synth;
 
 use std::sync::Arc;
@@ -37,7 +39,9 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use ss_core::dedupe::EventDedupe;
 use ss_sim::events::{VisualEvent, VisualKind};
 
+use glam::Vec2;
 pub use mixer::{Bus, Category, Command, MAX_VOICES, Mixer, Play, SharedStats};
+pub use music::Mood;
 pub use synth::{Bank, SoundId};
 
 /// Events older than this many 120 Hz ticks (~125 ms) are not played.
@@ -90,6 +94,13 @@ pub const fn rule(id: SoundId) -> Rule {
         SoundId::RoundWin => r(Ui, 0.6, 0.5, 1, 0.0),
         SoundId::MatchWin => r(Ui, 0.7, 1.0, 1, 0.0),
         SoundId::CardPick => r(Ui, 0.55, 0.1, 1, 0.0),
+        SoundId::Spawn => r(Player, 0.4, 0.04, 2, 0.06),
+        SoundId::SawHit => r(Hit, 0.7, 0.08, 1, 0.06),
+        SoundId::SawGrind => r(Impact, 0.22, 0.09, 1, 0.12),
+        SoundId::BoxHit => r(Impact, 0.3, 0.035, 2, 0.12),
+        SoundId::MetalHit => r(Impact, 0.22, 0.04, 2, 0.1),
+        SoundId::BoxBreak => r(Big, 0.6, 0.05, 2, 0.1),
+        SoundId::BoxLand => r(Player, 0.5, 0.06, 2, 0.1),
     }
 }
 
@@ -166,11 +177,111 @@ pub struct Volumes {
     pub master: f32,
     pub sfx: f32,
     pub ui: f32,
+    pub music: f32,
 }
 
 impl Default for Volumes {
     fn default() -> Self {
-        Self { master: 0.8, sfx: 0.9, ui: 0.8 }
+        Self { master: 0.8, sfx: 0.9, ui: 0.8, music: 0.6 }
+    }
+}
+
+/// Saws and props the event classifier can match against.
+pub const SCENE_SAWS: usize = 32;
+pub const SCENE_PROPS: usize = 256;
+
+/// What a prop is made of (decides the hit / break sound).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropKind {
+    Crate,
+    Barrel,
+    Steel,
+}
+
+/// A cosmetic snapshot of the map's moving parts, refreshed each frame by the
+/// game. The sim emits generic `Impact` / `Shatter` events for sawblades and
+/// boxes; matching an event's position against this snapshot picks a saw,
+/// wood or metal sound instead, without the sim having to know about audio.
+#[derive(Clone)]
+pub struct Scene {
+    saws: [(Vec2, f32); SCENE_SAWS],
+    n_saws: usize,
+    props: [(Vec2, Vec2, PropKind); SCENE_PROPS],
+    n_props: usize,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            saws: [(Vec2::ZERO, 0.0); SCENE_SAWS],
+            n_saws: 0,
+            props: [(Vec2::ZERO, Vec2::ZERO, PropKind::Crate); SCENE_PROPS],
+            n_props: 0,
+        }
+    }
+}
+
+impl Scene {
+    pub fn clear(&mut self) {
+        self.n_saws = 0;
+        self.n_props = 0;
+    }
+
+    /// Saw centre and radius (extra saws past [`SCENE_SAWS`] are ignored).
+    pub fn add_saw(&mut self, centre: Vec2, radius: f32) {
+        if self.n_saws < SCENE_SAWS {
+            self.saws[self.n_saws] = (centre, radius);
+            self.n_saws += 1;
+        }
+    }
+
+    /// Prop bounds (live props only, plus ones that just broke this frame).
+    pub fn add_prop(&mut self, min: Vec2, max: Vec2, kind: PropKind) {
+        if self.n_props < SCENE_PROPS {
+            self.props[self.n_props] = (min, max, kind);
+            self.n_props += 1;
+        }
+    }
+
+    fn near_saw(&self, p: Vec2, slack: f32) -> bool {
+        self.saws[..self.n_saws].iter().any(|&(c, r)| c.distance_squared(p) <= (r + slack) * (r + slack))
+    }
+
+    fn prop_at(&self, p: Vec2, slack: f32) -> Option<PropKind> {
+        self.props[..self.n_props]
+            .iter()
+            .find(|&&(lo, hi, _)| p.x >= lo.x - slack && p.x <= hi.x + slack && p.y >= lo.y - slack && p.y <= hi.y + slack)
+            .map(|p| p.2)
+    }
+
+    fn prop_centred(&self, p: Vec2) -> Option<PropKind> {
+        self.props[..self.n_props].iter().find(|&&(lo, hi, _)| ((lo + hi) * 0.5).distance_squared(p) < 0.09).map(|p| p.2)
+    }
+
+    /// Refine the generic sound for an event using the map snapshot.
+    pub fn refine(&self, e: &VisualEvent, base: (SoundId, f32, f32)) -> (SoundId, f32, f32) {
+        let m = if e.magnitude.is_finite() { e.magnitude } else { 0.0 };
+        match e.kind {
+            // Saw events carry the saw's radius (or 0.5 for grinding a box); bullets are much smaller.
+            VisualKind::Impact if m >= 0.45 && self.near_saw(e.pos, 0.6) => {
+                if e.owner == 7 {
+                    (SoundId::SawGrind, 1.0, 1.0)
+                } else {
+                    (SoundId::SawHit, 1.0, 1.0)
+                }
+            }
+            VisualKind::Impact => match self.prop_at(e.pos, 0.35) {
+                Some(PropKind::Steel) => (SoundId::MetalHit, 1.0, 1.0),
+                Some(_) => (SoundId::BoxHit, 1.0, 1.0),
+                None => base,
+            },
+            VisualKind::Shatter => match self.prop_centred(e.pos) {
+                Some(PropKind::Barrel) => (SoundId::BoxBreak, 1.0, 0.8),
+                Some(_) => (SoundId::BoxBreak, 1.0, 1.0),
+                None => base,
+            },
+            _ => base,
+        }
     }
 }
 
@@ -185,6 +296,10 @@ pub struct Audio {
     arena_half: f32,
     pub stats: AudioStats,
     pub description: String,
+    /// Map snapshot for picking saw / box sounds (see [`Scene`]).
+    pub scene: Scene,
+    music_sent: (Mood, f32, u32),
+    hum_sent: (f32, f32),
 }
 
 impl Audio {
@@ -200,6 +315,9 @@ impl Audio {
             arena_half: 16.0,
             stats: AudioStats::default(),
             description,
+            scene: Scene::default(),
+            music_sent: (Mood::Off, -1.0, 0),
+            hum_sent: (-1.0, 0.0),
         }
     }
 
@@ -244,12 +362,47 @@ impl Audio {
     }
 
     pub fn set_volumes(&mut self, v: Volumes) {
-        self.send(Command::Volumes([v.master, v.sfx, v.ui]));
+        self.send(Command::Volumes([v.master, v.sfx, v.ui, v.music]));
+    }
+
+    /// Music mood (sent only when it changes).
+    pub fn set_music(&mut self, m: Mood) {
+        if self.music_sent.0 != m {
+            self.music_sent.0 = m;
+            self.send(Command::Music(m));
+        }
+    }
+
+    /// Fight intensity 0..1 (sent when it moves by more than 2%).
+    pub fn set_intensity(&mut self, i: f32) {
+        let i = if i.is_finite() { i.clamp(0.0, 1.0) } else { 0.0 };
+        if (self.music_sent.1 - i).abs() > 0.02 {
+            self.music_sent.1 = i;
+            self.send(Command::MusicIntensity(i));
+        }
+    }
+
+    /// Pick the tune for this match.
+    pub fn seed_music(&mut self, seed: u32) {
+        if self.music_sent.2 != seed {
+            self.music_sent.2 = seed;
+            self.send(Command::MusicSeed(seed));
+        }
+    }
+
+    /// Sawblade ambience: `gain` 0..1 at world x position `x`.
+    pub fn set_saw_hum(&mut self, gain: f32, x: f32) {
+        let pan = self.pan_of(x);
+        if (self.hum_sent.0 - gain).abs() > 0.01 || (self.hum_sent.1 - pan).abs() > 0.03 {
+            self.hum_sent = (gain, pan);
+            self.send(Command::Hum { gain, pan });
+        }
     }
 
     /// Fade out everything (back to the menu, new match).
     pub fn stop_all(&mut self) {
         self.buckets = [Bucket::default(); SoundId::COUNT];
+        self.hum_sent = (0.0, 0.0);
         self.send(Command::StopAll);
     }
 
@@ -284,7 +437,7 @@ impl Audio {
                 self.stats.deduped += 1;
                 continue;
             }
-            let (id, gain, pitch) = sound_for(e);
+            let (id, gain, pitch) = self.scene.refine(e, sound_for(e));
             let pan = self.pan_of(e.pos.x);
             self.add(id, gain, pitch, pan);
         }
