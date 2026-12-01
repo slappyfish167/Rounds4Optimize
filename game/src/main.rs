@@ -673,7 +673,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         }
         *sim_s += ts.elapsed().as_secs_f64();
         if audio.offline_rate().is_some() {
-            cues.observe(world, &mut audio);
+            cues.observe(world, &mut audio, false);
             audio.update(ss_core::time::DT);
             audio.render_offline(&mut tick_buf);
             pcm.extend_from_slice(&tick_buf);

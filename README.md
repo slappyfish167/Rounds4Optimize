@@ -311,7 +311,7 @@ All screenshots are headless llvmpipe renders (`--shot --screen ...`); no contro
 
 ### What's in
 
-- **Audio** (`engine/audio`, new crate `ss_audio`). All 26 sounds are **synthesized at startup** (oscillators, noise, envelopes,
+- **Audio** (`engine/audio`, new crate `ss_audio`). All 33 sounds are **synthesized at startup** (oscillators, noise, envelopes,
   filters; about 2.4 MB, 19 ms), so the game ships no audio files and nothing is borrowed. Voice limiting has three layers:
   same-sound events in a frame merge into one or two voices (louder with `log2(count)`, panned across their spread); each sound
   has a minimum retrigger interval; and a **32-voice pool with per-category caps** (weapon, impact, hit, big, player, UI) steals its
@@ -319,7 +319,17 @@ All screenshots are headless llvmpipe renders (`--shot --screen ...`); no contro
   limiter keeps the output from clipping. Sounds come from the **same `VisualEvent`** as the VFX (after the netplay dedupe), plus audio's own
   `EventDedupe` and a **staleness cutoff** (an event re-emitted by a rollback more than 15 ticks late is dropped, not played late).
   The device side is `cpal` behind the default `device` feature. The mixer runs on the audio thread, takes commands through a bounded
-  channel and never allocates. Volumes are Master / Effects / Menus.
+  channel and never allocates. Volumes are Master / Effects / Music / Menus.
+- **Music and ambience** (`engine/audio/src/music.rs`, `ambient.rs`). The music is a **procedural step sequencer** rendered live on
+  the audio thread (kick, snare, hats, plucked bass, detuned pad, arpeggio with a ping-pong echo), with no music files. Each match
+  gets its own tune from a seed (key, chord progression, drum, bass and arpeggio patterns). Moods follow the round phase: **menu**
+  (pads and a slow arpeggio), **fight**, **card pick** (a relaxed groove) and **victory**. Mood changes fade out and back in. During a fight an **intensity**
+  value (bullets in the air, the most-hurt player's health, match point) fades layers in: drums, then snare and arpeggio, then
+  double-time hats and an open filter. Kills duck the music along with the effects. Sawblades get a continuous **hum** that
+  gets louder with more saws and when a player is close to one, panned toward the nearest saw.
+  Saws, boxes and spawns have their own sounds (saw hit, saw grinding a crate, wood knock, steel ping, crate break, box landing,
+  spawn shimmer). The sim still emits generic `Impact` / `Shatter` events. Audio matches them against a per-frame snapshot of
+  saw and prop positions (`ss_audio::Scene`), so the sim stays unchanged and deterministic.
 - **Front end** (`game/src/frontend.rs`): main menu over a live attract match (bots; restarted when it gets busy); quick match;
   **local match** (2-16 slots in a scrolling list, each keyboard+mouse, a gamepad or a bot, a PLAYERS stepper that fills slots with
   bots, map, first-to rounds; `Start` on a pad joins); **online** (2-8 players over LAN/UDP, 2-16 in a Steam lobby):

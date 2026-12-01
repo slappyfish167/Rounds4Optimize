@@ -196,7 +196,7 @@ impl Game {
         let t0 = Instant::now();
         self.simulate(ticks, paused);
         let sim_ms = t0.elapsed().as_secs_f32() * 1e3;
-        self.cues.observe(&self.world, &mut self.audio);
+        self.cues.observe(&self.world, &mut self.audio, self.attract);
         self.audio.update(dt as f32);
         self.rumble();
         self.visuals.update(dt as f32, &self.world);
