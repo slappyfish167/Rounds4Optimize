@@ -501,7 +501,14 @@ impl World {
             humans: humans as u8,
             mode: ModeState::default(),
             mod_mode,
-            npc_bots: (0..np).map(|i| crate::bot::Bot::new(cfg.seed ^ (i as u64) << 32)).collect(),
+            npc_bots: (0..np)
+                .map(|i| {
+                    crate::bot::Bot::with_difficulty(
+                        cfg.seed ^ (i as u64) << 32,
+                        crate::bot::Difficulty::from_index(ruleset.survival.bot_difficulty),
+                    )
+                })
+                .collect(),
             deployables: Vec::with_capacity(MAX_DEPLOYABLES),
             fields: Vec::with_capacity(MAX_FIELDS),
             fuses: Vec::with_capacity(MAX_FUSES),
