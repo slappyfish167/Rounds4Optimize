@@ -10,6 +10,12 @@ use ss_sim::World;
 use ss_sim::cards::CardPool;
 use ss_sim::map::Map;
 
+/// The built-in maps, parsed once.
+fn builtin_maps() -> &'static [Map] {
+    static MAPS: std::sync::OnceLock<Vec<Map>> = std::sync::OnceLock::new();
+    MAPS.get_or_init(ss_sim::map::builtin_maps)
+}
+
 pub struct ModRuntime {
     pub roots: Vec<PathBuf>,
     pub set: ModSet,
@@ -63,17 +69,18 @@ impl ModRuntime {
         )
     }
 
+    /// A built-in or mod map by name (case, spaces, `_` and `-` ignored): an exact
+    /// match wins, otherwise the first map whose name starts with `name`.
     pub fn map_named(&self, name: &str) -> Option<Map> {
-        let want = name.to_lowercase().replace([' ', '_', '-'], "");
         let norm = |n: &str| n.to_lowercase().replace([' ', '_', '-'], "");
-        if norm("Foundry").starts_with(&want) {
-            return Some(Map::foundry());
-        }
-        self.set.maps.iter().find(|m| norm(&m.name).starts_with(&want)).cloned()
+        let want = norm(name);
+        let all = || builtin_maps().iter().chain(self.set.maps.iter());
+        all().find(|m| norm(&m.name) == want).or_else(|| all().find(|m| norm(&m.name).starts_with(&want))).cloned()
     }
 
+    /// Built-in maps (Foundry first), then mod maps.
     pub fn map_names(&self) -> Vec<String> {
-        std::iter::once("Foundry".to_string()).chain(self.set.maps.iter().map(|m| m.name.clone())).collect()
+        builtin_maps().iter().chain(self.set.maps.iter()).map(|m| m.name.clone()).collect()
     }
 
     fn script_host(&mut self) -> Option<Box<dyn ss_sim::script::ScriptHost>> {

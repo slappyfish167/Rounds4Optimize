@@ -42,6 +42,12 @@ pub mod ent {
     pub const ZONE: f32 = 16.0;
     /// Hot Potato bomb over its carrier: `c.y` = fuse left 0..1.
     pub const BOMB: f32 = 17.0;
+    /// Sawblade: `a.z` = radius.
+    pub const SAW: f32 = 18.0;
+    /// Steel block (map physics box).
+    pub const STEEL: f32 = 19.0;
+    /// Sawblade track: segment `a.xy -> a.zw`, half-width `d.x`.
+    pub const RAIL: f32 = 20.0;
 }
 
 pub mod uik {
@@ -216,10 +222,38 @@ impl Extras {
             let life = (f.timer / f.duration.max(1e-3)).clamp(0.0, 1.0);
             self.ent(XInst { a: [f.pos.x, f.pos.y, f.radius, f.radius], b: col, c: [kind, life, 0.0, 0.0], d: [0.0; 4] });
         }
+        // Sawblades: tracks first (under everything), then the blades.
+        let saw_t = world.round_ticks as f32 - 1.0 + alpha;
+        for s in &world.map.saws {
+            if s.a != s.b && s.period_ticks != 0 {
+                self.ent(XInst {
+                    a: [s.a.x, s.a.y, s.b.x, s.b.y],
+                    b: [0.3, 0.32, 0.4, 1.0],
+                    c: [ent::RAIL, 1.0, 0.0, 0.0],
+                    d: [0.07, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+        for (k, s) in world.map.saws.iter().enumerate() {
+            let c = s.pos(saw_t);
+            let spin = if k % 2 == 0 { 1.0 } else { -1.0 };
+            self.ent(XInst {
+                a: [c.x, c.y, s.radius, s.radius],
+                b: [0.78, 0.8, 0.86, 1.0],
+                c: [ent::SAW, 1.0, spin, 0.0],
+                d: [0.0, k as f32 * 0.61, 0.0, 0.0],
+            });
+        }
         for p in &world.props {
             let c = p.rect.center();
             let h = (p.rect.max - p.rect.min) * 0.5;
-            let (kind, col) = if p.barrel { (ent::BARREL, [0.85, 0.12, 0.1, 1.0]) } else { (ent::CRATE, hex(0xC08A55)) };
+            let (kind, col) = if p.barrel {
+                (ent::BARREL, [0.85, 0.12, 0.1, 1.0])
+            } else if p.steel {
+                (ent::STEEL, hex(0x7C8AA0))
+            } else {
+                (ent::CRATE, hex(0xC08A55))
+            };
             let life = (p.hp / p.max_hp).clamp(0.0, 1.0);
             self.ent(XInst { a: [c.x, c.y, h.x, h.y], b: col, c: [kind, life, 0.0, 0.0], d: [0.0, c.x * 0.13, 0.0, 0.0] });
         }
