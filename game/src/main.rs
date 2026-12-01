@@ -601,9 +601,11 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     // `--screen NAME`: draw a front-end screen over the frame (the match behind is the demo, or paused for `pause`).
     let set = settings::Settings { colorblind: args.colorblind, player_tags: args.tags, hud_scale: args.hud_scale, ..Default::default() };
     let mut front = frontend::Front::new(&set).with_rules(args.ruleset);
-    front.set_card_catalog(&mods.set.cards);
+    front.set_card_catalog(&mods.set.cards, &mods.packs());
     let screen = args.screen.as_deref().map(|n| match n {
         "rules" => frontend::Screen::Rules,
+        "rules-advanced" | "advanced" => frontend::Screen::Advanced,
+        "packs" | "card-packs" => frontend::Screen::Packs,
         "rules-mode" => frontend::Screen::RulesPage(frontend::RulesPage::Mode),
         "rules-match" => frontend::Screen::RulesPage(frontend::RulesPage::Match),
         "rules-teams" => frontend::Screen::RulesPage(frontend::RulesPage::Teams),
