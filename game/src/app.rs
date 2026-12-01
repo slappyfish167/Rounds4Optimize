@@ -200,6 +200,9 @@ impl Game {
         self.audio.update(dt as f32);
         self.rumble();
         self.visuals.update(dt as f32, &self.world);
+        for &(pos, owner) in &self.visuals.spawned {
+            self.renderer.vfx.on_spawn(pos, owner);
+        }
         let sample_ms = self.perf.gpu_ms.unwrap_or(dt as f32 * 1e3);
         self.renderer.vfx.update(dt as f32, sample_ms);
 

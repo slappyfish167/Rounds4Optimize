@@ -677,6 +677,9 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
             pcm.extend_from_slice(&tick_buf);
         }
         visuals.update(ss_core::time::DT, world);
+        for &(pos, owner) in &visuals.spawned {
+            renderer.vfx.on_spawn(pos, owner);
+        }
     };
 
     let mut frame = |renderer: &mut Renderer,

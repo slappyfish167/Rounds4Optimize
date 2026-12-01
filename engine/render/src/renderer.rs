@@ -64,7 +64,11 @@ struct PlayerInst {
     b: [f32; 4],
     c: [f32; 4],
     d: [f32; 4],
+    /// spawn scale, spawn glow, recent-damage HP fraction, unused
+    e: [f32; 4],
 }
+
+const PLAYER_STRIDE: u64 = std::mem::size_of::<PlayerInst>() as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -360,7 +364,7 @@ impl Renderer {
             Some(instance_layout(4, &meta_attr)),
         ];
         let rect_attr = wgpu::vertex_attr_array![0 => Float32x4];
-        let player_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
+        let player_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
         let flash_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
         let text_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
 
@@ -409,7 +413,7 @@ impl Renderer {
             &scene,
             "vs_player",
             "fs_player",
-            &[Some(instance_layout(64, &player_attr))],
+            &[Some(instance_layout(PLAYER_STRIDE, &player_attr))],
             HDR_FORMAT,
             premul,
         );
@@ -420,7 +424,7 @@ impl Renderer {
             &scene,
             "vs_player",
             "fs_player_ldr",
-            &[Some(instance_layout(64, &player_attr))],
+            &[Some(instance_layout(PLAYER_STRIDE, &player_attr))],
             output_format,
             premul,
         );
@@ -507,7 +511,7 @@ impl Renderer {
         };
         let player_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("players"),
-            size: (64 * MAX_PLAYERS) as u64,
+            size: PLAYER_STRIDE * MAX_PLAYERS as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -930,7 +934,7 @@ impl Renderer {
         rp.draw(0..3, 0..1);
         if np > 0 {
             rp.set_pipeline(&self.p_player_ldr);
-            rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
+            rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * PLAYER_STRIDE));
             rp.draw(0..6, 0..np as u32);
         }
         self.extras.draw_ui(&mut rp);
@@ -1019,12 +1023,13 @@ impl Renderer {
                 b: [pl.aim.x, pl.aim.y, a.lean, a.recoil],
                 c: [col[0], col[1], col[2], a.hit_flash * self.flash_scale],
                 d: [(pl.hp / pl.max_hp).clamp(0.0, 1.0), a.shield, a.blink, block_cd],
+                e: [a.spawn_scale(), a.spawn_glow() * self.flash_scale, a.hp_lag, 0.0],
             };
             np += 1;
         }
         if np > 0 {
             queue.write_buffer(&self.player_buf, 0, bytemuck::cast_slice(&players[..np]));
-            upload += np as u64 * 64;
+            upload += np as u64 * PLAYER_STRIDE;
         }
 
         // Flashes.
@@ -1119,7 +1124,7 @@ impl Renderer {
             draws += self.extras.draw_world(&mut rp);
             if np > 0 {
                 rp.set_pipeline(&self.p_player);
-                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
+                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * PLAYER_STRIDE));
                 rp.draw(0..6, 0..np as u32);
                 draws += 1;
             }
@@ -1193,7 +1198,7 @@ impl Renderer {
             draws += 1;
             if np > 0 {
                 rp.set_pipeline(&self.p_player_ldr);
-                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
+                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * PLAYER_STRIDE));
                 rp.draw(0..6, 0..np as u32);
                 draws += 1;
             }
