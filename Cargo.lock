@@ -2640,7 +2640,6 @@ dependencies = [
 name = "ss_mods"
 version = "0.1.0"
 dependencies = [
- "glam",
  "ron",
  "semver",
  "serde",

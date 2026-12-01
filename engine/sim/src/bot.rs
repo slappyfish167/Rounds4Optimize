@@ -122,6 +122,17 @@ impl Bot {
                 }
             }
         }
+        // Sawblades (only on maps that have them, so other maps' bots are unchanged):
+        // back off one that's close, hop over one coming along the floor.
+        let t = world.round_ticks as f32;
+        for saw in &world.map.saws {
+            let to = saw.pos(t + 12.0) - p.pos;
+            let danger = saw.radius + 1.6;
+            if to.length_squared() < danger * danger {
+                input.move_x = if to.x > 0.0 { -1 } else { 1 };
+                climb = to.y < 0.0 && to.x.abs() < saw.radius + 0.8;
+            }
+        }
         if p.wall != 0 && p.wall == input.move_x {
             input.buttons |= button::JUMP;
         }

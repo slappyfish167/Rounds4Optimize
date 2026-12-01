@@ -100,6 +100,38 @@ fn merging_ticks_do_not_allocate() {
     }
 }
 
+/// Physics boxes and sawblades (every built-in map that has them).
+#[test]
+fn box_and_saw_maps_do_not_allocate() {
+    let _serial = serial();
+    for map in ss_sim::map::builtin_maps().into_iter().filter(|m| !m.boxes.is_empty() || !m.saws.is_empty()) {
+        let name = map.name.clone();
+        // Invulnerable (saws and crushes still hit, but nobody dies): one long round.
+        let stress = Some(StressConfig { target: 3_000, rate: 1_000, invulnerable: true });
+        let mut w = World::new(SimConfig { seed: 11, players: 4, map, stress, ..Default::default() });
+        let mut bots: Vec<Bot> = (0..4).map(|i| Bot::new(i + 1)).collect();
+        let mut inputs = [ss_sim::PlayerInput::default(); 4];
+        let mut step = |w: &mut World| {
+            for (i, b) in bots.iter_mut().enumerate() {
+                inputs[i] = b.think(w, i);
+            }
+            w.step(&inputs);
+            w.visuals.clear();
+        };
+        for _ in 0..300 {
+            step(&mut w);
+        }
+        ALLOCS.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        for _ in 0..1200 {
+            step(&mut w);
+        }
+        COUNTING.store(false, Ordering::SeqCst);
+        let n = ALLOCS.load(Ordering::SeqCst);
+        assert_eq!(n, 0, "{name}: sim allocated {n} times in 1200 ticks");
+    }
+}
+
 #[test]
 fn snapshot_save_and_load_do_not_allocate_after_warmup() {
     let _serial = serial();
