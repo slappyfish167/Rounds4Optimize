@@ -247,6 +247,8 @@ const _: () = assert!(MAX_TARGETS < 255, "target index + 1 must fit the hit flag
 /// non-player owner (hazards, the stress emitter beyond the roster), which treats
 /// every target as an enemy.
 pub const MAX_OWNERS: usize = crate::MAX_PLAYERS + 1;
+/// Fields the per-owner field lists can index (`World` caps fields at `MAX_FIELDS`).
+const MAX_FIELD_REFS: usize = crate::entities::MAX_FIELDS;
 /// Owner slot of a bullet owner id.
 #[inline]
 pub const fn owner_slot(owner: u8) -> usize {
@@ -499,13 +501,33 @@ impl ProjectilePool {
                 }
             }
         }
+        // Per owner: the fields (in storage order) that can act on its bullets. Fields
+        // never act on their own team's bullets, and SlowPlayers fields never act on
+        // bullets at all (ghost pings pile up in big matches). Order is kept, so the
+        // per-bullet loop applies the same fields in the same order as before.
+        let fields = &w.fields[..w.fields.len().min(MAX_FIELD_REFS)];
+        debug_assert_eq!(fields.len(), w.fields.len(), "more fields than MAX_FIELD_REFS");
+        let mut field_idx = [[0u8; MAX_FIELD_REFS]; MAX_OWNERS];
+        let mut field_n = [0u8; MAX_OWNERS];
+        for o in 0..MAX_OWNERS {
+            let team = w.owner_team[o];
+            for (fi, fl) in fields.iter().enumerate() {
+                let own = o < crate::MAX_PLAYERS && fl.owner as usize == o;
+                if fl.kind == FieldKind::SlowPlayers || own || w.owner_team[owner_slot(fl.owner)] == team {
+                    continue;
+                }
+                field_idx[o][field_n[o] as usize] = fi as u8;
+                field_n[o] += 1;
+            }
+        }
         let ctx = StepCtx {
             archetypes: w.archetypes,
             map: w.map,
             targets,
-            fields: w.fields,
+            fields,
+            field_idx,
+            field_n,
             props: w.props,
-            owner_team: w.owner_team,
             enemy_idx,
             enemy_n,
             hit_idx,
@@ -570,8 +592,9 @@ struct StepCtx<'a> {
     map: &'a Map,
     targets: &'a [Target],
     fields: &'a [Field],
+    field_idx: [[u8; MAX_FIELD_REFS]; MAX_OWNERS],
+    field_n: [u8; MAX_OWNERS],
     props: &'a [Rect],
-    owner_team: [u8; MAX_OWNERS],
     enemy_idx: [[u8; MAX_TARGETS]; MAX_OWNERS],
     enemy_n: [u8; MAX_OWNERS],
     hit_idx: [[u8; MAX_TARGETS]; MAX_OWNERS],
@@ -666,11 +689,11 @@ fn step_slice(
             }
         }
 
-        // Effect fields (rare; usually an empty slice).
-        let team = ctx.owner_team[o];
-        for fl in ctx.fields {
-            // Fields act on other teams' bullets (free-for-all: anyone else's).
-            if fl.owner == owner || ctx.owner_team[owner_slot(fl.owner)] == team {
+        // Effect fields that act on this owner's bullets (other teams', see `integrate`).
+        for &fi in &ctx.field_idx[o][..ctx.field_n[o] as usize] {
+            let fl = &ctx.fields[fi as usize];
+            // Non-player owners share one slot: their own fields still skip them.
+            if fl.owner == owner {
                 continue;
             }
             let d = fl.pos - p;
@@ -914,6 +937,61 @@ mod tests {
         pool.integrate(&world(&archs, &map, &[], &fields));
         assert!(pool.flags[0] & flag::ERASED != 0, "enemy bullet erased");
         assert_eq!(pool.flags[1] & flag::DEAD, 0, "own bullet untouched");
+    }
+
+    /// The per-owner field lists keep the per-bullet rules: fields skip their own
+    /// owner and team (non-player owners share one slot and one team), and ghost
+    /// SlowPlayers fields never touch bullets.
+    #[test]
+    fn field_lists_follow_owner_and_team_rules() {
+        let map = Map::foundry();
+        let mut a = ProjectileArchetype::basic();
+        a.gravity = 0.0;
+        let archs = [a.clone()];
+        let (at_a, at_b, at_c) = (Vec2::new(10.0, 12.0), Vec2::new(30.0, 12.0), Vec2::new(20.0, 15.0));
+        let erase = |owner, pos| Field { kind: FieldKind::Erase, owner, pos, radius: 1.0, strength: 0.0, timer: 1.0, duration: 1.0 };
+        let fields = [
+            erase(0, at_a),
+            erase(200, at_b),
+            Field { kind: FieldKind::SlowPlayers, owner: 0, pos: at_c, radius: 3.0, strength: 0.9, timer: 1.0, duration: 1.0 },
+            Field { kind: FieldKind::SlowBullets, owner: 2, pos: at_c, radius: 3.0, strength: 0.5, timer: 1.0, duration: 1.0 },
+        ];
+        // (owner, position, erased?)
+        let cases = [
+            (1u8, at_a, false), // teammate of the field owner
+            (2, at_a, true),    // other team
+            (200, at_a, true),  // non-player owner
+            (0, at_a, false),   // the field owner itself
+            (200, at_b, false), // own non-player field
+            (201, at_b, false), // same non-player slot: same team
+            (0, at_b, true),
+            (0, at_c, false), // SlowPlayers (no effect) and SlowBullets (slows only)
+            (1, at_c, false),
+        ];
+        let mut pool = ProjectilePool::with_capacity(cases.len());
+        for &(owner, pos, _) in &cases {
+            pool.spawn(&a, 0, owner, 0, pos, Vec2::X);
+        }
+        let mut w = world(&archs, &map, &[], &fields);
+        // Players 0 and 1 are team 0, player 2 is team 1; ids past the roster keep their own.
+        w.owner_team[1] = 0;
+        w.owner_team[2] = 1;
+        pool.integrate(&w);
+        for (k, &(owner, pos, erased)) in cases.iter().enumerate() {
+            assert_eq!(pool.flags[k] & flag::ERASED != 0, erased, "owner {owner} at {pos}");
+        }
+        // At C, team-0 bullets are slowed by player 2's SlowBullets field only.
+        let mut alone = ProjectilePool::with_capacity(1);
+        alone.spawn(&a, 0, 0, 0, at_c, Vec2::X);
+        let only_slow = [fields[3]];
+        alone.integrate(&{
+            let mut w = world(&archs, &map, &[], &only_slow);
+            w.owner_team[1] = 0;
+            w.owner_team[2] = 1;
+            w
+        });
+        assert_eq!(pool.vel[7], alone.vel[0], "SlowPlayers must not change bullets");
+        assert!(pool.vel[7].x < 1.0, "enemy SlowBullets applies");
     }
 
     #[test]
