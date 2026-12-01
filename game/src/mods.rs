@@ -10,6 +10,12 @@ use ss_sim::World;
 use ss_sim::cards::CardPool;
 use ss_sim::map::Map;
 
+/// The built-in maps, parsed once.
+fn builtin_maps() -> &'static [Map] {
+    static MAPS: std::sync::OnceLock<Vec<Map>> = std::sync::OnceLock::new();
+    MAPS.get_or_init(ss_sim::map::builtin_maps)
+}
+
 pub struct ModRuntime {
     pub roots: Vec<PathBuf>,
     pub set: ModSet,
@@ -63,17 +69,23 @@ impl ModRuntime {
         )
     }
 
+    /// A built-in or mod map by name (case, spaces, `_` and `-` ignored): an exact
+    /// match wins, otherwise the first map whose name starts with `name`.
     pub fn map_named(&self, name: &str) -> Option<Map> {
-        let want = name.to_lowercase().replace([' ', '_', '-'], "");
         let norm = |n: &str| n.to_lowercase().replace([' ', '_', '-'], "");
-        if norm("Foundry").starts_with(&want) {
-            return Some(Map::foundry());
-        }
-        self.set.maps.iter().find(|m| norm(&m.name).starts_with(&want)).cloned()
+        let want = norm(name);
+        let all = || builtin_maps().iter().chain(self.set.maps.iter());
+        all().find(|m| norm(&m.name) == want).or_else(|| all().find(|m| norm(&m.name).starts_with(&want))).cloned()
     }
 
+    /// Loaded mods as (id, name): the card packs of the card-packs screen.
+    pub fn packs(&self) -> Vec<(String, String)> {
+        self.set.mods.iter().map(|m| (m.manifest.id.clone(), m.manifest.name.clone())).collect()
+    }
+
+    /// Built-in maps (Foundry first), then mod maps.
     pub fn map_names(&self) -> Vec<String> {
-        std::iter::once("Foundry".to_string()).chain(self.set.maps.iter().map(|m| m.name.clone())).collect()
+        builtin_maps().iter().chain(self.set.maps.iter()).map(|m| m.name.clone()).collect()
     }
 
     fn script_host(&mut self) -> Option<Box<dyn ss_sim::script::ScriptHost>> {
@@ -95,6 +107,12 @@ impl ModRuntime {
     pub fn apply_renderer(&mut self, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
         let styles: Vec<(String, String)> = self.set.shaders.iter().map(|s| (s.name.clone(), s.body.clone())).collect();
         self.problems.extend(renderer.set_bullet_styles(device, queue, world, &styles));
+        self.apply_vfx(renderer, queue);
+    }
+
+    /// Mod VFX definitions only (bullet styles live in pipelines that survive
+    /// [`Renderer::reset_for_world`]).
+    pub fn apply_vfx(&mut self, renderer: &mut Renderer, queue: &wgpu::Queue) {
         let vfx: Vec<(String, String)> = self.set.vfx.iter().map(|s| (s.path.display().to_string(), s.text.clone())).collect();
         self.problems.extend(renderer.load_vfx(queue, &vfx));
     }

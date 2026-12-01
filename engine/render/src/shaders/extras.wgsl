@@ -51,7 +51,7 @@ fn vs_entity(@builtin(vertex_index) vi: u32, i: XIn) -> XOut {
     let kind = u32(i.c.x + 0.5);
     var o: XOut;
     var world: vec2<f32>;
-    if (kind == 8u) {
+    if (kind == 8u || kind == 20u) {
         // Segment a.xy -> a.zw with half-width d.x.
         let dv = i.a.zw - i.a.xy;
         let len = max(length(dv), 1e-3);
@@ -277,6 +277,53 @@ fn fs_entity(i: XOut) -> @location(0) vec4<f32> {
             let ang = fract(0.25 - atan2(p.y, p.x) / (2.0 * PI));
             let ring = smoothstep(0.05, 0.0, abs(length(p) - r * 1.35)) * step(ang, life);
             o = blend(o, mix(vec3<f32>(2.4, 0.4, 0.2), vec3<f32>(2.2, 1.8, 0.4), life), ring);
+        }
+        case 18u: {
+            // Sawblade: toothed steel disc spinning fast (c.z = spin direction), a
+            // hot rim, a darker inner ring and a hub; faint motion arcs.
+            let dist = length(p);
+            let spin = t * 16.0 * i.c.z + i.d.y;
+            let ang = atan2(p.y, p.x) - spin;
+            let tooth = fract(ang * 14.0 / (2.0 * PI));
+            let edge = r * (0.84 + 0.16 * tooth);
+            let d = dist - edge;
+            o = blend(o, P.outline.rgb, aa_fill(d - 0.05, aa));
+            let sheen = 0.78 + 0.22 * sin(ang * 2.0);
+            o = blend(o, col * sheen, aa_fill(d, aa));
+            o = blend(o, vec3<f32>(2.4, 0.75, 0.3), smoothstep(r * 0.74, r * 0.95, dist) * aa_fill(d, aa) * 0.55);
+            o = blend(o, vec3<f32>(0.3, 0.32, 0.38), aa_fill(abs(dist - r * 0.55) - 0.035, aa));
+            for (var k = 0; k < 3; k = k + 1) {
+                let a = spin + f32(k) * 2.0 * PI / 3.0;
+                let slot = sd_seg(p, vec2<f32>(cos(a), sin(a)) * r * 0.25, vec2<f32>(cos(a), sin(a)) * r * 0.45, 0.04);
+                o = blend(o, vec3<f32>(0.14, 0.14, 0.17), aa_fill(slot, aa));
+            }
+            o = blend(o, P.outline.rgb, aa_fill(dist - r * 0.2, aa));
+            o = blend(o, vec3<f32>(0.55, 0.57, 0.62), aa_fill(dist - r * 0.13, aa));
+            let blur = smoothstep(0.2, 0.0, abs(dist - r * 1.12)) * (0.5 + 0.5 * sin(ang * 3.0)) * 0.35;
+            o = blend(o, vec3<f32>(1.6, 1.0, 0.7), blur);
+        }
+        case 19u: {
+            // Steel block: brushed plate, bevelled border, corner rivets.
+            let half = i.a.zw;
+            let d = sd_box2(p, half, 0.05);
+            o = blend(o, P.outline.rgb, aa_fill(d - 0.06, aa));
+            var fill = col * (0.78 + 0.2 * (p.y / half.y));
+            let inner = sd_box2(p, half - vec2<f32>(0.11), 0.03);
+            fill *= select(0.72, 1.0, inner < 0.0);
+            fill += vec3<f32>(0.07) * step(0.88, fract((p.x + p.y) * 3.5));
+            let cp = abs(p) - (half - vec2<f32>(0.2));
+            fill = mix(fill, vec3<f32>(0.92, 0.94, 0.98), aa_fill(length(cp) - 0.06, aa));
+            o = blend(o, fill, aa_fill(d, aa));
+        }
+        case 20u: {
+            // Sawblade track: dark slot with a dashed centre line and end pins.
+            let w = i.d.x;
+            let len = length(i.a.zw - i.a.xy);
+            o = blend(o, vec3<f32>(0.05, 0.05, 0.07), aa_fill(abs(p.y) - w, aa) * 0.85);
+            let dash = step(0.5, fract(p.x * 1.4));
+            o = blend(o, col, aa_fill(abs(p.y) - w * 0.3, aa) * dash * 0.7);
+            let pin = min(length(p), length(p - vec2<f32>(len, 0.0))) - w * 1.6;
+            o = blend(o, col * 1.3, aa_fill(pin, aa));
         }
         default: {}
     }
@@ -563,6 +610,23 @@ fn fs_ui(i: XOut) -> @location(0) vec4<f32> {
             let ring = smoothstep(2.0, 0.5, abs(dist + 1.5));
             o = blend(o, P.outline.rgb, aa_fill(dist - 1.5, aa));
             o = blend(o, i.b.rgb, max(aa_fill(dist, aa) * voted, ring));
+        }
+        case 5u: {
+            // Phase wipe: the screen starts covered and a slanted edge sweeps
+            // left to right, revealing the new phase. Accent stripes ride the edge.
+            let k = i.c.y;
+            let e = k * k * (3.0 - 2.0 * k);
+            let s = p.x / hs.x + p.y / hs.y * 0.28;
+            let edge = mix(-1.35, 1.45, e);
+            let px = 2.0 / hs.x;
+            let cover = smoothstep(edge - px, edge + px, s);
+            o = blend(o, i.b.rgb, cover * i.b.a * 0.96);
+            let band = 1.0 - smoothstep(0.0, px * 2.0, abs(s - edge - 0.06) - 0.06);
+            let thin = 1.0 - smoothstep(0.0, px * 2.0, abs(s - edge - 0.2) - 0.015);
+            o = blend(o, i.d.rgb, max(band, thin * 0.9));
+            // Faint diagonal hatching on the cover so it reads as a panel.
+            let hatch = step(0.5, fract((p.x + p.y * 0.6) / 18.0));
+            o = blend(o, i.d.rgb, cover * hatch * 0.05);
         }
         default: {}
     }

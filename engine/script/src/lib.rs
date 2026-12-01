@@ -66,13 +66,47 @@ pub struct WasmHost {
     pub sticky_disable: bool,
 }
 
-fn engine() -> Result<Engine, String> {
+fn new_engine() -> Result<Engine, String> {
     let mut c = Config::new();
     c.consume_fuel(true);
     c.cranelift_nan_canonicalization(true);
     c.wasm_relaxed_simd(false);
     c.max_wasm_stack(512 * 1024);
     Engine::new(&c).map_err(|e| format!("wasmtime engine: {e}"))
+}
+
+/// One engine for the whole process: every host uses the same configuration, and
+/// compiled modules are only reusable within the engine that compiled them.
+fn engine() -> Result<Engine, String> {
+    static ENGINE: std::sync::OnceLock<Result<Engine, String>> = std::sync::OnceLock::new();
+    ENGINE.get_or_init(new_engine).clone()
+}
+
+/// Compiled modules kept across hosts, keyed by the wasm bytes. Cranelift takes tens
+/// of milliseconds per script and every match start builds a new host, so without
+/// this each match recompiled the same scripts. Bounded so dev hot-reload can't grow it.
+const MODULE_CACHE: usize = 32;
+
+fn compile(engine: &Engine, bytes: &[u8]) -> Result<Module, String> {
+    use std::hash::{Hash, Hasher};
+    static CACHE: std::sync::Mutex<Vec<(u64, Vec<u8>, Module)>> = std::sync::Mutex::new(Vec::new());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    let key = h.finish();
+    let hit = |c: &[(u64, Vec<u8>, Module)]| c.iter().find(|(k, b, _)| *k == key && b.as_slice() == bytes).map(|(_, _, m)| m.clone());
+    if let Some(m) = hit(&CACHE.lock().unwrap_or_else(|e| e.into_inner())) {
+        return Ok(m);
+    }
+    // Compile outside the lock (hosts on other threads are not blocked by a slow compile).
+    let module = Module::new(engine, bytes).map_err(|e| format!("compile: {e}"))?;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if hit(&cache).is_none() {
+        if cache.len() >= MODULE_CACHE {
+            cache.remove(0);
+        }
+        cache.push((key, bytes.to_vec(), module.clone()));
+    }
+    Ok(module)
 }
 
 impl WasmHost {
@@ -98,7 +132,7 @@ impl WasmHost {
     }
 
     fn instantiate(engine: &Engine, id: &str, bytes: &[u8]) -> Result<ModRt, String> {
-        let module = Module::new(engine, bytes).map_err(|e| format!("compile: {e}"))?;
+        let module = compile(engine, bytes)?;
         for imp in module.imports() {
             if imp.module() != "stackshot" || !matches!(imp.name(), "rng" | "log") {
                 return Err(format!("forbidden import {}.{} (only stackshot.rng / stackshot.log)", imp.module(), imp.name()));
@@ -214,7 +248,7 @@ impl ScriptHost for WasmHost {
             return fail(m, &mut self.errors, format!("read commands: {e}"));
         }
         m.logs.append(&mut store.data_mut().logs);
-        out.extend(self.scratch[..bytes].chunks_exact(COMMAND_BYTES).map(bytemuck::pod_read_unaligned::<Command>));
+        out.extend(self.scratch[..bytes].as_chunks::<COMMAND_BYTES>().0.iter().map(|c| bytemuck::pod_read_unaligned::<Command>(c)));
         Ok(())
     }
 

@@ -15,6 +15,7 @@ pub struct Settings {
     pub master: u8,
     pub sfx: u8,
     pub ui: u8,
+    pub music: u8,
     // Video.
     pub quality: String,
     pub theme: String,
@@ -34,6 +35,9 @@ pub struct Settings {
     /// Controller aim assist (percent).
     pub aim_assist: u8,
     pub rumble: bool,
+    // Gameplay.
+    /// Bot difficulty: 0 = easy, 1 = normal, 2 = hard, 3 = expert.
+    pub bot_skill: u8,
     // Online.
     pub last_join: String,
     pub host_port: u16,
@@ -45,6 +49,7 @@ impl Default for Settings {
             master: 80,
             sfx: 90,
             ui: 80,
+            music: 60,
             quality: "high".into(),
             theme: "slate-pink".into(),
             fullscreen: false,
@@ -56,6 +61,7 @@ impl Default for Settings {
             hud_scale: 0,
             aim_assist: 40,
             rumble: true,
+            bot_skill: 1,
             last_join: "127.0.0.1:7777".into(),
             host_port: 7777,
         }
@@ -142,10 +148,12 @@ impl Settings {
     }
 
     pub fn sanitized(mut self) -> Self {
-        for v in [&mut self.master, &mut self.sfx, &mut self.ui, &mut self.shake, &mut self.flashes, &mut self.aim_assist] {
+        for v in [&mut self.master, &mut self.sfx, &mut self.ui, &mut self.music, &mut self.shake, &mut self.flashes, &mut self.aim_assist]
+        {
             *v = (*v).min(100);
         }
         self.hud_scale = self.hud_scale.min(2);
+        self.bot_skill = self.bot_skill.min(3);
         if self.host_port == 0 {
             self.host_port = 7777;
         }
@@ -153,7 +161,12 @@ impl Settings {
     }
 
     pub fn volumes(&self) -> ss_audio::Volumes {
-        ss_audio::Volumes { master: self.master as f32 / 100.0, sfx: self.sfx as f32 / 100.0, ui: self.ui as f32 / 100.0 }
+        ss_audio::Volumes {
+            master: self.master as f32 / 100.0,
+            sfx: self.sfx as f32 / 100.0,
+            ui: self.ui as f32 / 100.0,
+            music: self.music as f32 / 100.0,
+        }
     }
 
     pub fn hud_mult(&self) -> f32 {

@@ -2616,6 +2616,7 @@ name = "ss_audio"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "glam",
  "ss_core",
  "ss_sim",
 ]
@@ -2640,7 +2641,6 @@ dependencies = [
 name = "ss_mods"
 version = "0.1.0"
 dependencies = [
- "glam",
  "ron",
  "semver",
  "serde",
@@ -2679,6 +2679,7 @@ dependencies = [
  "font8x8",
  "glam",
  "naga",
+ "pollster",
  "ss_core",
  "ss_mod_api",
  "ss_sim",

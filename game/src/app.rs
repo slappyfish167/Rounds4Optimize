@@ -12,7 +12,7 @@ use ss_core::time::FixedTimestep;
 use ss_net::lobby::{Client, ClientStatus, Host, HostStatus, Route, Setup, check_players};
 use ss_render::color::{Style, Theme};
 use ss_render::{Gpu, Renderer, Visuals, WindowSurface};
-use ss_sim::bot::Bot;
+use ss_sim::bot::{Bot, Difficulty};
 use ss_sim::events::VisualEvent;
 use ss_sim::{CardFilter, MAX_PLAYERS, PlayerInput, World};
 use ss_vfx::{Quality, SliderKind};
@@ -196,10 +196,13 @@ impl Game {
         let t0 = Instant::now();
         self.simulate(ticks, paused);
         let sim_ms = t0.elapsed().as_secs_f32() * 1e3;
-        self.cues.observe(&self.world, &mut self.audio);
+        self.cues.observe(&self.world, &mut self.audio, self.attract);
         self.audio.update(dt as f32);
         self.rumble();
         self.visuals.update(dt as f32, &self.world);
+        for &(pos, owner) in &self.visuals.spawned {
+            self.renderer.vfx.on_spawn(pos, owner);
+        }
         let sample_ms = self.perf.gpu_ms.unwrap_or(dt as f32 * 1e3);
         self.renderer.vfx.update(dt as f32, sample_ms);
 
@@ -415,7 +418,7 @@ impl Game {
                         SlotChoice::Bot => Some(Control::Bot),
                     })
                     .collect();
-                let map = self.mods.map_names().get(l.map).cloned();
+                let map = crate::frontend::resolve_map(l.map, &self.mods.map_names(), random_seed());
                 let filter = self.front.card_filter.clone();
                 self.start_local(controls, map, l.ruleset, &filter);
             }
@@ -467,13 +470,17 @@ impl Game {
         let dirs = self.glue.p.workshop_dirs();
         self.mods = load_mods_with(&self.args, &dirs);
         self.mod_lines = self.mods.lines();
-        self.front.set_card_catalog(&self.mods.set.cards);
+        self.front.set_card_catalog(&self.mods.set.cards, &self.mods.packs());
     }
 
     /// Settings -> audio, renderer, window.
     pub fn apply_settings(&mut self) {
         let s = self.settings.clone();
         self.audio.set_volumes(s.volumes());
+        let skill = Difficulty::from_index(s.bot_skill);
+        for b in &mut self.bots {
+            b.set_difficulty(skill);
+        }
         if let Some(q) = Quality::parse(&s.quality)
             && q != self.renderer.vfx.quality
         {
@@ -528,7 +535,8 @@ impl Game {
 
     fn after_new_world(&mut self) {
         self.timestep = FixedTimestep::default();
-        self.bots = (0..MAX_PLAYERS as u64).map(|i| Bot::new(random_seed() ^ (i + 1))).collect();
+        let skill = Difficulty::from_index(self.settings.bot_skill);
+        self.bots = (0..MAX_PLAYERS as u64).map(|i| Bot::with_difficulty(random_seed() ^ (i + 1), skill)).collect();
         self.audio.stop_all();
         self.audio.set_arena(self.world.map.size.x);
         self.cues.reset();
@@ -597,6 +605,13 @@ impl Game {
         self.perf.toast("NETCODE DEMO: BOT OVER 80 MS / 30 MS JITTER / 8% LOSS".into());
     }
 
+    /// The map a hosted match uses: `--map`, else the host's menu choice (RANDOM rolls once here).
+    fn host_map(&self) -> String {
+        self.args.map.clone().unwrap_or_else(|| {
+            crate::frontend::resolve_map(self.front.host_map, &self.mods.map_names(), random_seed()).unwrap_or_else(|| "Foundry".into())
+        })
+    }
+
     fn host_udp(&mut self, port: u16, players: u8) {
         if let Err(why) = check_players(players, Route::Udp) {
             eprintln!("cannot host: {why}");
@@ -607,7 +622,7 @@ impl Game {
             seed: if self.args.seed_set { self.args.seed } else { random_seed() },
             players,
             input_delay: self.args.net_delay,
-            map: self.args.map.clone().unwrap_or_else(|| "Foundry".into()),
+            map: self.host_map(),
             ruleset: self.front.host_rules,
             initial_checksum: 0,
             card_filter: self.front.card_filter.clone(),
@@ -725,7 +740,7 @@ impl Game {
             seed: if a.seed_set { a.seed } else { random_seed() },
             players,
             input_delay: a.net_delay,
-            map: a.map.clone().unwrap_or_else(|| "Foundry".into()),
+            map: self.host_map(),
             ruleset: self.front.host_rules,
             initial_checksum: 0,
             card_filter: self.front.card_filter.clone(),
@@ -787,25 +802,16 @@ impl Game {
         self.perf.toast(format!("ONLINE MATCH: YOU ARE PLAYER {}", me + 1));
     }
 
-    /// The renderer holds map geometry and arena-sized VFX state: rebuild it for a new world.
+    /// The renderer holds map geometry and arena-sized VFX state: reset it for a new world.
+    /// Pipelines (and compiled mod bullet styles) are kept, so a new match doesn't
+    /// recompile every shader.
     fn rebuild_renderer(&mut self) {
         let size = self.window.inner_size();
-        let theme = self.renderer.theme;
         let quality = self.renderer.vfx.quality;
-        let mut r = Renderer::new_with_quality(
-            &self.gpu.device,
-            &self.gpu.queue,
-            self.surface.config.format,
-            size.width.max(1),
-            size.height.max(1),
-            &self.world,
-            quality,
-        );
-        r.set_theme(&self.gpu.queue, &self.world, theme);
-        self.mods.apply_renderer(&mut r, &self.gpu.device, &self.gpu.queue, &self.world);
-        r.timer = self.renderer.timer.take();
+        let r = &mut self.renderer;
+        r.reset_for_world(&self.gpu.device, &self.gpu.queue, &self.world, size.width.max(1), size.height.max(1), quality);
+        self.mods.apply_vfx(r, &self.gpu.queue);
         r.vfx.set_soak(self.args.particles);
-        self.renderer = r;
         self.apply_comfort();
         if self.args.reduced {
             self.renderer.vfx.set_reduced(true);
@@ -908,7 +914,9 @@ impl ApplicationHandler for App {
             renderer,
             world,
             visuals: Visuals::new(),
-            bots: (0..MAX_PLAYERS as u64).map(|i| Bot::new(self.args.seed ^ (i + 1))).collect(),
+            bots: (0..MAX_PLAYERS as u64)
+                .map(|i| Bot::with_difficulty(self.args.seed ^ (i + 1), Difficulty::from_index(settings.bot_skill)))
+                .collect(),
             net,
             me,
             controls,
@@ -948,7 +956,7 @@ impl ApplicationHandler for App {
         };
         game.front.presets = crate::settings::presets::load();
         game.apply_settings();
-        game.front.set_card_catalog(&game.mods.set.cards);
+        game.front.set_card_catalog(&game.mods.set.cards, &game.mods.packs());
         if self.args.reduced {
             game.renderer.vfx.set_reduced(true);
         }

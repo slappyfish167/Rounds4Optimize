@@ -67,7 +67,7 @@ cargo run --release -- --vfx-off lights,decals,distortion,particles  # A/B the c
 cargo run --release -- --cards0 ability:phase_dash,parry:mirror_split --law ricochet   # start with cards / a law
 cargo run --release -- --shot pick.png --until pick --shot-frames 45   # headless: run bots until the pick screen
 cargo run --release -- --no-mods            # vanilla (mods load from ./mods by default; --mods <dir> adds roots)
-cargo run --release -- --map twin           # pick a map by name prefix (Foundry or a mod map)
+cargo run --release -- --map sawmill        # pick a map by name (or prefix): a built-in or mod map
 cargo run --release -- --dev                # hot-reload mod files while playing
 cargo run --release -- --vfx-editor         # VFX previewer/tuner; S saves mod effects as RON (--vfx-out)
 cargo run --release -- --play --players 4 --mode teams --round-time 90 --respawn 3   # 2v2 Teams, 90 s rounds, respawns
@@ -117,6 +117,49 @@ mod_api         ss_mod_api the versioned mod ABI (no_std) + guest SDK (`export_m
 mods/examples   neon_pack  example mod using every feature
 game            stackshot  the binary: front end, input + gamepads, settings, HUD, local/online matches, headless modes
 ```
+
+## Maps: 24 new arenas, physics boxes and sawblades
+
+![the 24 new maps](docs/media/maps.jpg)
+
+Foundry now has 24 siblings (pick one in the match menu, or `--map <name>`). Two new interactive map features, available to mod maps too:
+
+- **Physics boxes**: wooden **crates** (pushable, shoved by shots and blasts, break after 90 damage), heavy **steel** blocks (4x the mass,
+  half the push speed, never break) and explosive **barrels**. Walk into a box to push it; stand on it, hide behind it, or knock it off a
+  ledge: a box landing hard on someone crushes them (up to 45 damage, credited to whoever last shoved it). Boxes reset every round.
+- **Sawblades**: spinning discs, still or gliding back and forth along a track (eased at the ends). A touch costs 22 HP and flings you
+  away (blockable, one hit per quarter second; the kill goes to the last enemy who hit you). Saws also grind through crates.
+- Both are deterministic and rollback-safe: boxes are integrated axis by axis in index order with a speed cap that rules out tunnelling,
+  and a saw's position is a pure function of the round tick (no state). They're snapshotted and checksummed, steady-state ticks still
+  allocate nothing, and maps without them simulate bit-identically to before (the golden checksums are unchanged).
+- Bots back away from nearby saws and hop over ones coming along the floor.
+
+| Map | Features | |
+|---|---|---|
+| Avalanche | crates, steel, barrels | Steel and crates perch on high shelves. Knock them down onto whoever is below. |
+| Box Fort | crates, steel | Each side starts behind a crate fort. Blow a hole in theirs. |
+| Buzzsaw Run | crates, saws | A low corridor with blades running the floor and ceiling. Keep moving. |
+| Crate Yard | crates, steel, barrels | A loading yard full of crates and steel. Push your cover around, or knock it down on someone. |
+| Crossfire | crates, saws | Two blades cut diagonal paths that cross in the middle. |
+| Grinder | crates, saws | A big blade spins at the bottom of the centre pit. Don't get knocked in. |
+| Hourglass | crates, saws | Wide at the top and bottom, a narrow neck in the middle guarded by a blade. |
+| Junkyard | crates, steel, barrels, saws | Scrap piles of every kind: crates, steel, barrels and one hungry blade. |
+| Longhall | crates, steel, barrels | A very wide hall for snipers and charge builds alike. |
+| Overpass | crates, barrels, saws | A long arena with two decks. The lower road has a blade on patrol. |
+| Pendulum | crates, saws | A blade rides the centre column up and down. Time your crossing. |
+| Pillars | crates | A hall of columns with ledges between them. Close quarters. |
+| Piston Hall | saws | Four blades pump up and down out of sync along the hall. |
+| Powder Keg | crates, barrels | Barrels everywhere. One stray shot sets off a chain. |
+| Sawmill | crates, steel, saws | Two blades sweep the floor; the lumber stacks up top are cover you can shove. |
+| Sawtooth | crates, saws | Still blades sit in the gaps of a jagged floor. Watch your landings. |
+| Scaffold | crates | A lattice of thin planks. Drop through the gaps, dash through the boards. |
+| Shaft | crates, steel, saws | A tall mine shaft. Fight your way up the ledges; crates fall a long way. |
+| Stacks | crates, barrels | Towers of crates on both sides. Shoot the bottom one and watch them topple. |
+| Staircase | crates, steel | Two stairways climb to a high landing. Boxes tumble down the steps. |
+| Steel Garden | steel | Heavy steel blocks that never break. Slow to push, perfect to hide behind. |
+| The Pit | crates, saws | High ground on the rim, a pit of blades below. Crates make shaky bridges. |
+| Twin Blades | crates, saws | Two blades cross the arena at different heights, in opposite rhythm. |
+| Ziggurat | crates, steel, saws | A stepped pyramid in the middle. Hold the top, if you can. |
 
 ## Card classes: 10 classes, 150 class cards
 
@@ -223,8 +266,11 @@ separate work.
 - **Mode-dispatched round end**: `World::round_winner() -> Option<Winner>` (`Player`, `Team`, `Draw`).
 - **Timed rounds / sudden death**: a round timer with three timeout rules: most total HP wins, draw, or the Closing Ring appears
   and shrinks right away whatever the law (`ForceRing`).
-- **Front end**: MODE and CUSTOM RULES on the Local screen, HOST MODE and HOST RULES on Online. Rules pages (Match, Players &
-  Teams, Draft, Handicap, Arena Laws, Tuning) with steppers and toggles, the preset value shown next to changed rows, Backspace /
+- **Front end**: the Local screen lists only the players in use, then MODE, MAP (or RANDOM), FIRST TO and MATCH SETTINGS;
+  Online has HOST MODE and HOST MATCH SETTINGS. MATCH SETTINGS is one short page with the common options (mode, map, first to,
+  round timer, player HP, damage, cards offered, who picks, arena laws, card packs, the mode's own settings) and shows how many
+  rules differ from the mode defaults. ADVANCED RULES holds every rules page (Match, Players & Teams, Draft, Handicap, Arena
+  Laws, Tuning) with steppers and toggles, the preset value shown next to changed rows, Backspace /
   pad X resets a row, plus reset page and reset all. Named presets are saved in `rulesets.ron` next to `settings.ron`. Lobbies
   show the host's rules read-only (UDP and Steam). Tuned rules (global %, starting cards) turn achievements off.
 - **HUD**: team markers over players, team scores with alive counts, the round clock (red in the last 10 s), a sudden-death
@@ -265,7 +311,7 @@ All screenshots are headless llvmpipe renders (`--shot --screen ...`); no contro
 
 ### What's in
 
-- **Audio** (`engine/audio`, new crate `ss_audio`). All 26 sounds are **synthesized at startup** (oscillators, noise, envelopes,
+- **Audio** (`engine/audio`, new crate `ss_audio`). All 33 sounds are **synthesized at startup** (oscillators, noise, envelopes,
   filters; about 2.4 MB, 19 ms), so the game ships no audio files and nothing is borrowed. Voice limiting has three layers:
   same-sound events in a frame merge into one or two voices (louder with `log2(count)`, panned across their spread); each sound
   has a minimum retrigger interval; and a **32-voice pool with per-category caps** (weapon, impact, hit, big, player, UI) steals its
@@ -273,7 +319,17 @@ All screenshots are headless llvmpipe renders (`--shot --screen ...`); no contro
   limiter keeps the output from clipping. Sounds come from the **same `VisualEvent`** as the VFX (after the netplay dedupe), plus audio's own
   `EventDedupe` and a **staleness cutoff** (an event re-emitted by a rollback more than 15 ticks late is dropped, not played late).
   The device side is `cpal` behind the default `device` feature. The mixer runs on the audio thread, takes commands through a bounded
-  channel and never allocates. Volumes are Master / Effects / Menus.
+  channel and never allocates. Volumes are Master / Effects / Music / Menus.
+- **Music and ambience** (`engine/audio/src/music.rs`, `ambient.rs`). The music is a **procedural step sequencer** rendered live on
+  the audio thread (kick, snare, hats, plucked bass, detuned pad, arpeggio with a ping-pong echo), with no music files. Each match
+  gets its own tune from a seed (key, chord progression, drum, bass and arpeggio patterns). Moods follow the round phase: **menu**
+  (pads and a slow arpeggio), **fight**, **card pick** (a relaxed groove) and **victory**. Mood changes fade out and back in. During a fight an **intensity**
+  value (bullets in the air, the most-hurt player's health, match point) fades layers in: drums, then snare and arpeggio, then
+  double-time hats and an open filter. Kills duck the music along with the effects. Sawblades get a continuous **hum** that
+  gets louder with more saws and when a player is close to one, panned toward the nearest saw.
+  Saws, boxes and spawns have their own sounds (saw hit, saw grinding a crate, wood knock, steel ping, crate break, box landing,
+  spawn shimmer). The sim still emits generic `Impact` / `Shatter` events. Audio matches them against a per-frame snapshot of
+  saw and prop positions (`ss_audio::Scene`), so the sim stays unchanged and deterministic.
 - **Front end** (`game/src/frontend.rs`): main menu over a live attract match (bots; restarted when it gets busy); quick match;
   **local match** (2-16 slots in a scrolling list, each keyboard+mouse, a gamepad or a bot, a PLAYERS stepper that fills slots with
   bots, map, first-to rounds; `Start` on a pad joins); **online** (2-8 players over LAN/UDP, 2-16 in a Steam lobby):
@@ -581,6 +637,7 @@ Everything below is **cosmetic and outside the deterministic sim**. The only inp
 | **Juice** | Trauma-based screen shake (trauma^2, smooth quintic value noise, decaying), render-side **hit-stop** (2-6 frames on hits and kills: the renderer re-presents the last HDR+bloom frame while the sim keeps ticking, so the picture jumps ahead afterwards), a camera punch/zoom spring on kills and round end, and short chromatic-aberration pulses. Shake and punch move the camera used by **all** passes (`Renderer::camera_with`); mouse aiming (`screen_to_world`) uses the un-shaken camera. |
 | **Budget scaler** | An EMA of GPU time (timestamp queries via `GpuTimer` when supported, else CPU frame time) drives `s` in [0.1, 1], with hysteresis and a slow probe. It scales spawn rate, particle lifetime, bullet-trail length, bloom intensity and bloom depth. Per-preset frame targets: 14 / 11 / 8 / 6.5 ms. |
 | **Presets** | **Low / Medium / High / Insane** (`--quality`, `F4`). They set particle capacity, per-frame spawn budget, light/shockwave counts, decal budget, bloom resolution (quarter-res on Low) and depth, and whether distortion runs. Low: 32k particles, no distortion, quarter-res 4-level bloom. Per-effect switches: `F6`-`F9`, `--vfx-off lights,decals,...`. |
+| **Spawn & round flow** | Render-side only (the sim is untouched, so goldens and rollback are unaffected): players **pop in** on round start and respawn (short delay, ease-out-back scale, white-hot glow cooling to their colour, a shockwave ring, a particle burst and a light). Each round opens with a **ROUND N / FIGHT!** banner; the winner banner punches in on a strip after a beat so the kill reads first. Phase changes (pick, vote, match over, back to the fight) play a slanted **colour wipe** in the picker's or winner's colour. Card hands are **dealt up one by one** with an overshoot, then flip; the taken card glides to centre. HP bars show a trailing **recent-damage chip** that holds, then drains. |
 | **Accessibility** | `F5` / `--reduced`: shake x0.2, punch x0.3, pulses x0.25, distortion x0.35, lights x0.5, no hit-stop. |
 | **Readability in chaos** | The renderer's density factor (`G.t.w`, from bullet count) and a CPU estimate of live particles feed the particle shaders: size, opacity and saturation fall as the arena fills. Wall impacts/fizzles are stride-sampled and fade out in dense scenes; trauma and pulses are capped (a flood of hits cannot pin the camera); hit-stop is off above 50% density. Particles, lights and decals are drawn **below** bullets (a small deviation from the ARCHITECTURE diagram, so owner-coloured bullet cores stay on top), and players are still drawn last in the LDR pass. |
 

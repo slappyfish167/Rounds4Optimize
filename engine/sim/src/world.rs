@@ -21,7 +21,7 @@ use crate::entities::*;
 use crate::events::{EventKind, EventQueue, SimEvent, VisualKind, VisualQueue};
 use crate::laws::{Law, LawMods, RING_DELAY, RING_DPS, ring_radius};
 use crate::map::{Map, Rect};
-use crate::player::{Gun, MoveTuning, PLAYER_HIT_RADIUS, Player, PlayerInput, button};
+use crate::player::{Gun, MoveTuning, PLAYER_HALF, PLAYER_HIT_RADIUS, Player, PlayerInput, button};
 use crate::projectile::{
     Field, FieldKind, MAX_SPEED, MAX_TARGETS, ProjectileArchetype, ProjectilePool, StepWorld, Target, flag, meta_arch, meta_depth,
     meta_owner, pack_meta,
@@ -279,6 +279,56 @@ const _: () = assert!(MAX_PLAYERS <= u16::BITS as usize);
 pub const EFFECT_SOURCE: u32 = u32::MAX - 1;
 const STRESS_OWNERS: [u8; 2] = [2, 3];
 const BASE_HP: f32 = 100.0;
+/// HP fraction a Revive brings a player back with, and its spawn-protection time.
+pub const REVIVE_HP: f32 = 0.4;
+pub const REVIVE_GRACE: f32 = 1.2;
+/// Delayed Damage drains `pending / DELAY_TAU` per second, never slower than `DELAY_MIN_DPS`.
+pub const DELAY_TAU: f32 = 1.5;
+pub const DELAY_MIN_DPS: f32 = 6.0;
+/// Longest freeze an area freeze applies (s).
+pub const MAX_FREEZE: f32 = 3.0;
+
+// Map physics boxes.
+/// Walking speed a player can push a crate to (steel: under half).
+const PUSH_SPEED: f32 = 4.5;
+const PUSH_ACCEL: f32 = 30.0;
+/// Sliding friction on the ground (m/s²).
+const PROP_FRICTION: f32 = 20.0;
+/// Per-axis speed cap: at 120 Hz a box moves at most 0.23 m a tick, under half the
+/// thinnest wall, so boxes never tunnel.
+const PROP_MAX_SPEED: f32 = 28.0;
+/// Speed change per point of bullet damage on a 1-mass crate.
+const BULLET_SHOVE: f32 = 0.1;
+/// Speed change per unit of blast knockback on a 1-mass crate.
+const BLAST_SHOVE: f32 = 0.9;
+const PROP_MAX_SHOVE: f32 = 9.0;
+/// A box landing on a player faster than this crushes them.
+const CRUSH_MIN_SPEED: f32 = 7.0;
+const CRUSH_DAMAGE_PER_MS: f32 = 3.5;
+const CRUSH_MAX_DAMAGE: f32 = 45.0;
+
+// Sawblades.
+const SAW_DAMAGE: f32 = 22.0;
+const SAW_KNOCK: f32 = 15.0;
+const SAW_LIFT: f32 = 5.0;
+/// Ticks between two saw hits on the same player.
+const SAW_COOLDOWN: u8 = 30;
+const SAW_PROP_DPS: f32 = 90.0;
+/// Push on a box touching a saw (m/s², 1-mass crate).
+const SAW_PROP_SHOVE: f32 = 60.0;
+
+/// What a moving box ran into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PropTouch {
+    Map,
+    Prop,
+    Player(usize),
+}
+
+#[inline]
+fn overlaps(a: Vec2, ah: Vec2, b: Vec2, bh: Vec2) -> bool {
+    (a.x - b.x).abs() < ah.x + bh.x && (a.y - b.y).abs() < ah.y + bh.y
+}
 const NO_PLAYER: u8 = u8::MAX;
 /// Draft weight multiplier for class cards (past the entry) offered to members.
 pub const CLASS_OFFER_WEIGHT: u32 = 2;
@@ -376,6 +426,8 @@ pub struct World {
     pub fuses: Vec<Fuse>,
     pub props: Vec<Prop>,
     prop_rects: Vec<Rect>,
+    /// Ticks until each player can be hit by a sawblade again.
+    saw_cd: [u8; MAX_PLAYERS],
     /// Per target (players then deployables): enemy bullets within `THREAT_RADIUS`
     /// heading at it (bot blocking).
     pub threats: [u32; MAX_TARGETS],
@@ -457,12 +509,20 @@ impl World {
             humans: humans as u8,
             mode: ModeState::default(),
             mod_mode,
-            npc_bots: (0..np).map(|i| crate::bot::Bot::new(cfg.seed ^ (i as u64) << 32)).collect(),
+            npc_bots: (0..np)
+                .map(|i| {
+                    crate::bot::Bot::with_difficulty(
+                        cfg.seed ^ (i as u64) << 32,
+                        crate::bot::Difficulty::from_index(ruleset.survival.bot_difficulty),
+                    )
+                })
+                .collect(),
             deployables: Vec::with_capacity(MAX_DEPLOYABLES),
             fields: Vec::with_capacity(MAX_FIELDS),
             fuses: Vec::with_capacity(MAX_FUSES),
             props: Vec::with_capacity(MAX_PROPS),
             prop_rects: Vec::with_capacity(MAX_PROPS),
+            saw_cd: [0; MAX_PLAYERS],
             threats: [0; MAX_TARGETS],
             rng: rng.split(2),
             players,
@@ -487,15 +547,15 @@ impl World {
             w.apply_loadout(i);
         }
         w.deal_starting_cards();
-        for i in 0..np {
-            let p = &mut w.players[i];
+        for p in w.players.iter_mut().take(np) {
             p.hp = p.max_hp;
             p.ammo = p.gun.ammo_max;
         }
+        w.spawn_map_boxes();
         if w.law == Some(Law::VolatileMap) {
             w.spawn_props();
-            w.rebuild_prop_rects();
         }
+        w.rebuild_prop_rects();
         w.mode_after_spawn();
         w.touch_loadouts();
         w
@@ -754,6 +814,13 @@ impl World {
             }
             let inputs: &[PlayerInput] = if npcs { &all[..self.players.len()] } else { inputs };
             let gravity = self.effective_gravity();
+            // Who is walking into a box this tick (see `update_props`).
+            let mut pushes = [0i8; MAX_PLAYERS];
+            if fighting {
+                for (d, inp) in pushes.iter_mut().zip(inputs) {
+                    *d = inp.move_x;
+                }
+            }
             for i in 0..self.players.len() {
                 let input = if fighting { inputs.get(i).copied().unwrap_or_default() } else { PlayerInput::default() };
                 self.players[i].prev = self.players[i].pos;
@@ -792,6 +859,8 @@ impl World {
             self.update_deployables();
             self.update_fields_and_fuses();
             self.update_hazards();
+            self.update_props(&pushes);
+            self.update_saws(fighting);
             if let Some(stress) = self.stress.clone() {
                 self.stress_spawn(&stress);
             }
@@ -802,7 +871,8 @@ impl World {
             self.targets.clear();
             for p in &self.players {
                 let alive = p.alive && p.intangible <= 0.0;
-                self.targets.push(Target { pos: p.pos, owner: p.index, team: p.team, alive, radius: PLAYER_HIT_RADIUS });
+                let (radius, hidden) = (p.hit_radius(), p.cloak > 0.0);
+                self.targets.push(Target { pos: p.pos, owner: p.index, team: p.team, alive, radius, hidden });
             }
             // Deployable slots (storage order, dead ones included): at least the 8 total
             // targets of the 4-player era, so small matches keep their exact behaviour.
@@ -810,7 +880,7 @@ impl World {
             for d in &self.deployables {
                 if self.targets.len() < cap {
                     let team = self.team_of(d.owner);
-                    self.targets.push(Target { pos: d.pos, owner: d.owner, team, alive: d.alive, radius: d.radius() });
+                    self.targets.push(Target { pos: d.pos, owner: d.owner, team, alive: d.alive, radius: d.radius(), hidden: false });
                 }
             }
             let sw = StepWorld {
@@ -949,6 +1019,30 @@ impl World {
             }
             self.damage_player(i, dmg, by, Vec2::ZERO, 0, Dmg::Hazard);
         }
+        if !self.players[i].alive {
+            return;
+        }
+        // Regeneration.
+        let regen = self.loadouts[i].regen;
+        let p = &mut self.players[i];
+        if regen > 0.0 && p.hp < p.max_hp {
+            p.hp = (p.hp + regen * DT).min(p.max_hp);
+        }
+        // Delayed damage drains: fast at first, never slower than DELAY_MIN_DPS.
+        if p.pending_dmg > 0.0 {
+            let step = (p.pending_dmg * (DT / DELAY_TAU)).max(DELAY_MIN_DPS * DT).min(p.pending_dmg);
+            p.pending_dmg -= step;
+            if p.pending_dmg < 1e-3 {
+                p.pending_dmg = 0.0;
+            }
+            let by = p.pending_by;
+            if !self.invulnerable() {
+                self.players[i].hp -= step;
+                if self.players[i].hp <= 0.0 {
+                    self.lethal(i, by, 0, Vec2::ZERO, step);
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ weapons & spawning
@@ -1022,6 +1116,7 @@ impl World {
         let p = &mut self.players[pi];
         p.charge_damage = 1.0;
         p.charge_size = 1.0;
+        p.cloak = 0.0; // firing gives you away
         self.events.push(SimEvent {
             kind: EventKind::Fire,
             depth: 0,
@@ -1416,7 +1511,15 @@ impl World {
             p.last_hit_by = by;
         }
         if !invulnerable {
-            p.hp -= dmg;
+            // Delayed Damage cards: part of the hit is queued and drained in `statuses`.
+            if l.delayed > 0.0 && kind != Dmg::Hazard {
+                let later = dmg * l.delayed;
+                p.hp -= dmg - later;
+                p.pending_dmg += later;
+                p.pending_by = by;
+            } else {
+                p.hp -= dmg;
+            }
         }
         let pos = p.pos;
         let lethal = p.hp <= 0.0;
@@ -1484,9 +1587,24 @@ impl World {
             self.visuals.push(tick, VisualKind::Rewind, pi as u8, anchor, from - anchor, 1.0);
             return;
         }
+        if p.revives_left > 0 {
+            // Revive cards: back on your feet in place, briefly untouchable.
+            p.revives_left -= 1;
+            p.hp = REVIVE_HP * p.max_hp;
+            p.intangible = p.intangible.max(REVIVE_GRACE);
+            p.burn_timer = 0.0;
+            p.burn_dps = 0.0;
+            p.pending_dmg = 0.0;
+            p.freeze_timer = 0.0;
+            let pos = p.pos;
+            self.visuals.push(tick, VisualKind::Rewind, pi as u8, pos, Vec2::Y, 1.0);
+            return;
+        }
         p.hp = 0.0;
         p.alive = false;
         p.grapple = None;
+        p.pending_dmg = 0.0;
+        p.cloak = 0.0;
         if let Some(secs) = self.take_respawn(pi) {
             self.players[pi].respawn_timer = secs;
         }
@@ -1542,7 +1660,7 @@ impl World {
                 continue;
             }
             let d = q.pos - pos;
-            let reach = r + PLAYER_HIT_RADIUS;
+            let reach = r + q.hit_radius();
             if d.length_squared() < reach * reach {
                 let knock = dmath::normalize_or(d, Vec2::Y) * knockback;
                 self.damage_player(j, damage, actor, knock, depth, Dmg::Area);
@@ -1568,6 +1686,15 @@ impl World {
         for k in 0..self.props.len() {
             let pr = self.props[k];
             if pr.alive && pr.rect.center().distance_squared(pos) < (r + 0.6) * (r + 0.6) {
+                if pr.dynamic {
+                    let away = dmath::normalize_or(pr.rect.center() - pos, Vec2::Y);
+                    let shove = (knockback * BLAST_SHOVE / pr.mass()).min(PROP_MAX_SHOVE * 2.0);
+                    let p = &mut self.props[k];
+                    p.vel += away * shove + Vec2::new(0.0, shove * 0.25);
+                    if actor != NO_PLAYER {
+                        p.last_by = actor;
+                    }
+                }
                 self.hurt_prop(k, damage, actor, depth);
             }
         }
@@ -1589,7 +1716,7 @@ impl World {
 
     fn hurt_prop(&mut self, k: usize, dmg: f32, by: u8, depth: u8) {
         let p = &mut self.props[k];
-        if !p.alive {
+        if !p.alive || p.steel {
             return;
         }
         p.hp -= dmg;
@@ -1615,6 +1742,195 @@ impl World {
         }
     }
 
+    // ------------------------------------------------------------------ map physics boxes
+
+    /// Place the map's physics boxes (every round start).
+    fn spawn_map_boxes(&mut self) {
+        for b in &self.map.boxes {
+            if self.props.len() < MAX_PROPS {
+                self.props.push(Prop::physics(b));
+            }
+        }
+    }
+
+    /// Players shove boxes they walk into, then every box falls, slides and
+    /// collides (axis by axis, in index order: deterministic). Boxes treat
+    /// the map, other boxes and living players as solid; one that lands hard on a
+    /// player crushes them (credit to whoever last shoved it).
+    fn update_props(&mut self, pushes: &[i8; MAX_PLAYERS]) {
+        if !self.props.iter().any(|p| p.alive && p.dynamic) {
+            return;
+        }
+        let tick = self.tick;
+        for (i, &dir) in pushes.iter().enumerate().take(self.players.len()) {
+            let pl = &self.players[i];
+            if dir == 0 || !pl.alive {
+                continue;
+            }
+            let (pos, feet) = (pl.pos, pl.pos.y - PLAYER_HALF.y);
+            let probe = pos + Vec2::new(dir as f32 * 0.06, 0.0);
+            let half = PLAYER_HALF - Vec2::new(0.0, 0.08);
+            for p in self.props.iter_mut() {
+                let ahead = if dir > 0 { p.rect.center().x > pos.x } else { p.rect.center().x < pos.x };
+                if !p.alive || !p.dynamic || !ahead || feet > p.rect.max.y - 0.1 || !p.rect.overlaps_aabb(probe, half) {
+                    continue;
+                }
+                let top = if p.steel { PUSH_SPEED * 0.45 } else { PUSH_SPEED };
+                let along = p.vel.x * dir as f32;
+                if along < top {
+                    p.vel.x += dir as f32 * (PUSH_ACCEL * DT).min(top - along);
+                }
+                p.last_by = i as u8;
+            }
+        }
+        let gravity = self.effective_gravity();
+        let size = self.map.size;
+        for k in 0..self.props.len() {
+            let mut p = self.props[k];
+            if !p.alive || !p.dynamic {
+                continue;
+            }
+            let half = (p.rect.max - p.rect.min) * 0.5;
+            let mut c = p.rect.center();
+            let grounded = self.prop_solid_at(k, c - Vec2::new(0.0, 0.02), half);
+            p.vel.y -= gravity * DT;
+            if grounded {
+                let f = PROP_FRICTION * DT * if p.steel { 1.6 } else { 1.0 };
+                p.vel.x = if p.vel.x > 0.0 { (p.vel.x - f).max(0.0) } else { (p.vel.x + f).min(0.0) };
+            }
+            p.vel = p.vel.clamp(Vec2::splat(-PROP_MAX_SPEED), Vec2::splat(PROP_MAX_SPEED));
+            if p.vel.x != 0.0 && self.prop_move_axis(k, &mut c, half, p.vel.x * DT, true).is_some() {
+                p.vel.x *= -0.15;
+            }
+            if p.vel.y != 0.0 {
+                let fall = -p.vel.y;
+                if let Some(hit) = self.prop_move_axis(k, &mut c, half, p.vel.y * DT, false) {
+                    p.vel.y = 0.0;
+                    if let PropTouch::Player(j) = hit
+                        && fall > CRUSH_MIN_SPEED
+                        && c.y > self.players[j].pos.y
+                    {
+                        let dmg = ((fall - CRUSH_MIN_SPEED) * CRUSH_DAMAGE_PER_MS * p.mass().min(4.0)).min(CRUSH_MAX_DAMAGE);
+                        let by = if p.last_by == j as u8 { NO_PLAYER } else { p.last_by };
+                        self.visuals.push(tick, VisualKind::Impact, j as u8, self.players[j].pos, Vec2::NEG_Y, 1.0);
+                        self.damage_player(j, dmg, by, Vec2::new(0.0, -4.0), 0, Dmg::Area);
+                    }
+                }
+            }
+            p.rect = Rect { min: c - half, max: c + half };
+            // Out of the arena (open maps): gone for this round.
+            if c.y < -4.0 || c.x < -4.0 || c.x > size.x + 4.0 {
+                p.alive = false;
+            }
+            self.props[k] = p;
+        }
+        self.rebuild_prop_rects();
+    }
+
+    /// Would prop `k`, centred at `c`, overlap the map, another live box or a living player?
+    fn prop_solid_at(&self, k: usize, c: Vec2, half: Vec2) -> bool {
+        self.map.aabb_hits(c, half)
+            || self.props.iter().enumerate().any(|(o, q)| o != k && q.alive && q.rect.overlaps_aabb(c, half))
+            || self.players.iter().any(|pl| pl.alive && overlaps(c, half, pl.pos, PLAYER_HALF))
+    }
+
+    /// Move prop `k` along one axis, stopping flush against the first solid in
+    /// the way. Solids it already overlapped at the start are ignored (so a box
+    /// stuck in something works itself free instead of jumping across it).
+    fn prop_move_axis(&self, k: usize, c: &mut Vec2, half: Vec2, delta: f32, x_axis: bool) -> Option<PropTouch> {
+        let old = *c;
+        if x_axis {
+            c.x += delta;
+        } else {
+            c.y += delta;
+        }
+        let mut hit = None;
+        let mut stop = |min: Vec2, max: Vec2, what: PropTouch, c: &mut Vec2| {
+            let r = Rect { min, max };
+            // Only solids it was already deep inside are skipped (a box resting on a
+            // platform may overlap it by a rounding error; that one must still hold it).
+            if !r.overlaps_aabb(*c, half) || r.overlaps_aabb(old, half - Vec2::splat(crate::map::BOX_TOUCH * 2.0)) {
+                return;
+            }
+            if x_axis {
+                c.x = if delta > 0.0 { r.min.x - half.x } else { r.max.x + half.x };
+            } else {
+                c.y = if delta > 0.0 { r.min.y - half.y } else { r.max.y + half.y };
+            }
+            hit = Some(what);
+        };
+        for r in &self.map.rects {
+            stop(r.min, r.max, PropTouch::Map, c);
+        }
+        for (o, q) in self.props.iter().enumerate() {
+            if o != k && q.alive {
+                stop(q.rect.min, q.rect.max, PropTouch::Prop, c);
+            }
+        }
+        for (j, pl) in self.players.iter().enumerate() {
+            if pl.alive {
+                stop(pl.pos - PLAYER_HALF, pl.pos + PLAYER_HALF, PropTouch::Player(j), c);
+            }
+        }
+        hit
+    }
+
+    // ------------------------------------------------------------------ sawblades
+
+    /// Sawblades hurt and fling players (one hit per `SAW_COOLDOWN`, blockable)
+    /// and grind through boxes. Their positions are a function of the round tick.
+    fn update_saws(&mut self, fighting: bool) {
+        if self.map.saws.is_empty() {
+            return;
+        }
+        for cd in &mut self.saw_cd {
+            *cd = cd.saturating_sub(1);
+        }
+        if !fighting {
+            return;
+        }
+        let (tick, t) = (self.tick, self.round_ticks as f32);
+        for s in 0..self.map.saws.len() {
+            let saw = self.map.saws[s];
+            let c = saw.pos(t);
+            let reach = saw.radius + PLAYER_HIT_RADIUS * 0.8;
+            for i in 0..self.players.len() {
+                let p = &self.players[i];
+                if !p.alive || self.saw_cd[i] > 0 || p.pos.distance_squared(c) >= reach * reach {
+                    continue;
+                }
+                let away = dmath::normalize_or(p.pos - c, Vec2::Y);
+                let knock = away * SAW_KNOCK + Vec2::new(0.0, SAW_LIFT);
+                self.saw_cd[i] = SAW_COOLDOWN;
+                self.visuals.push(tick, VisualKind::Impact, i as u8, c + away * saw.radius, away, saw.radius);
+                self.damage_player(i, SAW_DAMAGE, NO_PLAYER, knock, 0, Dmg::Area);
+            }
+            for k in 0..self.props.len() {
+                let pr = self.props[k];
+                let mut probe = c;
+                if !pr.alive || crate::map::push_circle_out(&pr.rect, &mut probe, saw.radius).is_none() {
+                    continue;
+                }
+                if pr.dynamic {
+                    let away = dmath::normalize_or(pr.rect.center() - c, Vec2::Y);
+                    let p = &mut self.props[k];
+                    p.vel += away * (SAW_PROP_SHOVE * DT / pr.mass());
+                }
+                if tick.is_multiple_of(8) {
+                    self.visuals.push(
+                        tick,
+                        VisualKind::Impact,
+                        7,
+                        c + dmath::normalize_or(pr.rect.center() - c, Vec2::Y) * saw.radius,
+                        Vec2::Y,
+                        0.5,
+                    );
+                }
+                self.hurt_prop(k, SAW_PROP_DPS * DT, pr.last_by, 0);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ flags
 
     fn apply_flags(&mut self) {
@@ -1628,7 +1944,13 @@ impl World {
             let f = pool.flags[i];
             let m = pool.meta[i];
             let (owner, arch, depth) = (meta_owner(m), meta_arch(m), meta_depth(m));
-            let (pos, vel, dmg, r, id) = (pool.pos[i], pool.vel[i], pool.damage[i], pool.radius[i], pool.id[i]);
+            let (pos, vel, mut dmg, r, id) = (pool.pos[i], pool.vel[i], pool.damage[i], pool.radius[i], pool.id[i]);
+            let mut dead = f & flag::DEAD != 0;
+            if let Some(a) = self.archetypes.get(arch as usize)
+                && a.growth > 0.0
+            {
+                dmg *= a.growth_factor(pool.life[i]);
+            }
             if f & flag::BOUNCED != 0 {
                 self.stats.bounces += 1;
                 self.events.push(SimEvent {
@@ -1649,6 +1971,12 @@ impl World {
                     let pr = self.props[k];
                     let mut probe = pos;
                     if pr.alive && crate::map::push_circle_out(&pr.rect, &mut probe, r + 0.05).is_some() {
+                        if pr.dynamic {
+                            let shove = (BULLET_SHOVE * dmg.min(80.0) / pr.mass()).min(PROP_MAX_SHOVE);
+                            let p = &mut self.props[k];
+                            p.vel += dmath::normalize_or(vel, Vec2::X) * shove;
+                            p.last_by = owner;
+                        }
                         self.hurt_prop(k, dmg, owner, depth);
                         break;
                     }
@@ -1665,6 +1993,7 @@ impl World {
                         reflected = true;
                     } else if self.players[ti].guarding {
                         self.damage_player(ti, dmg, owner, knock, depth, Dmg::Direct);
+                        dead = true; // a held block stops piercing bullets too
                     } else {
                         self.damage_player(ti, dmg, owner, knock, depth, Dmg::Bullet { arch, source: id });
                         self.visuals.push(tick, VisualKind::Hit, owner, pos, dir, dmg);
@@ -1679,7 +2008,7 @@ impl World {
                     }
                 }
             }
-            if !reflected && f & flag::DEAD != 0 {
+            if !reflected && dead {
                 if f & (flag::FIZZLED | flag::EXPIRED) != 0 {
                     self.events.push(SimEvent {
                         kind: EventKind::Expire,
@@ -1723,6 +2052,7 @@ impl World {
         pool.anchor[i] = pool.pos[i];
         pool.damage[i] *= rd;
         pool.life[i] = pool.life[i].max(1.5);
+        pool.pierce[i] = crate::projectile::pierce::pack(crate::projectile::pierce::left(pool.pierce[i]), 0);
         let (pos, dmg, id) = (pool.pos[i], pool.damage[i], pool.id[i]);
         self.players[parrier].parry_success = true;
         self.stats.parries += 1;
@@ -2004,7 +2334,7 @@ impl World {
                 for (j, q) in self.players.iter().enumerate() {
                     if self.enemies(a, j) && q.alive && q.intangible <= 0.0 {
                         let d2 = q.pos.distance_squared(e.pos);
-                        if d2 < range * range && d2 < best.0 {
+                        if d2 < range * range && d2 < best.0 && q.visible_at(d2) {
                             best = (d2, j);
                         }
                     }
@@ -2085,6 +2415,29 @@ impl World {
                     self.visuals.push(tick, VisualKind::Status, owner, pos, Vec2::Y, 2.0);
                 }
             }
+            Action::FreezeArea { radius, seconds } => {
+                let r = soft_cap(radius, AOE_KNEE, AOE_MAX);
+                for j in 0..self.players.len() {
+                    let q = &self.players[j];
+                    let reach = r + q.hit_radius();
+                    if q.alive && self.enemies(a, j) && q.intangible <= 0.0 && q.pos.distance_squared(e.pos) < reach * reach {
+                        let q = &mut self.players[j];
+                        q.freeze_timer = q.freeze_timer.max(seconds.min(MAX_FREEZE));
+                        let pos = q.pos;
+                        self.visuals.push(tick, VisualKind::Status, owner, pos, Vec2::Y, 2.0);
+                    }
+                }
+                self.visuals.push(tick, VisualKind::Pulse, owner, e.pos, Vec2::X, r);
+            }
+            Action::Blink { distance } => self.blink(a, distance),
+            Action::Cloak { seconds } => {
+                let p = &mut self.players[a];
+                if p.alive {
+                    p.cloak = p.cloak.max(seconds.min(crate::cards::MAX_CLOAK));
+                    let pos = p.pos;
+                    self.visuals.push(tick, VisualKind::Status, owner, pos, Vec2::Y, 4.0);
+                }
+            }
             Action::ClearEnemyProjectiles => {
                 let (teams, mine) = (self.owner_teams(), self.team_of(owner));
                 let ally = move |o: u8| o == owner || teams[o as usize] == mine;
@@ -2110,7 +2463,7 @@ impl World {
                     let rel = self.players[t].pos - e.pos;
                     let along = rel.dot(dir);
                     let perp = (rel - dir * along).length();
-                    if along > 0.0 && perp < PLAYER_HIT_RADIUS + 0.35 {
+                    if along > 0.0 && perp < self.players[t].hit_radius() + 0.35 {
                         len = along;
                         self.damage_player(t, e.value * damage_frac, owner, dir * 6.0, d, Dmg::Unblockable);
                     }
@@ -2166,6 +2519,40 @@ impl World {
                 self.visuals.push_custom(tick, name, owner, e.pos, e.dir, magnitude);
             }
         }
+    }
+
+    /// Teleport player `i` up to `distance` m along their aim. Walks the line in
+    /// 0.1 m steps and stops at the last spot where the body fits, so it never ends
+    /// inside a wall or past one (no phasing), and never leaves the arena.
+    fn blink(&mut self, i: usize, distance: f32) {
+        let p = &self.players[i];
+        if !p.alive || p.freeze_timer > 0.0 {
+            return;
+        }
+        let dist = distance.min(crate::cards::MAX_BLINK);
+        let dir = dmath::normalize_or(p.aim, Vec2::X);
+        let from = p.pos;
+        let size = self.map.size;
+        let steps = ((dist / 0.1).ceil() as u32).max(1);
+        let mut to = from;
+        for k in 1..=steps {
+            let q = from + dir * (dist * k as f32 / steps as f32);
+            let out = q.x < PLAYER_HALF.x || q.y < PLAYER_HALF.y || q.x > size.x - PLAYER_HALF.x || q.y > size.y - PLAYER_HALF.y;
+            if out || self.map.aabb_hits(q, PLAYER_HALF) || self.prop_rects.iter().any(|r| r.overlaps_aabb(q, PLAYER_HALF)) {
+                break;
+            }
+            to = q;
+        }
+        if to == from {
+            return;
+        }
+        let tick = self.tick;
+        let p = &mut self.players[i];
+        p.pos = to;
+        p.prev = to;
+        p.grapple = None;
+        self.visuals.push(tick, VisualKind::Rewind, i as u8, from, to - from, 0.6);
+        self.visuals.push(tick, VisualKind::Rewind, i as u8, to, from - to, 1.0);
     }
 
     /// Disable the highest-rarity card (latest on ties) of the opponent with the
@@ -2309,6 +2696,12 @@ impl World {
             p.ability_charges += p.ability_max - had;
         }
         p.ability_charges = p.ability_charges.min(p.ability_max);
+        p.size = l.size;
+        if l.revives > p.revives {
+            p.revives_left += l.revives - p.revives;
+        }
+        p.revives = l.revives;
+        p.revives_left = p.revives_left.min(p.revives);
         self.archetypes[player_arch(i) as usize] = l.arch.clone();
         self.archetype_version = self.archetype_version.wrapping_add(1);
     }
@@ -2334,9 +2727,7 @@ impl World {
             let ids: Vec<String> = p.cards.iter().filter_map(|&c| self.cards.get(c).map(|c| c.id.clone())).collect();
             p.cards = ids.iter().filter_map(|id| pool.index_of(id)).collect();
         }
-        for d in &mut self.disabled {
-            *d = None;
-        }
+        self.disabled.fill(None);
         self.cards = pool;
         // Offers shown in a pick screen may point at old indices: restart that pick.
         if let RoundPhase::Picking(ps) = self.phase {
@@ -2799,6 +3190,8 @@ impl World {
             p.respawn(spawns[p.index as usize]);
         }
         self.props.clear();
+        self.saw_cd = [0; MAX_PLAYERS];
+        self.spawn_map_boxes();
         if self.law == Some(Law::VolatileMap) {
             self.spawn_props();
         }
@@ -2853,8 +3246,7 @@ impl World {
             if near_spawn || blocked {
                 continue;
             }
-            let hp = if barrel { BARREL_HP } else { CRATE_HP };
-            self.props.push(Prop { rect, hp, max_hp: hp, barrel, alive: true });
+            self.props.push(Prop::fixed(rect, barrel));
             placed += 1;
         }
     }
@@ -2905,6 +3297,11 @@ impl World {
             h.u32(p.score);
             h.u32(p.team as u32);
             h.f32s(&[p.respawn_timer, p.haste, p.haste_timer]);
+            // Card effects from SIM_VERSION 8, hashed only when in use (older matches keep their sums).
+            if p.size != 1.0 || p.cloak > 0.0 || p.pending_dmg > 0.0 || p.revives != 0 {
+                h.f32s(&[p.size, p.cloak, p.pending_dmg]);
+                h.u32(p.revives as u32 | (p.revives_left as u32) << 8 | (p.pending_by as u32) << 16);
+            }
             for &c in &p.cards {
                 h.u32(c as u32);
             }
@@ -2913,8 +3310,8 @@ impl World {
         self.hash_mode(&mut h);
         // The rules (constant per match, so this mostly guards the initial-state check).
         let rules = self.ruleset.encode();
-        for c in rules.chunks_exact(4) {
-            h.u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        for c in rules.as_chunks::<4>().0 {
+            h.u32(u32::from_le_bytes(*c));
         }
         // Menu state and statuses the fight checksum above doesn't otherwise see.
         match self.phase {
@@ -2971,6 +3368,21 @@ impl World {
         }
         for p in &self.props {
             h.f32s(&[p.rect.min.x, p.rect.min.y, p.hp]);
+            // Physics boxes only (Volatile Map props hash exactly as before).
+            if p.dynamic {
+                h.f32s(&[p.vel.x, p.vel.y]);
+                h.u32(p.last_by as u32 | (p.steel as u32) << 8);
+            }
+        }
+        if !self.map.saws.is_empty() {
+            h.u32(self.map.saws.len() as u32);
+            for s in &self.map.saws {
+                h.f32s(&[s.a.x, s.a.y, s.b.x, s.b.y, s.radius, s.phase]);
+                h.u32(s.period_ticks);
+            }
+            for c in self.saw_cd.as_chunks::<4>().0 {
+                h.u32(u32::from_le_bytes(*c));
+            }
         }
         let pp = &self.projectiles;
         h.u32(pp.len() as u32);
@@ -2979,6 +3391,10 @@ impl World {
             h.u32(pp.bounces[i] as u32 | (pp.merged[i] as u32) << 16);
             h.u32(pp.meta[i]);
             h.u32(pp.id[i]);
+            if pp.pierce[i] != 0 {
+                h.u32(pp.pierce[i] as u32);
+                h.f32(pp.radius[i]);
+            }
         }
         h.finish()
     }
@@ -3019,6 +3435,7 @@ pub struct Snapshot {
     fields: Vec<Field>,
     fuses: Vec<Fuse>,
     props: Vec<Prop>,
+    saw_cd: [u8; MAX_PLAYERS],
     threats: [u32; MAX_TARGETS],
     deferred: Vec<SimEvent>,
     projectiles: ProjectilePool,
@@ -3047,6 +3464,7 @@ impl Snapshot {
             fields: Vec::new(),
             fuses: Vec::new(),
             props: Vec::new(),
+            saw_cd: [0; MAX_PLAYERS],
             threats: [0; MAX_TARGETS],
             deferred: Vec::new(),
             projectiles: ProjectilePool::snapshot_target(),
@@ -3103,6 +3521,7 @@ impl World {
         snap.fields.clone_from(&self.fields);
         snap.fuses.clone_from(&self.fuses);
         snap.props.clone_from(&self.props);
+        snap.saw_cd = self.saw_cd;
         snap.threats = self.threats;
         snap.deferred.clone_from(&self.deferred);
         snap.projectiles.copy_state_from(&self.projectiles);
@@ -3135,6 +3554,7 @@ impl World {
         self.fields.clone_from(&snap.fields);
         self.fuses.clone_from(&snap.fuses);
         self.props.clone_from(&snap.props);
+        self.saw_cd = snap.saw_cd;
         self.rebuild_prop_rects();
         self.threats = snap.threats;
         self.deferred.clone_from(&snap.deferred);
@@ -3162,6 +3582,11 @@ impl World {
         for l in &self.loadouts {
             h.f32s(&[l.max_hp, l.arch.damage, l.arch.speed, l.arch.radius, l.gun.fire_interval, l.tuning.run_speed]);
             h.u32(l.triggers.len() as u32 | (l.mask as u32) << 16);
+            // SIM_VERSION 8 stats, only when used (so older loadouts digest as before).
+            if l.arch.pierce != 0 || l.arch.growth != 0.0 || l.size != 1.0 || l.regen != 0.0 || l.delayed != 0.0 || l.revives != 0 {
+                h.f32s(&[l.arch.growth, l.size, l.regen, l.delayed]);
+                h.u32(l.arch.pierce as u32 | (l.revives as u32) << 8);
+            }
         }
         h.finish()
     }

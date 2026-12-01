@@ -1,0 +1,9 @@
+# Classic Arsenal: genre-staple card effects (glass cannons, shotguns, lifesteal,
+# block payoffs, poison, stuns...) built only from data primitives. Names and
+# text are original working titles; rename freely. See MODDING.md.
+id = "classic_arsenal"
+name = "Classic Arsenal"
+version = "0.2.0"
+api = "^1.5"
+description = "70 genre-staple arena-shooter card effects under original working names. Pure data, no scripts."
+authors = ["Rounds4Optimize"]

@@ -24,7 +24,7 @@ mods/my_mod/
 cargo run --release                              # loads ./mods if it exists
 cargo run --release -- --mods path/to/mods --mods other/dir   # explicit roots (repeatable)
 cargo run --release -- --no-mods                 # vanilla
-cargo run --release -- --map twin                # pick a map by name prefix (Foundry or any mod map)
+cargo run --release -- --map twin                # pick a map by name or prefix (built-in or any mod map)
 cargo run --release -- --dev                     # hot reload: edit any mod file, it reloads within ~1 s
 cargo run --release -- --vfx-editor              # VFX previewer / tuner (see below)
 cargo run --release -- --cards0 neon_pack:plasma_rounds,neon_pack:supernova   # start with mod cards
@@ -100,8 +100,16 @@ icon and card kind. Ids **must** start with `my_mod:`. A mod can't replace or de
   refilled) and `Jump` (any jump).
 * **Built-in actions**: `Split`, `Ring`, `Explode`, `Zap`, `Heal`, `Slow`, `Burn`, `Bolt`, `Reload`, `ReduceCooldown`, `Fuse`, `Field`,
   `Freeze`, `ClearEnemyProjectiles`, `Laser`, `ChargeShot`, `AoeImmunity`, `Equalize`, `Recoil` (API 1.1), `Haste(amount, seconds)`
-  (API 1.4: +`amount` run speed, e.g. 0.5 = +50%, for `seconds`; the strongest active haste applies). See `core.ron` and the class files
-  for parameters.
+  (API 1.4: +`amount` run speed, e.g. 0.5 = +50%, for `seconds`; the strongest active haste applies), and (API 1.5)
+  `FreezeArea(radius, seconds)` (freeze every opponent near the event; radius soft-capped like explosions, at most 3 s),
+  `Blink(distance)` (teleport the holder up to `distance` m toward their aim, at most 14 m; stops short of walls, never phases through)
+  and `Cloak(seconds)` (invisible for up to 8 s: homing bullets, zaps and bots lose track beyond 3 m; firing ends it). `Freeze` works on
+  any trigger: on `Hit` it freezes the victim, on `Hurt` / `Parry` the attacker. See `core.ron` and the class files for parameters.
+* **Stats added in API 1.5**: `Pierce` (targets a bullet passes through, 0..8), `BulletGrowth` (fraction of base size and damage gained
+  per second of flight, up to 3x), `PlayerSize` (body scale 0.6..1.8: the hitbox and the look; the movement box stays the same so no
+  size gets stuck in a map), `Regen` (HP per second), `DelayedDamage` (fraction 0..0.9 of each hit taken over the next seconds instead
+  of at once; a held block or burn tick is never delayed) and `Revives` (extra lives per round, at most 3: you get back up with 40% HP
+  and 1.2 s of protection).
 * **`Vfx(name, magnitude)`**: purely cosmetic; plays a named effect from any loaded mod's `vfx/` at the event.
 * **`Script(name, param)`**: queued and delivered to that mod's WASM module (below). `param` is passed through untouched.
 * **`bullet_style`**: a shader from `shaders/` drawn for this player's bullets (the last card picked with a style wins).
@@ -135,6 +143,25 @@ so nobody starts stacked on someone else. When a match has more players than the
 
 Maps may also declare `zones: [(x, y), ...]` (at most 8): the objective spots for King of the Hill and mod modes, most central first.
 Without it the spots are derived from the platforms (the centre top of every platform at least 3 m wide, most central first).
+
+**Physics boxes and sawblades** (optional; the 24 built-in maps in [`assets/maps/`](assets/maps/) use the same format):
+
+```ron
+  crates:  [(10.0, 1.0, 1.0, 1.0)],          // wooden crates, (x, y, w, h): bottom-left corner + size
+  steel:   [(14.0, 1.0, 1.5, 1.5)],          // steel blocks: heavy, never break
+  barrels: [(18.0, 1.0)],                    // explosive barrels, bottom-centre (0.7 x 0.9 m)
+  saws: [
+    (at: (20.0, 1.2), to: (30.0, 1.2), radius: 1.0, secs: 5.0),   // glides a -> b -> a every 5 s
+    (at: (8.0, 12.0), to: (8.0, 18.0), secs: 3.0, phase: 0.5),     // half a cycle ahead (starts at `to`)
+    (at: (20.0, 2.0), radius: 2.0),                                // no `to`: stays put
+  ],
+```
+
+Boxes are placed at every round start: at most 16, each 0.5 to 4 m a side, inside the map, not inside a solid (resting on one is fine),
+not on a declared spawn and not overlapping another box. Stack them by giving each the top of the one below as its `y`. Saws: at most 8,
+radius 0.3 to 3 m (default 0.9), `secs` 1 to 60 for a full round trip (default 4) or 0 to keep it still, `phase` 0..1, and both ends
+inside the map (they may sit partly inside walls). Keep saws a few metres from spawns. Boxes share the prop budget with the Volatile Map
+law, which still adds its 8 props on top.
 
 ## VFX (`vfx/*.ron`)
 
@@ -391,10 +418,11 @@ on 1 and 4 threads, and it survives rollback re-simulation.
 
 ## API versioning
 
-* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.4.0`). 1.1 widened the world view to 16 players;
+* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.5.0`). 1.1 widened the world view to 16 players;
   1.2 added card `category`/`tags` and the `Recoil` action; 1.3 added game modes (`modes/*.ron`, directors, binary ABI 3); 1.4 added
-  card classes, the `Hurt` / `Reload` / `Jump` triggers (script event codes 10-12) and `Haste`. A mod with a mode file should ask for
-  `api = "^1.3"`, one using classes for `"^1.4"`.
+  card classes, the `Hurt` / `Reload` / `Jump` triggers (script event codes 10-12) and `Haste`; 1.5 added the `Pierce`, `BulletGrowth`,
+  `PlayerSize`, `Regen`, `DelayedDamage` and `Revives` stats and the `FreezeArea`, `Blink` and `Cloak` actions. A mod with a mode file
+  should ask for `api = "^1.3"`, one using classes for `"^1.4"`, one using the 1.5 stats or actions for `"^1.5"`.
 * Additive changes (new commands, new card actions, new optional fields) bump the minor version. Old mods keep working.
 * Record layout or export changes bump `ss_api_version`. If the host still serves the old layout to old modules (as for ABI 1 → 2, the
   16-player world view) it is a minor API bump; otherwise a major one.

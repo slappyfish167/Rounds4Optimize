@@ -634,6 +634,25 @@ pub fn default_effects() -> Vec<EffectDef> {
     v
 }
 
+/// Player (re)spawn pop: a ring of owner-colour blobs, sparks rising, a light
+/// and a small shockwave. Not a sim event (spawns are inferred render-side), so
+/// it lives outside the per-`VisualKind` table.
+pub fn spawn_effect() -> EffectDef {
+    EffectDef {
+        emits: vec![
+            e(em::BLOCK_BLOB, 14.0, 0.0, DirMode::Sides),
+            e(em::BLOCK_SPARK, 12.0, 0.0, DirMode::Up),
+            e(em::DUST, 5.0, 0.0, DirMode::Sides),
+        ],
+        light: Some(LightDef { radius: 4.5, intensity: 1.4, life: 0.35, per_mag: 0.0, white: 0.6 }),
+        shock: Some(ShockDef { radius: 3.0, strength: 0.25, life: 0.4, per_mag: 0.0, min_mag: 0.0 }),
+        trauma: 0.08,
+        trauma_cap: 0.2,
+        priority: Priority::High,
+        ..EffectDef::empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -545,6 +545,8 @@ struct PlayerIn {
     @location(2) c: vec4<f32>,
     // hp fraction, shield, blink, block cooldown fraction
     @location(3) d: vec4<f32>,
+    // spawn scale, spawn glow, recent-damage hp fraction, unused
+    @location(4) e: vec4<f32>,
 };
 
 struct PlayerOut {
@@ -554,6 +556,7 @@ struct PlayerOut {
     @location(2) b: vec4<f32>,
     @location(3) c: vec4<f32>,
     @location(4) d: vec4<f32>,
+    @location(5) e: vec4<f32>,
 };
 
 const PLAYER_QUAD: f32 = 1.7;
@@ -563,11 +566,14 @@ fn vs_player(@builtin(vertex_index) vi: u32, inst: PlayerIn) -> PlayerOut {
     let q = quad_corner(vi);
     var o: PlayerOut;
     o.local = q * PLAYER_QUAD;
-    o.clip = world_to_clip(inst.a.xy + o.local);
+    // Spawn pop: the whole sprite scales about the body centre (local stays
+    // unscaled, so the shading is identical, just smaller/larger).
+    o.clip = world_to_clip(inst.a.xy + o.local * max(inst.e.x, 0.001));
     o.a = inst.a;
     o.b = inst.b;
     o.c = inst.c;
     o.d = inst.d;
+    o.e = inst.e;
     return o;
 }
 
@@ -598,7 +604,9 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     let lean = i.b.z;
     let recoil = i.b.w;
     let color = i.c.rgb;
-    let flash = i.c.w;
+    // c.w < 0: cloaked, |c.w| = visibility; otherwise the hit flash.
+    let flash = max(i.c.w, 0.0);
+    let vis = select(1.0, -i.c.w, i.c.w < 0.0);
     let hp = i.d.x;
     let shield = i.d.y;
     let blink = i.d.z;
@@ -741,10 +749,20 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     if (bar_a > 0.0) {
         let inner = cov(d_bar, aa);
         let filled = select(0.0, 1.0, bp2.x < (hp * 2.0 - 1.0) * bar_half.x);
-        let bar_col = mix(ink, mix(color * 0.35, color * 1.3, filled), inner);
+        // Recent damage: a bright chip between the new HP and where it was.
+        let lag = select(0.0, 1.0, bp2.x < (max(i.e.z, hp) * 2.0 - 1.0) * bar_half.x) * (1.0 - filled);
+        var fill_col = mix(color * 0.35, color * 1.3, filled);
+        fill_col = mix(fill_col, vec3<f32>(1.0, 0.95, 0.85), lag);
+        let bar_col = mix(ink, fill_col, inner);
         col = over(col, bar_col, bar_a * 0.95);
     }
-    return col;
+    // Spawn glow: the blob arrives white-hot and cools to its own colour.
+    let glow = i.e.y;
+    if (glow > 0.0 && col.a > 0.0) {
+        col = vec4<f32>(mix(col.rgb, mix(color, vec3<f32>(1.0), 0.6) * col.a * 1.6, glow), col.a);
+    }
+    // Premultiplied: scaling everything fades the whole player.
+    return col * vis;
 }
 
 // Drawn into HDR: contributes the rim/shield glow to bloom.

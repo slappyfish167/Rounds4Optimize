@@ -35,7 +35,11 @@ use crate::wire::{Kind, Reader, Writer};
 ///    and checksum, `Ruleset::mod_mode`, the Survival horde slots). Classic / Teams are unchanged.
 /// 7: card classes (class cards in the pool, class gating and offer weights, the filter's class
 ///    groups in the Welcome packet), the `Hurt` / `Reload` / `Jump` triggers and `Haste`.
-pub const SIM_VERSION: u32 = 7;
+/// 8: smarter bots with difficulty levels (the Survival horde is a sim-side bot and follows the
+///    HORDE SKILL rule), piercing and growing bullets (a `pierce` projectile column), body size,
+///    regeneration, delayed damage, revives, `FreezeArea`, `Blink` and `Cloak` (cloaked players are
+///    hidden from homing, zaps and bots). Card effects are hashed only when in use.
+pub const SIM_VERSION: u32 = 8;
 
 /// How an online match's packets travel. Each route has its own player cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
