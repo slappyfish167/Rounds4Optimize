@@ -3240,8 +3240,8 @@ impl World {
                 h.f32s(&[s.a.x, s.a.y, s.b.x, s.b.y, s.radius, s.phase]);
                 h.u32(s.period_ticks);
             }
-            for c in self.saw_cd.chunks_exact(4) {
-                h.u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            for c in self.saw_cd.as_chunks::<4>().0 {
+                h.u32(u32::from_le_bytes(*c));
             }
         }
         let pp = &self.projectiles;
