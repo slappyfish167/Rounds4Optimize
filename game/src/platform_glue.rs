@@ -19,6 +19,8 @@ pub enum Request {
         transport: Box<dyn ss_net::Transport>,
         me: u8,
         setup: Setup,
+        /// Cosmetic look blobs by player index (empty = none).
+        looks: Vec<Vec<u8>>,
     },
     /// Workshop items needed by the host finished downloading: reload mods, then [`Glue::rejoin`].
     ReloadMods {
@@ -42,6 +44,8 @@ pub struct Glue {
     last_store: Instant,
     actions: Vec<Action>,
     unlocked_now: Vec<&'static str>,
+    /// Our character look, published to lobbies we host or join.
+    look: Vec<u8>,
 }
 
 impl Glue {
@@ -60,6 +64,7 @@ impl Glue {
             last_store: Instant::now(),
             actions: Vec::with_capacity(32),
             unlocked_now: Vec::new(),
+            look: Vec::new(),
         }
     }
 
@@ -69,6 +74,11 @@ impl Glue {
         let mut t = Tracker::new(me, online, builtin_cards, &|n| p.stat(n), &|n| p.achieved(n));
         t.rebase(world, me, online);
         self.tracker = Some(t);
+    }
+
+    /// The look (character creator wire blob) to show other players in lobbies.
+    pub fn set_look(&mut self, look: Vec<u8>) {
+        self.look = look;
     }
 
     pub fn overlay_active(&self) -> bool {
@@ -82,7 +92,7 @@ impl Glue {
             return Err("hosting a Steam lobby needs the Steam client running (and a `--features steam` build)".into());
         }
         self.p.create_lobby(setup.players);
-        self.flow = Some(LobbyFlow::host(setup, mod_hash, workshop));
+        self.flow = Some(LobbyFlow::host(setup, mod_hash, workshop).with_look(&self.look));
         self.invited = false;
         Ok(())
     }
@@ -90,7 +100,7 @@ impl Glue {
     pub fn join(&mut self, lobby: u64, mod_hash: u64) {
         self.p.leave_lobby();
         self.p.join_lobby(lobby);
-        self.flow = Some(LobbyFlow::client(mod_hash));
+        self.flow = Some(LobbyFlow::client(mod_hash).with_look(&self.look));
     }
 
     /// Leave / cancel any Steam lobby (back to the menu).
@@ -205,11 +215,12 @@ impl Glue {
                 out.push(Request::Check(setup));
             }
             FlowStatus::Started { roster, me, setup } => {
+                let looks = LobbyFlow::looks(&*lobby, &roster);
                 self.flow = None;
                 self.lobby_line = None;
                 self.rules_lines.clear();
                 match self.p.transport(&roster) {
-                    Some(transport) => out.push(Request::Start { transport, me, setup }),
+                    Some(transport) => out.push(Request::Start { transport, me, setup, looks }),
                     None => out.push(Request::Toast("NO NETWORK TRANSPORT".into())),
                 }
             }

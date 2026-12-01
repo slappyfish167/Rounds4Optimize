@@ -62,6 +62,44 @@ fn mismatched_mods_are_refused() {
 }
 
 #[test]
+fn looks_travel_with_join_and_start() {
+    let (mut s, hash) = setup();
+    s.players = 3;
+    s.initial_checksum = world(&s).checksum();
+    let mut host = Host::new("127.0.0.1:0", s.clone(), hash).unwrap();
+    host.set_look(vec![1, 0]);
+    let addr = host.local_addr().to_string();
+    let mut a = Client::connect(&addr, hash).unwrap();
+    a.set_look(vec![1, 2, 3, 4]);
+    // `b` sends nothing (like an older build); oversized blobs are dropped, not refused.
+    let mut b = Client::connect(&addr, hash).unwrap();
+    b.set_look(vec![7; 400]);
+    let mut idx = [0u8; 2];
+    wait("both ready", || {
+        let hs = host.poll();
+        let mut ready = 0;
+        for (k, c) in [&mut a, &mut b].into_iter().enumerate() {
+            match c.poll() {
+                ClientStatus::Welcomed(i, st) => {
+                    idx[k] = i;
+                    c.confirm(st.initial_checksum).unwrap();
+                }
+                ClientStatus::Ready => ready += 1,
+                ClientStatus::Rejected(w) => panic!("refused: {w}"),
+                _ => {}
+            }
+        }
+        (hs == HostStatus::Ready && ready == 2).then_some(())
+    });
+    let mut want = vec![Vec::new(); 3];
+    want[0] = vec![1, 0];
+    want[idx[0] as usize] = vec![1, 2, 3, 4];
+    assert_eq!(host.looks(), want);
+    assert_eq!(a.looks(), want);
+    assert_eq!(b.looks(), want);
+}
+
+#[test]
 fn udp_lobbies_allow_two_to_eight_players() {
     let (mut s, hash) = setup();
     for players in [1u8, 9, 16] {
