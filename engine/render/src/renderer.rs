@@ -484,31 +484,8 @@ impl Renderer {
         });
 
         // Static map geometry.
-        let rects: Vec<[f32; 4]> = world.map.rects.iter().map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]).collect();
-        let rect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("rects"),
-            contents: bytemuck::cast_slice(&rects),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let cap = world.projectiles.capacity();
-        let col = |label: &str, stride: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: stride * cap as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let cols = ColumnBuffers {
-            pos: col("p.pos", 8),
-            prev: col("p.prev", 8),
-            vel: col("p.vel", 8),
-            anchor: col("p.anchor", 8),
-            radius: col("p.radius", 4),
-            meta: col("p.meta", 4),
-            capacity: cap,
-        };
+        let (rects, rect_buf) = Self::map_geometry(device, world);
+        let cols = Self::column_buffers(device, world.projectiles.capacity());
         let player_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("players"),
             size: PLAYER_STRIDE * MAX_PLAYERS as u64,
@@ -531,27 +508,7 @@ impl Renderer {
         });
 
         // VFX: particle pool, decals, lights, distortion.
-        let mut vfx = Vfx::new(quality);
-        let owner_rgb: Vec<[f32; 3]> = Style::owners()
-            .iter()
-            .map(|c| {
-                let l = hex(*c);
-                [l[0], l[1], l[2]]
-            })
-            .collect();
-        vfx.set_owner_colors(&owner_rgb);
-        vfx.set_arena(world.map.size);
-        let vfx_gpu = VfxGpu::new(
-            device,
-            queue,
-            HDR_FORMAT,
-            world.map.size,
-            &rects,
-            width,
-            height,
-            vfx.params.particle_capacity,
-            &vfx.emitter_table(),
-        );
+        let (vfx, vfx_gpu) = Self::new_vfx(device, queue, world, &rects, width, height, quality);
         let bloom_levels = vfx.params.bloom_levels.min(BLOOM_MIPS);
         let bloom_div = vfx.params.bloom_div;
         let targets =
@@ -609,6 +566,113 @@ impl Renderer {
             last_ending: false,
             last_players: 0,
         }
+    }
+
+    fn map_geometry(device: &wgpu::Device, world: &World) -> (Vec<[f32; 4]>, wgpu::Buffer) {
+        let rects: Vec<[f32; 4]> = world.map.rects.iter().map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]).collect();
+        let rect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rects"),
+            contents: bytemuck::cast_slice(&rects),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        (rects, rect_buf)
+    }
+
+    fn column_buffers(device: &wgpu::Device, cap: usize) -> ColumnBuffers {
+        let col = |label: &str, stride: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: stride * cap as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        ColumnBuffers {
+            pos: col("p.pos", 8),
+            prev: col("p.prev", 8),
+            vel: col("p.vel", 8),
+            anchor: col("p.anchor", 8),
+            radius: col("p.radius", 4),
+            meta: col("p.meta", 4),
+            capacity: cap,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_vfx(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &World,
+        rects: &[[f32; 4]],
+        width: u32,
+        height: u32,
+        quality: Quality,
+    ) -> (Vfx, VfxGpu) {
+        let mut vfx = Vfx::new(quality);
+        let owner_rgb: Vec<[f32; 3]> = Style::owners()
+            .iter()
+            .map(|c| {
+                let l = hex(*c);
+                [l[0], l[1], l[2]]
+            })
+            .collect();
+        vfx.set_owner_colors(&owner_rgb);
+        vfx.set_arena(world.map.size);
+        let vfx_gpu = VfxGpu::new(
+            device,
+            queue,
+            HDR_FORMAT,
+            world.map.size,
+            rects,
+            width,
+            height,
+            vfx.params.particle_capacity,
+            &vfx.emitter_table(),
+        );
+        (vfx, vfx_gpu)
+    }
+
+    /// Point this renderer at a new world (new match or map) without recompiling
+    /// shaders: leaves it in the state [`Renderer::new_with_quality`] would build for
+    /// `world`, except that the compiled pipelines, mod bullet styles, theme and GPU
+    /// timer are kept. Rebuilding the whole renderer compiled every pipeline again,
+    /// which was most of the hitch between matches.
+    ///
+    /// Map geometry, projectile column buffers, the VFX state and particle pool,
+    /// and the render targets are rebuilt; mod VFX definitions must be loaded again
+    /// ([`Renderer::load_vfx`]), exactly as after `new_with_quality`.
+    pub fn reset_for_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &World,
+        width: u32,
+        height: u32,
+        quality: Quality,
+    ) {
+        let (rects, rect_buf) = Self::map_geometry(device, world);
+        self.rect_buf = rect_buf;
+        self.rect_count = rects.len() as u32;
+        if world.projectiles.capacity() != self.cols.capacity {
+            self.cols = Self::column_buffers(device, world.projectiles.capacity());
+        }
+        let (vfx, vfx_gpu) = Self::new_vfx(device, queue, world, &rects, width, height, quality);
+        self.bloom_levels = vfx.params.bloom_levels.min(BLOOM_MIPS);
+        self.vfx = vfx;
+        self.vfx_gpu = vfx_gpu;
+        // Also clears `have_frame` and takes `bloom_div` from the new VFX params.
+        self.rebuild_targets(device, width, height);
+        self.post = PostSettings::default();
+        self.flash_scale = 1.0;
+        self.stats = RenderStats::default();
+        self.trail_scale = 1.0;
+        self.uploaded_tick = None;
+        self.last_round = world.round;
+        self.last_ending = false;
+        self.last_players = 0;
+        self.text.clear();
+        self.extras.ui.clear();
+        self.refresh_palette(queue, world);
     }
 
     /// Compile validated mod bullet styles into the projectile shader. Returns

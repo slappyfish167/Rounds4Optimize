@@ -15,4 +15,5 @@ ss_mod_api.workspace = true
 naga = { version = "30", features = ["wgsl-in"] }
 
 [dev-dependencies]
+pollster.workspace = true
 naga = { version = "30", features = ["wgsl-in"] }

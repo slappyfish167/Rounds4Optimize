@@ -797,25 +797,16 @@ impl Game {
         self.perf.toast(format!("ONLINE MATCH: YOU ARE PLAYER {}", me + 1));
     }
 
-    /// The renderer holds map geometry and arena-sized VFX state: rebuild it for a new world.
+    /// The renderer holds map geometry and arena-sized VFX state: reset it for a new world.
+    /// Pipelines (and compiled mod bullet styles) are kept, so a new match doesn't
+    /// recompile every shader.
     fn rebuild_renderer(&mut self) {
         let size = self.window.inner_size();
-        let theme = self.renderer.theme;
         let quality = self.renderer.vfx.quality;
-        let mut r = Renderer::new_with_quality(
-            &self.gpu.device,
-            &self.gpu.queue,
-            self.surface.config.format,
-            size.width.max(1),
-            size.height.max(1),
-            &self.world,
-            quality,
-        );
-        r.set_theme(&self.gpu.queue, &self.world, theme);
-        self.mods.apply_renderer(&mut r, &self.gpu.device, &self.gpu.queue, &self.world);
-        r.timer = self.renderer.timer.take();
+        let r = &mut self.renderer;
+        r.reset_for_world(&self.gpu.device, &self.gpu.queue, &self.world, size.width.max(1), size.height.max(1), quality);
+        self.mods.apply_vfx(r, &self.gpu.queue);
         r.vfx.set_soak(self.args.particles);
-        self.renderer = r;
         self.apply_comfort();
         if self.args.reduced {
             self.renderer.vfx.set_reduced(true);

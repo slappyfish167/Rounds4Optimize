@@ -2678,6 +2678,7 @@ dependencies = [
  "font8x8",
  "glam",
  "naga",
+ "pollster",
  "ss_core",
  "ss_mod_api",
  "ss_sim",
