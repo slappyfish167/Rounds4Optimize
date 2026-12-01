@@ -1,6 +1,6 @@
 # Classic Arsenal
 
-50 genre-staple arena-shooter card effects (glass cannon, shotgun spread, lifesteal, poison, stuns,
+70 genre-staple arena-shooter card effects (glass cannon, shotgun spread, lifesteal, poison, stuns,
 block payoffs and so on), built only from the engine's data primitives. The names and flavour text are
 original working titles: rename them in `cards/arsenal.ron` whenever you like (keep the `id`s stable so
 saved loadouts and `--cards0` flags keep working).
@@ -11,8 +11,8 @@ Loads automatically from `./mods`. Try a few:
 cargo run --release -- --cards0 classic_arsenal:paper_tiger,classic_arsenal:detonator_tips
 ```
 
-Not possible yet without new sim primitives: piercing bullets, player size changes, delayed damage,
-regeneration, teleport on block, invisibility, bullets that grow in flight, and revive-once effects.
+The last 20 cards use the mod API 1.5 primitives (sim version 8): `Pierce`, `BulletGrowth`, `PlayerSize`, `Regen`,
+`DelayedDamage` and `Revives` stats, and the `FreezeArea`, `Blink` and `Cloak` actions. See `MODDING.md`.
 
 | Card | Category | Effect |
 |---|---|---|
@@ -66,3 +66,23 @@ regeneration, teleport on block, invisibility, bullets that grow in flight, and 
 | Bloodrush | Mobility | On Hit: Haste(amount: 0.35, seconds: 2.0) |
 | Afterkick | Mobility | On Fire: Recoil(speed: 6.0) |
 | Pogo | Mobility | Add(AirJumps, 1.0), Mul(JumpPower, 1.15) |
+| Needle Rounds | Projectile | Add(Pierce, 1.0), Mul(BulletSize, 0.8), Mul(BulletSpeed, 1.2) |
+| Skewer | Projectile | Add(Pierce, 3.0), Mul(Damage, 0.85), Mul(FireRate, 0.85) |
+| Snowballing | Projectile | Add(BulletGrowth, 0.8), Mul(BulletSpeed, 0.8), Mul(Lifetime, 1.3) |
+| Late Bloomer | Offense | Add(BulletGrowth, 0.5), Mul(Damage, 0.8) |
+| Tiny Target | Mobility | Mul(PlayerSize, 0.7), Mul(MaxHp, 0.85), Mul(RunSpeed, 1.1) |
+| Big Boned | Defense | Mul(PlayerSize, 1.4), Mul(MaxHp, 1.6), Mul(RunSpeed, 0.92) |
+| Shock Absorber | Defense | Add(DelayedDamage, 0.5) |
+| Payment Plan | Defense | Add(DelayedDamage, 0.7), Mul(MaxHp, 0.9); On Hit: Heal(fraction: 0.15) |
+| Mending Moss | Defense | Add(Regen, 3.0) |
+| Overclocked Heart | Defense | Add(Regen, 7.0), Mul(MaxHp, 0.85) |
+| Hop Out | Mobility | On Block: Blink(distance: 5.0) |
+| Fold Space | Mobility | Mul(BlockCooldown, 0.85); On Guard: Blink(distance: 8.0) |
+| Slip Away | Mobility | On Parry: Blink(distance: 4.0), Cloak(seconds: 1.0) |
+| Now You Don't | Utility | On Block: Cloak(seconds: 2.0) |
+| Ghost Reload | Utility | On Reload: Cloak(seconds: 1.5) |
+| Vanishing Act | Mobility | On Kill: Cloak(seconds: 3.0), Haste(amount: 0.4, seconds: 3.0) |
+| Rime Burst | Defense | On Block: FreezeArea(radius: 3.0, seconds: 0.7) |
+| Permafrost Shell | Defense | Mul(MaxHp, 1.1); On Hurt: FreezeArea(radius: 2.5, seconds: 0.5) |
+| Spare Heart | Defense | Add(Revives, 1.0), Mul(MaxHp, 0.8) |
+| Encore | Offense | Add(Revives, 1.0), Mul(MaxHp, 0.7), Mul(Damage, 1.1) |

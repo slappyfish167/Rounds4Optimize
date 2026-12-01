@@ -61,9 +61,10 @@ pub const MIN_ABI_VERSION: i32 = 1;
 /// world view to 16 players (binary ABI 2); 1.2 added card `category`/`tags` and the
 /// `Recoil` action; 1.3 added mod modes (`modes/*.ron`, binary ABI 3 directors); 1.4 added
 /// card classes (`class`, `class_entry`, `requires`, `unique`), the `Hurt` / `Reload` / `Jump`
-/// triggers and the `Haste` action.
+/// triggers and the `Haste` action; 1.5 added the `Pierce`, `BulletGrowth`, `PlayerSize`, `Regen`,
+/// `DelayedDamage` and `Revives` stats and the `FreezeArea`, `Blink` and `Cloak` actions.
 /// 1.0 modules keep working unchanged.
-pub const API_SEMVER: &str = "1.4.0";
+pub const API_SEMVER: &str = "1.5.0";
 /// I/O buffer size.
 pub const IO_BYTES: usize = 64 * 1024;
 /// Where the guest writes commands.

@@ -1011,13 +1011,16 @@ impl Renderer {
             }
             let a = &vis.players[pl.index as usize % MAX_PLAYERS];
             let pos = pl.prev.lerp(pl.pos, alpha);
-            let sc = a.scale();
+            let sc = a.scale() * pl.size;
             let col = hex(Style::owner(pl.index as usize));
             let block_cd = (pl.block_cooldown / pl.tuning.block_cooldown.max(0.01)).clamp(0.0, 1.0);
+            // Cloaked: a negative `c.w` is the visibility (a faint shimmer that fades back
+            // in over the last 0.3 s); the shader drops the hit flash meanwhile.
+            let flash = if pl.cloak > 0.0 { -(0.1 + 0.9 * (1.0 - pl.cloak / 0.3).clamp(0.0, 1.0)) } else { a.hit_flash * self.flash_scale };
             players[np] = PlayerInst {
                 a: [pos.x, pos.y, sc.x, sc.y],
                 b: [pl.aim.x, pl.aim.y, a.lean, a.recoil],
-                c: [col[0], col[1], col[2], a.hit_flash * self.flash_scale],
+                c: [col[0], col[1], col[2], flash],
                 d: [(pl.hp / pl.max_hp).clamp(0.0, 1.0), a.shield, a.blink, block_cd],
             };
             np += 1;

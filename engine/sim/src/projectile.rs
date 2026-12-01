@@ -70,6 +70,38 @@ pub struct ProjectileArchetype {
     pub glow: f32,
     /// Mod bullet-shader style (`name_hash("modid:style")`, 0 = built-in look).
     pub style: u32,
+    /// Targets a bullet passes through before it stops.
+    pub pierce: u8,
+    /// Fraction of base size and damage gained per second of flight (0 = none).
+    pub growth: f32,
+}
+
+/// Largest size/damage factor [`ProjectileArchetype::growth`] can reach.
+pub const GROWTH_MAX: f32 = 3.0;
+
+impl ProjectileArchetype {
+    /// Size/damage factor of a growing bullet with `life` seconds left (1 when not growing).
+    #[inline]
+    pub fn growth_factor(&self, life: f32) -> f32 {
+        if self.growth <= 0.0 { 1.0 } else { (1.0 + self.growth * (self.lifetime - life).max(0.0)).min(GROWTH_MAX) }
+    }
+}
+
+/// Column `pierce`: low byte = pierces left, high byte = 1 + the target last pierced
+/// (0 = none), so a bullet doesn't hit the body it is still passing through again.
+pub mod pierce {
+    #[inline]
+    pub const fn left(v: u16) -> u8 {
+        v as u8
+    }
+    #[inline]
+    pub const fn last(v: u16) -> u8 {
+        (v >> 8) as u8
+    }
+    #[inline]
+    pub const fn pack(left: u8, last: u8) -> u16 {
+        left as u16 | (last as u16) << 8
+    }
 }
 
 impl ProjectileArchetype {
@@ -90,6 +122,8 @@ impl ProjectileArchetype {
             trail: 0.06,
             glow: 1.0,
             style: 0,
+            pierce: 0,
+            growth: 0.0,
         }
     }
 
@@ -111,6 +145,8 @@ impl ProjectileArchetype {
             trail: 0.05,
             glow: 0.8,
             style: 0,
+            pierce: 0,
+            growth: 0.0,
         }
     }
 
@@ -132,6 +168,8 @@ impl ProjectileArchetype {
             trail: 0.04,
             glow: 0.9,
             style: 0,
+            pierce: 0,
+            growth: 0.0,
         }
     }
 }
@@ -165,6 +203,8 @@ pub struct Target {
     /// False for dead or intangible (dashing) targets.
     pub alive: bool,
     pub radius: f32,
+    /// Invisible (cloaked): still hittable, but homing bullets don't steer at it.
+    pub hidden: bool,
 }
 
 /// Effect fields that act on bullets inside them (owner's own bullets are unaffected).
@@ -247,6 +287,8 @@ pub struct ProjectilePool {
     pub bounces: Vec<u16>,
     pub merged: Vec<u16>,
     pub flags: Vec<u16>,
+    /// See [`pierce`].
+    pub pierce: Vec<u16>,
     // cold
     pub meta: Vec<u32>,
     pub id: Vec<u32>,
@@ -268,6 +310,7 @@ macro_rules! for_each_column {
         $self.bounces.$m($($arg),*);
         $self.merged.$m($($arg),*);
         $self.flags.$m($($arg),*);
+        $self.pierce.$m($($arg),*);
         $self.meta.$m($($arg),*);
         $self.id.$m($($arg),*);
     }};
@@ -288,6 +331,7 @@ impl ProjectilePool {
             bounces: Vec::with_capacity(cap),
             merged: Vec::with_capacity(cap),
             flags: Vec::with_capacity(cap),
+            pierce: Vec::with_capacity(cap),
             meta: Vec::with_capacity(cap),
             id: Vec::with_capacity(cap),
             chunk_threats: Vec::with_capacity(cap / CHUNK + 2),
@@ -332,6 +376,7 @@ impl ProjectilePool {
         self.bounces.push(a.bounces);
         self.merged.push(1);
         self.flags.push(0);
+        self.pierce.push(a.pierce as u16);
         self.meta.push(pack_meta(arch, owner, depth));
         self.id.push(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -362,6 +407,7 @@ impl ProjectilePool {
         self.bounces.extend_from_slice(&o.bounces);
         self.merged.extend_from_slice(&o.merged);
         self.flags.extend_from_slice(&o.flags);
+        self.pierce.extend_from_slice(&o.pierce);
         self.meta.extend_from_slice(&o.meta);
         self.id.extend_from_slice(&o.id);
     }
@@ -409,6 +455,7 @@ impl ProjectilePool {
                 self.bounces[i] = self.bounces[src];
                 self.merged[i] = self.merged[src];
                 self.flags[i] = self.flags[src];
+                self.pierce[i] = self.pierce[src];
                 self.meta[i] = self.meta[src];
                 self.id[i] = self.id[src];
             }
@@ -442,7 +489,7 @@ impl ProjectilePool {
                     continue;
                 }
                 let enemy = t.team != w.owner_team[o];
-                if enemy {
+                if enemy && !t.hidden {
                     enemy_idx[o][enemy_n[o] as usize] = ti as u8;
                     enemy_n[o] += 1;
                 }
@@ -483,7 +530,8 @@ impl ProjectilePool {
                     &mut self.life[r.clone()],
                     &mut self.bounces[r.clone()],
                     &mut self.flags[r.clone()],
-                    &self.radius[r.clone()],
+                    &mut self.radius[r.clone()],
+                    &mut self.pierce[r.clone()],
                     &self.meta[r],
                 );
             }
@@ -496,13 +544,14 @@ impl ProjectilePool {
                 .zip(self.life.par_chunks_mut(CHUNK))
                 .zip(self.bounces.par_chunks_mut(CHUNK))
                 .zip(self.flags.par_chunks_mut(CHUNK))
-                .zip(self.radius.par_chunks(CHUNK))
+                .zip(self.radius.par_chunks_mut(CHUNK))
+                .zip(self.pierce.par_chunks_mut(CHUNK))
                 .zip(self.meta.par_chunks(CHUNK))
                 .zip(self.chunk_threats.par_iter_mut())
                 .enumerate()
-                .for_each(|(c, (((((((((p, pr), v), a), l), b), f), r), m), th))| {
+                .for_each(|(c, ((((((((((p, pr), v), a), l), b), f), r), pc), m), th))| {
                     ss_core::zone!("sim: integrate chunk");
-                    *th = step_slice(&ctx, c * CHUNK, p, pr, v, a, l, b, f, r, m);
+                    *th = step_slice(&ctx, c * CHUNK, p, pr, v, a, l, b, f, r, pc, m);
                 });
         }
         // Fixed-order reduction of integer counts.
@@ -544,13 +593,23 @@ fn step_slice(
     life: &mut [f32],
     bounces: &mut [u16],
     flags: &mut [u16],
-    radius: &[f32],
+    radius: &mut [f32],
+    pierce: &mut [u16],
     meta: &[u32],
 ) -> [u32; MAX_TARGETS] {
     // Equal-length reslices let LLVM drop the per-element bounds checks below.
     let n = pos.len();
-    let (prev, vel, anchor, life, bounces, flags, radius, meta) =
-        (&mut prev[..n], &mut vel[..n], &mut anchor[..n], &mut life[..n], &mut bounces[..n], &mut flags[..n], &radius[..n], &meta[..n]);
+    let (prev, vel, anchor, life, bounces, flags, radius, pierce, meta) = (
+        &mut prev[..n],
+        &mut vel[..n],
+        &mut anchor[..n],
+        &mut life[..n],
+        &mut bounces[..n],
+        &mut flags[..n],
+        &mut radius[..n],
+        &mut pierce[..n],
+        &meta[..n],
+    );
     let dt = DT;
     let sub_limit2 = MAX_SUBSTEP_TRAVEL * MAX_SUBSTEP_TRAVEL;
     let mut threats = [0u32; MAX_TARGETS];
@@ -560,7 +619,7 @@ fn step_slice(
         let mut p = pos[i];
         prev[i] = p;
         let mut v = vel[i];
-        let r = radius[i];
+        let mut r = radius[i];
         let mut f = 0u16;
 
         let l = life[i] - dt;
@@ -568,6 +627,14 @@ fn step_slice(
         if l <= 0.0 {
             flags[i] = flag::DEAD | flag::EXPIRED;
             continue;
+        }
+        if a.growth > 0.0 {
+            // Grow by the factor gained this tick (keeps charge-shot / merge sizes).
+            let (g0, g1) = (a.growth_factor(l + dt), a.growth_factor(l));
+            if g1 > g0 {
+                r = (r * (g1 / g0)).min(crate::cards::SIZE_MAX);
+                radius[i] = r;
+            }
         }
 
         // Forces.
@@ -673,6 +740,7 @@ fn step_slice(
         // Target hits and threat counting, fused here so no spatial structure is needed.
         // First matching target (ascending index: players before deployables) consumes it.
         if f & flag::DEAD == 0 {
+            let pc = pierce[i];
             for &tiu in hittable {
                 let ti = tiu as usize;
                 let t = &ctx.targets[ti];
@@ -680,6 +748,17 @@ fn step_slice(
                 let d2 = d.x * d.x + d.y * d.y;
                 let rr = t.radius + r;
                 if d2 < rr * rr {
+                    if pc != 0 {
+                        // Piercing: still inside the body it last went through? Not a new hit.
+                        if pierce::last(pc) == tiu + 1 {
+                            continue;
+                        }
+                        if pierce::left(pc) > 0 {
+                            pierce[i] = pierce::pack(pierce::left(pc) - 1, tiu + 1);
+                            f |= flag::hit(ti);
+                            break;
+                        }
+                    }
                     f |= flag::DEAD | flag::hit(ti);
                     break;
                 } else if d2 < THREAT_RADIUS * THREAT_RADIUS && d.x * v.x + d.y * v.y < 0.0 {
@@ -847,7 +926,7 @@ mod tests {
         pool.spawn(&a, 0, 1, 0, Vec2::new(18.0, 12.0), Vec2::new(40.0, 0.0));
         // target 5 = a deployable owned by player 0
         let mut targets = [Target::default(); 6];
-        targets[5] = Target { pos: Vec2::new(18.4, 12.0), owner: 0, team: 0, alive: true, radius: 0.4 };
+        targets[5] = Target { pos: Vec2::new(18.4, 12.0), owner: 0, team: 0, alive: true, radius: 0.4, hidden: false };
         pool.integrate(&world(&archs, &map, &targets, &[]));
         assert_eq!(flag::hit_target(pool.flags[0]), Some(5));
     }
@@ -864,9 +943,9 @@ mod tests {
         // Owner 0 (team 0) at x=20 heading +x; teammate (owner 2, team 0) just above,
         // enemy (owner 1, team 1) further away below.
         let targets = [
-            Target { pos: Vec2::new(10.0, 2.0), owner: 0, team: 0, alive: true, radius: 0.5 },
-            Target { pos: Vec2::new(26.0, 6.0), owner: 1, team: 1, alive: true, radius: 0.5 },
-            Target { pos: Vec2::new(21.0, 12.6), owner: 2, team: 0, alive: true, radius: 0.5 },
+            Target { pos: Vec2::new(10.0, 2.0), owner: 0, team: 0, alive: true, radius: 0.5, hidden: false },
+            Target { pos: Vec2::new(26.0, 6.0), owner: 1, team: 1, alive: true, radius: 0.5, hidden: false },
+            Target { pos: Vec2::new(21.0, 12.6), owner: 2, team: 0, alive: true, radius: 0.5, hidden: false },
         ];
         let mut sw = world(&archs, &map, &targets, &[]);
         sw.owner_team = core::array::from_fn(|o| if o == 2 { 0 } else { o as u8 });
