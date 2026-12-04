@@ -678,8 +678,8 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         front.open(s);
     }
     if args.looks || creator.is_some() {
-        for i in 0..ss_sim::MAX_PLAYERS {
-            renderer.avatar.looks[i] = Some(looks::bot_look(args.seed, i));
+        for (i, look) in renderer.avatar.looks.iter_mut().enumerate().take(ss_sim::MAX_PLAYERS) {
+            *look = Some(looks::bot_look(args.seed, i));
         }
     }
     let fake_pads: [(usize, String); 0] = [];
