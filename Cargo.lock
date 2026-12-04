@@ -2680,6 +2680,7 @@ dependencies = [
  "glam",
  "naga",
  "pollster",
+ "serde",
  "ss_core",
  "ss_mod_api",
  "ss_sim",

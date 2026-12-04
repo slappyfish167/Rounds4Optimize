@@ -26,19 +26,22 @@
 //!
 //!   stackshot --play / --menu                       skip the menu (match vs bot) / force the menu
 //!   stackshot --mute                                no audio; --audio-dump out.wav mixes a headless run to a WAV
-//!   stackshot --shot m.png --screen main            headless: render a menu screen (main, local, online, settings, ...)
+//!   stackshot --shot m.png --screen main            headless: render a menu screen (main, local, online, settings, creator, ...)
 //!   stackshot --shot g.png --card-gallery 0          headless: page 0 of a grid of every loaded card (faces + animated art)
 //!   stackshot --shot h.png --card-hand 12[:taken]    headless: a pick-screen hand from card 12 (middle highlighted, or being taken)
+//!   stackshot --shot m.png --looks                  headless: players wear built-in character looks
 //!
 //! Without match options the game opens on the main menu. Controls: A/D move, W/Space jump, mouse aim, LMB fire,
 //! RMB/S tap = parry / hold = block, Shift/E ability, Esc pause; gamepads: see input.rs. F3 overlay, T theme,
 //! F4 quality preset, F5 reduced shake/flash mode, F6-F9 toggle decals/lights/distortion/particles.
 
 mod app;
+mod creator;
 mod editor;
 mod frontend;
 mod hud;
 mod input;
+mod looks;
 mod mods;
 mod netplay;
 mod platform_glue;
@@ -116,6 +119,8 @@ pub(crate) struct Args {
     card_gallery: Option<usize>,
     /// Headless: a pick-screen hand starting at this card (`N` or `N:taken`).
     card_hand: Option<(usize, bool)>,
+    /// Headless: every player wears a built-in character look.
+    looks: bool,
     quality_set: bool,
     theme_set: bool,
     vsync_set: bool,
@@ -172,6 +177,7 @@ fn parse_args() -> Args {
         screen: None,
         card_gallery: None,
         card_hand: None,
+        looks: false,
         quality_set: false,
         theme_set: false,
         vsync_set: false,
@@ -200,6 +206,7 @@ fn parse_args() -> Args {
             "--play" => a.play = true,
             "--menu" => a.menu = true,
             "--screen" => a.screen = it.next(),
+            "--looks" => a.looks = true,
             "--colorblind" => a.colorblind = true,
             "--tags" => a.tags = true,
             "--hud-scale" => a.hud_scale = it.next().and_then(|v| v.parse().ok()).unwrap_or(1u8).min(2),
@@ -658,8 +665,21 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         "pause" => frontend::Screen::Pause,
         _ => frontend::Screen::Main,
     });
-    if let Some(s) = screen {
+    let mut creator = (args.screen.as_deref() == Some("creator")).then(|| {
+        let mut c = creator::Creator::new(looks::Wardrobe::default());
+        c.load_template(3);
+        c.select(Some(2));
+        c
+    });
+    if let Some(s) = screen
+        && creator.is_none()
+    {
         front.open(s);
+    }
+    if args.looks || creator.is_some() {
+        for i in 0..ss_sim::MAX_PLAYERS {
+            renderer.avatar.looks[i] = Some(looks::bot_look(args.seed, i));
+        }
     }
     let fake_pads: [(usize, String); 0] = [];
     let maps = mods.map_names();
@@ -759,6 +779,17 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
             let mut set = set.clone();
             front.update(&[], "", None, &mut set, &ctx, 1.0 / 60.0);
             front.draw(renderer, &set, &ctx, !demo, &mut line);
+        }
+        if let Some(c) = creator.as_mut() {
+            let (w, h) = renderer.size();
+            let f = creator::Frame {
+                pointer: creator::Pointer { pos: glam::Vec2::new(w as f32 * 0.42, h as f32 * 0.3), ..Default::default() },
+                actions: &[],
+                typed: "",
+                dt: 1.0 / 60.0,
+                text_mult: set.hud_mult(),
+            };
+            c.frame(renderer, &f);
         }
         let tr = Instant::now();
         let mut enc = gpu.device.create_command_encoder(&Default::default());

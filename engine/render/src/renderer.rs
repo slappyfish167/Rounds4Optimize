@@ -183,6 +183,8 @@ pub struct Renderer {
     pub vfx: Vfx,
     /// World entities + screen UI (cards, votes, panels).
     pub extras: crate::ui::Extras,
+    /// Player looks from the character creator (and the creator's own preview).
+    pub avatar: crate::avatar::AvatarDraw,
     scene_layout: wgpu::PipelineLayout,
     /// Accepted mod bullet styles (`name_hash`), slot = index + 1.
     style_hashes: Vec<u32>,
@@ -514,6 +516,7 @@ impl Renderer {
         let targets =
             Self::create_targets(device, &tex_bgl, &composite_bgl, &linear_sampler, vfx_gpu.distortion_view(), width, height, bloom_div);
         let extras = crate::ui::Extras::new(device, &scene_layout, HDR_FORMAT, output_format);
+        let avatar = crate::avatar::AvatarDraw::new(device, &scene_layout, output_format);
         Self {
             output_format,
             post: PostSettings::default(),
@@ -555,6 +558,7 @@ impl Renderer {
             uploaded_tick: None,
             vfx,
             extras,
+            avatar,
             scene_layout,
             style_hashes: Vec::new(),
             vfx_gpu,
@@ -969,6 +973,7 @@ impl Renderer {
     /// pass), so the picture freezes while the sim keeps ticking untouched.
     fn render_frozen(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
         self.extras.upload(queue);
+        self.avatar.upload(queue);
         let nt = self.text.len().min(self.text_cap);
         if nt > 0 {
             queue.write_buffer(&self.text_buf, 0, bytemuck::cast_slice(&self.text.instances()[..nt]));
@@ -1000,8 +1005,10 @@ impl Renderer {
             rp.set_pipeline(&self.p_player_ldr);
             rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * PLAYER_STRIDE));
             rp.draw(0..6, 0..np as u32);
+            self.avatar.draw_world(&mut rp);
         }
         self.extras.draw_ui(&mut rp);
+        self.avatar.draw_ui(&mut rp);
         if nt > 0 {
             rp.set_pipeline(&self.p_text);
             rp.set_bind_group(1, &self.font_group, &[]);
@@ -1073,6 +1080,7 @@ impl Renderer {
         // Players.
         let mut players = [PlayerInst::zeroed(); MAX_PLAYERS];
         let mut np = 0;
+        self.avatar.clear_world();
         for pl in world.players.iter().take(MAX_PLAYERS) {
             if !pl.alive {
                 continue;
@@ -1085,12 +1093,24 @@ impl Renderer {
             // Cloaked: a negative `c.w` is the visibility (a faint shimmer that fades back
             // in over the last 0.3 s); the shader drops the hit flash meanwhile.
             let flash = if pl.cloak > 0.0 { -(0.1 + 0.9 * (1.0 - pl.cloak / 0.3).clamp(0.0, 1.0)) } else { a.hit_flash * self.flash_scale };
+            // A creator look replaces the stock face (the shader skips its eyes and mouth).
+            let custom = self.avatar.has_look(pl.index as usize);
+            if custom {
+                let vis = if flash < 0.0 { -flash } else { 1.0 };
+                let pose = crate::avatar::Pose::new(pos, sc, pl.aim, a, vis, col);
+                self.avatar.push_player(pl.index as usize, &pose, a.lean, a.blink.max(0.0), 0.0);
+            }
             players[np] = PlayerInst {
                 a: [pos.x, pos.y, sc.x, sc.y],
                 b: [pl.aim.x, pl.aim.y, a.lean, a.recoil],
                 c: [col[0], col[1], col[2], flash],
                 d: [(pl.hp / pl.max_hp).clamp(0.0, 1.0), a.shield, a.blink, block_cd],
-                e: [a.spawn_scale(), a.spawn_glow() * self.flash_scale, a.hp_lag, 0.0],
+                e: [
+                    a.spawn_scale(),
+                    a.spawn_glow() * self.flash_scale,
+                    a.hp_lag,
+                    if custom { self.avatar.bar_height(pl.index as usize, sc.y) } else { 0.0 },
+                ],
             };
             np += 1;
         }
@@ -1124,6 +1144,7 @@ impl Renderer {
         let mut draws = 0u32;
         self.extras.build_world(world, alpha);
         self.extras.upload(queue);
+        self.avatar.upload(queue);
         // ---- VFX compute (spawn/update/compact), decal stamps, light + shockwave lists.
         // Particles fade/shrink/desaturate with the bullet density *and* with how many
         // particles are alive (CPU estimate; the GPU never reports back).
@@ -1268,8 +1289,10 @@ impl Renderer {
                 rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * PLAYER_STRIDE));
                 rp.draw(0..6, 0..np as u32);
                 draws += 1;
+                draws += self.avatar.draw_world(&mut rp);
             }
             draws += self.extras.draw_ui(&mut rp);
+            draws += self.avatar.draw_ui(&mut rp);
             if nt > 0 {
                 rp.set_pipeline(&self.p_text);
                 rp.set_bind_group(1, &self.font_group, &[]);

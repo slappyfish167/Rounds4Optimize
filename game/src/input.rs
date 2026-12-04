@@ -119,6 +119,10 @@ pub struct Input {
     /// The mouse moved this frame (menus switch to pointer hover).
     pub mouse_moved: bool,
     pub clicked: bool,
+    /// Left button held (menus: dragging in the character creator).
+    pub mouse_down: bool,
+    /// Wheel notches this frame (up = positive).
+    pub wheel: f32,
 }
 
 const STICK_DEAD: f32 = 0.35;
@@ -141,6 +145,8 @@ impl Input {
             gilrs_error: err,
             mouse_moved: false,
             clicked: false,
+            mouse_down: false,
+            wheel: 0.0,
         };
         if let Some(g) = &s.gilrs {
             let found: Vec<(GamepadId, String)> = g.gamepads().map(|(id, gp)| (id, gp.name().to_string())).collect();
@@ -246,7 +252,7 @@ impl Input {
             KeyCode::ArrowRight | KeyCode::KeyD => Action::Right,
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Action::Confirm,
             KeyCode::Escape => Action::Back,
-            KeyCode::Backspace => Action::Backspace,
+            KeyCode::Backspace | KeyCode::Delete => Action::Backspace,
             _ => return,
         };
         self.actions.push((Source::Keyboard, a));
@@ -265,6 +271,7 @@ impl Input {
         self.typed.clear();
         self.mouse_moved = false;
         self.clicked = false;
+        self.wheel = 0.0;
         self.actions.clear();
     }
 

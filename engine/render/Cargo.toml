@@ -12,6 +12,7 @@ bytemuck.workspace = true
 wgpu.workspace = true
 font8x8.workspace = true
 ss_mod_api.workspace = true
+serde.workspace = true
 naga = { version = "30", features = ["wgsl-in"] }
 
 [dev-dependencies]

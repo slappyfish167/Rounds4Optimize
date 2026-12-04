@@ -545,7 +545,7 @@ struct PlayerIn {
     @location(2) c: vec4<f32>,
     // hp fraction, shield, blink, block cooldown fraction
     @location(3) d: vec4<f32>,
-    // spawn scale, spawn glow, recent-damage hp fraction, unused
+    // spawn scale, spawn glow, recent-damage hp fraction, creator look: HP bar height (0 = stock face)
     @location(4) e: vec4<f32>,
 };
 
@@ -703,6 +703,8 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     col = over(col, color * (1.04 - 0.1 * hurt), cov(d_hand + 0.015, aa));
 
     // ---- Face: big oval eyes follow the aim; a tiny mouth shows the state.
+    // e.w = 1: the player wears a creator look, drawn on top by avatar.wgsl instead.
+    let stock_face = i.e.w < 0.5;
     let shift = aim * vec2<f32>(0.11, 0.075) * sc;
     let fq = q - shift;
     let eye_open = 1.0 - max(blink, 0.0);
@@ -716,7 +718,7 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
         let ep = rot2(fq - vec2<f32>(side * 0.215, 0.085), -tilt);
         let eq = ep / vec2<f32>(erx, ery);
         let d_eye = (length(eq) - 1.0) * min(erx, ery);
-        let eye_a = cov(d_eye, aa) * body_a;
+        let eye_a = cov(d_eye, aa) * body_a * select(0.0, 1.0, stock_face);
         col = over(col, ink, eye_a);
         let d_glint = length(ep - vec2<f32>(-0.026, 0.06 * (ery / 0.15))) - 0.024;
         col = over(col, vec3<f32>(1.0), cov(d_glint, aa) * eye_a * glint_k * 0.9);
@@ -739,10 +741,11 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     mp.y -= curve * (1.0 - mx * mx) - curve * 0.5;
     mp.y -= wave * sin(mp.x * 55.0);
     let d_mouth = sd_capsule(mp, vec2<f32>(-hl, 0.0), vec2<f32>(hl, 0.0), mr);
-    col = over(col, ink, cov(d_mouth, aa) * body_a);
+    col = over(col, ink, cov(d_mouth, aa) * body_a * select(0.0, 1.0, stock_face));
 
     // ---- HP bar (unrotated, above the head): a small rounded pill.
-    let bp2 = p - vec2<f32>(0.0, 0.95);
+    // e.w > 0.5: a creator look; it carries the bar height (raised over tall hats).
+    let bp2 = p - vec2<f32>(0.0, select(0.95, i.e.w, i.e.w > 0.5));
     let bar_half = vec2<f32>(0.5, 0.055);
     let d_bar = sd_box(bp2, bar_half, 0.05);
     let bar_a = cov(d_bar - 0.025, aa);

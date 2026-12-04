@@ -14,6 +14,9 @@
 //! | `roster` | comma-separated member ids in player order (written at start) |
 //! | `start` | `1` once the roster is final |
 //!
+//! Member data `look` (hex) carries each player's cosmetic character look; it is
+//! read for the roster at start and never enters the sim or its checksum.
+//!
 //! Each client verifies sim version, mod hash and the initial-state checksum,
 //! then sets its member data `ready=1` (or `ready=refused` and leaves).
 
@@ -78,7 +81,13 @@ pub struct LobbyFlow {
     asked: bool,
     confirmed: bool,
     done: bool,
+    /// Our cosmetic look as hex (member data `look`), published once.
+    look: String,
+    look_sent: bool,
 }
+
+/// Longest look blob read back from member data (bytes).
+const MAX_LOOK: usize = 150;
 
 fn parse_hex(s: Option<String>) -> Option<u64> {
     u64::from_str_radix(s?.trim(), 16).ok()
@@ -91,11 +100,52 @@ fn parse_ids(s: &str) -> Vec<u64> {
 impl LobbyFlow {
     /// Host: `setup.initial_checksum` must already be set.
     pub fn host(setup: Setup, mod_hash: u64, workshop: Vec<u64>) -> Self {
-        Self { role: Role::Host(setup), mod_hash, workshop, published: false, asked: false, confirmed: false, done: false }
+        Self {
+            role: Role::Host(setup),
+            mod_hash,
+            workshop,
+            published: false,
+            asked: false,
+            confirmed: false,
+            done: false,
+            look: String::new(),
+            look_sent: false,
+        }
     }
 
     pub fn client(mod_hash: u64) -> Self {
-        Self { role: Role::Client, mod_hash, workshop: Vec::new(), published: false, asked: false, confirmed: false, done: false }
+        Self {
+            role: Role::Client,
+            mod_hash,
+            workshop: Vec::new(),
+            published: false,
+            asked: false,
+            confirmed: false,
+            done: false,
+            look: String::new(),
+            look_sent: false,
+        }
+    }
+
+    /// Our cosmetic look blob (published as member data once we are in the lobby).
+    pub fn with_look(mut self, look: &[u8]) -> Self {
+        self.look = if look.len() <= MAX_LOOK { look.iter().map(|b| format!("{b:02x}")).collect() } else { String::new() };
+        self
+    }
+
+    /// Every roster member's look blob, in player order (empty = none / malformed).
+    pub fn looks(lobby: &dyn LobbyBackend, roster: &[u64]) -> Vec<Vec<u8>> {
+        roster
+            .iter()
+            .map(|&m| {
+                let s = lobby.member_data(m, "look").unwrap_or_default();
+                let s = s.trim();
+                if !s.is_ascii() || s.len() % 2 != 0 || s.len() > MAX_LOOK * 2 {
+                    return Vec::new();
+                }
+                (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>().unwrap_or_default()
+            })
+            .collect()
     }
 
     pub fn is_host(&self) -> bool {
@@ -121,6 +171,12 @@ impl LobbyFlow {
     pub fn poll(&mut self, lobby: &mut dyn LobbyBackend) -> FlowStatus {
         if lobby.lobby().is_none() {
             return FlowStatus::Connecting;
+        }
+        if !self.look_sent {
+            self.look_sent = true;
+            if !self.look.is_empty() {
+                lobby.set_member_data("look", &self.look);
+            }
         }
         match &self.role {
             Role::Host(setup) => {
@@ -391,6 +447,17 @@ mod tests {
             !got.card_filter.group_enabled(ss_sim::card_filter::CardGroup::Class(ss_sim::cards::CardClass::Pyromancer))
                 && got.card_filter.card_listed("core:berserker")
         );
+    }
+
+    #[test]
+    fn looks_are_read_back_in_roster_order() {
+        let mut h = MemLobby::create(100);
+        let _ = LobbyFlow::host(setup(2), 7, vec![]).with_look(&[1, 2, 3]).poll(&mut h);
+        let mut c = h.join(55);
+        let _ = LobbyFlow::client(7).with_look(&[9, 9]).poll(&mut c);
+        // A garbage entry reads as no look.
+        h.shared.borrow_mut().member_data.insert((77, "look".into()), "zz".into());
+        assert_eq!(LobbyFlow::looks(&h, &[100, 55, 77, 999]), vec![vec![1, 2, 3], vec![9, 9], vec![], vec![]]);
     }
 
     #[test]
