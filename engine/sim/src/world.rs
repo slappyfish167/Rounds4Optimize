@@ -3491,8 +3491,8 @@ impl World {
             RoundPhase::MatchOver { timer_ticks, votes, .. } => 4 | timer_ticks << 4 ^ votes.rotate_left(16),
         });
         h.u32(self.map_index as u32 | (self.overtime_left as u32) << 16);
-        for k in 0..self.players.len().min(MAX_PLAYERS) {
-            h.u32(self.fight_wins[k] as u32);
+        for &fw in self.fight_wins.iter().take(self.players.len()) {
+            h.u32(fw as u32);
         }
         for p in &self.players {
             h.f32s(&[p.pos.x, p.pos.y, p.vel.x, p.vel.y, p.hp, p.max_hp, p.parry_timer, p.shield, p.block_cooldown]);
