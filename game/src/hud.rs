@@ -168,6 +168,75 @@ fn score_row(r: &mut Renderer, world: &World, y: f32, ui: f32, wf: f32, line: &m
     }
 }
 
+/// Ammo as little circles floating above each living player's gun: filled for
+/// loaded rounds, hollow for spent ones; while reloading they refill left to
+/// right. Big magazines (cards) show as many circles as fit, then a count.
+fn ammo_pips(r: &mut Renderer, world: &World, alpha: f32, ui: f32) {
+    const MAX_PIPS: u16 = 12;
+    for (i, p) in world.players.iter().enumerate() {
+        if !p.alive || p.cloak > 0.0 {
+            continue;
+        }
+        let max = p.gun.ammo_max.max(1);
+        let shown = max.min(MAX_PIPS);
+        let loaded = if p.reload_timer > 0.0 {
+            let k = 1.0 - p.reload_timer / p.gun.reload_time.max(0.01);
+            ((k.clamp(0.0, 1.0) * shown as f32) as u16).min(shown)
+        } else {
+            // Spent rounds come off the right end.
+            (p.ammo as u32 * shown as u32).div_ceil(max as u32) as u16
+        };
+        let size = p.size.max(0.3);
+        let pos = p.prev.lerp(p.pos, alpha);
+        // Above the gun: out along the aim, then up past the hand.
+        let gun = pos + p.aim * 0.45 * size + Vec2::new(0.0, 0.7 * size);
+        let sp = r.world_to_screen(world, gun);
+        let step = 9.0 * ui;
+        let x0 = sp.x - (shown as f32 - 1.0) * step * 0.5;
+        let col = owner(i);
+        for k in 0..shown {
+            r.extras.ui.push(XInst {
+                a: [x0 + k as f32 * step, sp.y, 3.6 * ui, 3.6 * ui],
+                b: if p.reload_timer > 0.0 { [col[0], col[1], col[2], 0.75] } else { col },
+                c: [uik::MARKER, (k < loaded) as u8 as f32, 0.0, 0.0],
+                d: [0.0; 4],
+            });
+        }
+        if max > MAX_PIPS {
+            let mut t = String::with_capacity(4);
+            let _ = write!(t, "{}", p.ammo);
+            r.text.draw(x0 + shown as f32 * step, sp.y - 4.0 * ui, ui, col, &t);
+        }
+    }
+}
+
+/// Fight wins of a side toward its next round point (Teams: any member's count,
+/// they all move together).
+fn side_fight_wins(world: &World, w: Winner) -> u32 {
+    match w {
+        Winner::Player(p) => world.fight_wins.get(p as usize).copied().unwrap_or(0) as u32,
+        Winner::Team(t) => world.players.iter().find(|p| p.team == t).map_or(0, |p| world.fight_wins[p.index as usize] as u32),
+        Winner::Draw => 0,
+    }
+}
+
+/// ROUNDS-style scoring: one small marker per fight a round point needs, filled
+/// for the fights already won, in a column starting at (`x`, `y`) going right.
+fn fight_pips(r: &mut Renderer, world: &World, won: u8, x: f32, y: f32, ui: f32, col: [f32; 4]) {
+    let need = world.wins_per_point();
+    if need < 2 {
+        return;
+    }
+    for k in 0..need {
+        r.extras.ui.push(XInst {
+            a: [x + 5.0 * ui + k as f32 * 12.0 * ui, y, 4.5 * ui, 4.5 * ui],
+            b: col,
+            c: [uik::MARKER, (k < won) as u8 as f32, 0.0, 0.0],
+            d: [0.0; 4],
+        });
+    }
+}
+
 /// Where player `p`'s vote marker sits under a card centred at `x`: one row for up
 /// to 8 players, two rows of 8 for bigger lobbies.
 fn marker_pos(p: usize, n: usize, x: f32, y: f32, u: f32) -> Vec2 {
@@ -654,6 +723,13 @@ fn round_banner(r: &mut Renderer, world: &World, alpha: f32, hf: f32, ui: f32, l
     let dy = (1.0 - pop(t / 0.22)) * -24.0 * ui;
     centered(r, y + dy + 3.0 * ui, s1, [0.0, 0.0, 0.0, 0.6 * fade], line);
     centered(r, y + dy, s1, [0.92, 0.95, 1.0, fade], line);
+    // Map rotation: name the new map above the banner.
+    if world.map_index != ss_sim::world::NO_MAP {
+        line.clear();
+        line.push_str(&world.map.name);
+        line.make_ascii_uppercase();
+        centered(r, y + dy - 14.0 * ui, ui, [0.7, 0.76, 0.92, fade], line);
+    }
     if classic && t > 0.35 {
         let k = (t - 0.35) / 0.18;
         let s2 = ui * 4.0 * pop(k);
@@ -824,6 +900,9 @@ pub fn build(
             r.text.draw(sp.x - tw * 0.5, sp.y, ui, team_color(p.team), line);
         }
     }
+    if fight {
+        ammo_pips(r, world, alpha, ui);
+    }
 
     // Scores, round, timer, active law.
     if world.players.len() >= 2 {
@@ -832,6 +911,12 @@ pub fn build(
             let _ = write!(line, "{}   ", world.mode_name().to_uppercase());
         }
         let _ = write!(line, "ROUND {}   FIRST TO {}", world.round, world.ruleset.rounds_to_win);
+        if world.wins_per_point() > 1 {
+            let _ = write!(line, "   WIN {} FIGHTS FOR A POINT", world.wins_per_point());
+        }
+        if world.overtime_left > 0 {
+            let _ = write!(line, "   OVERTIME: {} LEFT", world.overtime_left);
+        }
         let rw = TextBatch::width(line, ui);
         r.text.draw(wf * 0.5 - rw * 0.5, 8.0 * ui, ui, [0.86, 0.9, 1.0, 1.0], line);
         // Lobby players only (the Survival horde has no score of its own).
@@ -845,6 +930,9 @@ pub fn build(
                 let _ = write!(line, "{}", world.team_scores[t]);
                 let sw = TextBatch::width(line, ui * 2.0);
                 r.text.draw(x - sw * 0.5, 20.0 * ui, ui * 2.0, team_color(t as u8), line);
+                if let Some(m) = world.players.iter().find(|p| p.team == t as u8) {
+                    fight_pips(r, world, world.fight_wins[m.index as usize], x + sw * 0.5 + 8.0 * ui, 28.0 * ui, ui, team_color(t as u8));
+                }
                 line.clear();
                 let alive = world.players.iter().filter(|p| p.team == t as u8 && p.alive).count();
                 let size = world.players.iter().filter(|p| p.team == t as u8).count();
@@ -866,6 +954,8 @@ pub fn build(
                 let _ = write!(line, "{}", p.score);
                 let x = wf * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * 64.0 * ui - 8.0 * ui;
                 r.text.draw(x, 20.0 * ui, ui * 2.0, owner(i), line);
+                let sw = TextBatch::width(line, ui * 2.0);
+                fight_pips(r, world, world.fight_wins[i], x + sw + 6.0 * ui, 28.0 * ui, ui, owner(i));
             }
         } else {
             // Below the law tag / overflow line so a wide row never runs into them.
@@ -939,7 +1029,14 @@ pub fn build(
                 Winner::Draw => ("DRAW".to_string(), [1.0; 4]),
                 w => {
                     let (name, col) = winner_name(world, w);
-                    (format!("{name} TAKES THE ROUND"), col)
+                    // Fight wins toward the point, counting this one.
+                    let need = world.wins_per_point() as u32;
+                    let have = side_fight_wins(world, w) + 1;
+                    if need > 1 && have < need {
+                        (format!("{name} WINS THE FIGHT {have}/{need}"), col)
+                    } else {
+                        (format!("{name} TAKES THE ROUND"), col)
+                    }
                 }
             };
             // Punch in (after a beat, so the kill reads first) with a white flash.
@@ -1102,8 +1199,32 @@ pub fn build(
             let _ = write!(line, "{left}s    ties go to the trailing player    A/D + SPACE");
             centered(r, 62.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], line);
         }
-        RoundPhase::MatchOver { winner, .. } => {
+        RoundPhase::MatchOver { winner, votes, timer_ticks, .. } => {
             backdrop(r, 0.6);
+            if world.can_continue() {
+                // "Keep playing?": everyone who votes must agree.
+                let agreed = (votes & world.voters).count_ones();
+                let total = world.voters.count_ones();
+                line.clear();
+                let _ = write!(
+                    line,
+                    "PRESS FIRE / JUMP TO KEEP PLAYING: {} MORE ROUNDS    {agreed}/{total} AGREE    {}s",
+                    world.ruleset.overtime_rounds,
+                    timer_ticks.div_ceil(120)
+                );
+                centered(r, hf * 0.36 + 64.0 * ui, ui, [1.0, 0.8, 0.45, 1.0], line);
+                // A marker per voter, filled once they agree.
+                let ids: Vec<usize> = (0..world.players.len().min(32)).filter(|&i| world.voters & (1 << i) != 0).collect();
+                for (j, &i) in ids.iter().enumerate() {
+                    let m = marker_pos(j, ids.len(), wf * 0.5, hf * 0.36 + 82.0 * ui, u);
+                    r.extras.ui.push(XInst {
+                        a: [m.x, m.y, 7.0 * u, 7.0 * u],
+                        b: owner(i),
+                        c: [uik::MARKER, (votes & (1 << i) != 0) as u8 as f32, 0.0, 0.0],
+                        d: [0.0; 4],
+                    });
+                }
+            }
             let (name, col) = winner_name(world, winner);
             line.clear();
             let _ = write!(line, "{name} WINS THE MATCH");

@@ -416,7 +416,7 @@ mod tests {
         assert!(parse_rules(None).is_err());
         assert!(parse_rules(Some("zz".into())).is_err());
         assert!(parse_rules(Some("é1".into())).is_err());
-        assert!(parse_rules(Some("00".repeat(96))).unwrap_err().contains("version"));
+        assert!(parse_rules(Some("00".repeat(ss_sim::ruleset::RULESET_BYTES))).unwrap_err().contains("version"));
     }
 
     #[test]

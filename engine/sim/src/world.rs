@@ -113,6 +113,10 @@ pub const PICK_REVEAL: u32 = 60;
 pub const VOTE_OPTIONS: usize = 3;
 pub const VOTE_TIME: u32 = 10 * 120;
 pub const VOTE_REVEAL: u32 = 150;
+/// How long the match-over screen waits for a "keep playing" vote (ticks).
+pub const CONTINUE_VOTE_TICKS: u32 = 12 * 120;
+/// How long the match-over screen shows when there is no vote (ticks).
+pub const MATCH_OVER_TICKS: u32 = 420;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PickState {
@@ -195,9 +199,16 @@ pub enum RoundPhase {
     /// Everyone votes on the next Arena Law.
     Voting(VoteState),
     /// A player or team reached `ruleset.rounds_to_win` (never `Winner::Draw`).
+    /// When the match can continue ([`World::can_continue`]), voters press fire or
+    /// jump to keep playing: once every voter agrees, `ruleset.overtime_rounds`
+    /// more round points are played with the cards and scores kept.
     MatchOver {
         timer_ticks: u32,
         winner: Winner,
+        /// Voters who agreed to keep playing (bit per player).
+        votes: u32,
+        /// Vote buttons held last tick (a vote needs a fresh press).
+        held: u32,
     },
 }
 
@@ -216,6 +227,9 @@ pub struct SimConfig {
     /// The mod mode `ruleset.mod_mode` names (from the mod set). Ignored unless its
     /// key matches; without it the ruleset's base mode plays.
     pub mod_mode: Option<ModModeDef>,
+    /// Maps for `ruleset.map_rotation` (a new one every fight). Every peer must pass
+    /// the same list in the same order. Fewer than two: `map` plays every fight.
+    pub map_pool: Vec<Map>,
 }
 
 impl Default for SimConfig {
@@ -230,6 +244,7 @@ impl Default for SimConfig {
             ruleset: Ruleset::default(),
             card_filter: Default::default(),
             mod_mode: None,
+            map_pool: Vec::new(),
         }
     }
 }
@@ -330,6 +345,8 @@ fn overlaps(a: Vec2, ah: Vec2, b: Vec2, bh: Vec2) -> bool {
     (a.x - b.x).abs() < ah.x + bh.x && (a.y - b.y).abs() < ah.y + bh.y
 }
 const NO_PLAYER: u8 = u8::MAX;
+/// `World::map_index` when the map is not in the rotation pool.
+pub const NO_MAP: u16 = u16::MAX;
 /// Draft weight multiplier for class cards (past the entry) offered to members.
 pub const CLASS_OFFER_WEIGHT: u32 = 2;
 /// Seconds of bullet immunity after a mid-round respawn.
@@ -413,6 +430,19 @@ pub struct World {
     pub ruleset: Ruleset,
     /// Rounds won per team (Teams; members' `score` mirrors it).
     pub team_scores: [u32; MAX_TEAMS],
+    /// Fights won toward the next round point (`ruleset.wins_per_point`), per player
+    /// (Teams: every member of the winning team).
+    pub fight_wins: [u8; MAX_PLAYERS],
+    /// Round points left to play after everyone voted to keep playing (0 = the match
+    /// is not in overtime).
+    pub overtime_left: u8,
+    /// Players whose vote counts in the match-over "keep playing" vote (bit per
+    /// player). Every lobby player by default; local matches leave bots out.
+    pub voters: u32,
+    /// Maps for rotation (shared, never changes during a match).
+    map_pool: std::sync::Arc<[Map]>,
+    /// Index of `map` in the pool (`NO_MAP` when it isn't in it).
+    pub map_index: u16,
     /// Lobby players; `players[humans..]` are sim-driven bots (Survival horde).
     pub humans: u8,
     /// Runtime state of the mode's rule component (rollback-safe).
@@ -454,6 +484,15 @@ pub struct World {
 impl World {
     pub fn new(cfg: SimConfig) -> Self {
         let map = cfg.map;
+        // The starting map joins the rotation pool if it isn't in it (so a rollback to
+        // the first fight can always restore it).
+        let mut pool = cfg.map_pool;
+        let mut map_index = pool.iter().position(|m| m.name == map.name).map_or(NO_MAP, |k| k as u16);
+        if map_index == NO_MAP && !pool.is_empty() {
+            pool.push(map.clone());
+            map_index = (pool.len() - 1) as u16;
+        }
+        let map_pool: std::sync::Arc<[Map]> = pool.into();
         let mut cards = cfg.cards;
         cards.set_filter(cfg.card_filter);
         let mut rng = Pcg32::new(cfg.seed, 1);
@@ -506,6 +545,11 @@ impl World {
             law_rounds_left: 0,
             ruleset,
             team_scores: [0; MAX_TEAMS],
+            fight_wins: [0; MAX_PLAYERS],
+            overtime_left: 0,
+            voters: if humans >= 32 { u32::MAX } else { (1u32 << humans) - 1 },
+            map_pool,
+            map_index,
             humans: humans as u8,
             mode: ModeState::default(),
             mod_mode,
@@ -785,9 +829,28 @@ impl World {
                 self.step_vote(vs, inputs);
                 return;
             }
-            RoundPhase::MatchOver { timer_ticks, winner } => {
+            RoundPhase::MatchOver { timer_ticks, winner, mut votes, held } => {
+                let mut now_held = 0u32;
+                if self.can_continue() {
+                    let open = CONTINUE_VOTE_TICKS - timer_ticks.min(CONTINUE_VOTE_TICKS) >= PICK_LOCKOUT;
+                    for (i, inp) in inputs.iter().enumerate().take((self.humans as usize).min(32)) {
+                        let bit = 1u32 << i;
+                        if inp.buttons & (button::FIRE | button::JUMP) == 0 {
+                            continue;
+                        }
+                        now_held |= bit;
+                        if open && held & bit == 0 && self.voters & bit != 0 && votes & bit == 0 {
+                            votes |= bit;
+                            self.visuals.push(self.tick, VisualKind::Deploy, i as u8, Vec2::ZERO, Vec2::ZERO, 0.0);
+                        }
+                    }
+                    if votes & self.voters == self.voters {
+                        self.continue_match(winner);
+                        return;
+                    }
+                }
                 if timer_ticks > 1 {
-                    self.phase = RoundPhase::MatchOver { timer_ticks: timer_ticks - 1, winner };
+                    self.phase = RoundPhase::MatchOver { timer_ticks: timer_ticks - 1, winner, votes, held: now_held };
                 } else {
                     self.reset_match();
                 }
@@ -2746,7 +2809,120 @@ impl World {
         self.recompile(i);
     }
 
+    /// Remove the most recently added copy of `card` from player `i` (offline card
+    /// menu). Returns whether one was held.
+    pub fn take_card(&mut self, i: usize, card: u16) -> bool {
+        let Some(p) = self.players.get_mut(i) else { return false };
+        let Some(k) = p.cards.iter().rposition(|&c| c == card) else { return false };
+        p.cards.remove(k);
+        // An Equalizer lock points at a card slot: the slots just moved.
+        self.disabled[i] = None;
+        self.recompile(i);
+        true
+    }
+
+    /// Remove every card player `i` holds (offline card menu).
+    pub fn clear_cards(&mut self, i: usize) {
+        let Some(p) = self.players.get_mut(i) else { return };
+        p.cards.clear();
+        self.disabled[i] = None;
+        self.recompile(i);
+    }
+
     // ------------------------------------------------------------------ round flow
+
+    /// Fight wins per round point: `ruleset.wins_per_point` in Classic and Teams;
+    /// every other mode (and mod modes) scores each fight.
+    pub fn wins_per_point(&self) -> u8 {
+        let plain = matches!(self.ruleset.mode, Mode::Classic | Mode::Teams) && self.mod_mode.is_none();
+        if plain { self.ruleset.wins_per_point.max(1) } else { 1 }
+    }
+
+    /// Count a fight win; true when it completes a round point.
+    fn add_fight_win(&mut self, winner: Winner, need: u8) -> bool {
+        match winner {
+            Winner::Player(w) => {
+                let k = w as usize;
+                self.fight_wins[k] = self.fight_wins[k].saturating_add(1);
+                self.fight_wins[k] >= need
+            }
+            Winner::Team(t) => {
+                let mut done = false;
+                for i in 0..self.players.len().min(MAX_PLAYERS) {
+                    if self.players[i].team == t {
+                        self.fight_wins[i] = self.fight_wins[i].saturating_add(1);
+                        done |= self.fight_wins[i] >= need;
+                    }
+                }
+                done
+            }
+            Winner::Draw => false,
+        }
+    }
+
+    /// The match-over screen offers "keep playing" (see [`RoundPhase::MatchOver`]).
+    pub fn can_continue(&self) -> bool {
+        self.ruleset.overtime_rounds > 0
+            && self.voters != 0
+            && self.players.len() >= 2
+            && !matches!(self.ruleset.mode, Mode::Survival | Mode::LastStand)
+            && self.mod_mode.is_none()
+    }
+
+    /// Everyone agreed to keep playing: the winner's side is done celebrating, the
+    /// others draft as after any round, and `overtime_rounds` more points are played.
+    fn continue_match(&mut self, winner: Winner) {
+        self.overtime_left = self.ruleset.overtime_rounds.max(1);
+        self.fight_wins = [0; MAX_PLAYERS];
+        self.begin_drafts(winner);
+    }
+
+    /// The single leader by round points (Teams: by team), for the end of overtime.
+    fn overtime_leader(&self) -> Option<Winner> {
+        if self.ruleset.teams() {
+            let best = *self.team_scores.iter().max().unwrap_or(&0);
+            let mut top = (0..MAX_TEAMS).filter(|&t| self.team_scores[t] == best);
+            return match (top.next(), top.next()) {
+                (Some(t), None) => Some(Winner::Team(t as u8)),
+                _ => None,
+            };
+        }
+        let best = self.players.iter().map(|p| p.score).max().unwrap_or(0);
+        let mut top = self.players.iter().filter(|p| p.score == best);
+        match (top.next(), top.next()) {
+            (Some(p), None) => Some(Winner::Player(p.index)),
+            _ => None,
+        }
+    }
+
+    /// Swap in pool map `k` (map rotation, or a rollback across a fight boundary).
+    fn set_map(&mut self, k: u16) {
+        let Some(m) = self.map_pool.get(k as usize) else { return };
+        let resize = m.size != self.map.size;
+        self.map = m.clone();
+        self.map_index = k;
+        if resize {
+            self.merge_hash = SpatialHash::new(self.map.size, 0.5, self.projectiles.capacity());
+        }
+    }
+
+    /// Map rotation: a different pool map for the next fight (seeded, so every peer
+    /// draws the same one).
+    fn rotate_map(&mut self) {
+        let n = self.map_pool.len();
+        if !self.ruleset.map_rotation || n < 2 {
+            return;
+        }
+        let cur = self.map_index as usize;
+        let k = if cur < n {
+            // Any map but the current one.
+            let r = (self.rng.next_u32() as usize) % (n - 1);
+            if r >= cur { r + 1 } else { r }
+        } else {
+            (self.rng.next_u32() as usize) % n
+        };
+        self.set_map(k as u16);
+    }
 
     fn update_round(&mut self) {
         match self.phase {
@@ -2761,6 +2937,23 @@ impl World {
                     return;
                 }
                 self.mode_round_end();
+                // ROUNDS-style scoring: a fight win counts toward a round point; the
+                // point (and the draft after it) comes with the `wins_per_point`th win.
+                let need = self.wins_per_point();
+                let scored = need <= 1 || self.add_fight_win(winner, need);
+                // A voted law lasts `law_duration_rounds` completed fights.
+                if self.law_rounds_left > 0 {
+                    self.law_rounds_left -= 1;
+                    if self.law_rounds_left == 0 {
+                        self.law = None;
+                    }
+                }
+                if !scored {
+                    self.clear_arena();
+                    self.new_round();
+                    return;
+                }
+                self.fight_wins = [0; MAX_PLAYERS];
                 match winner {
                     Winner::Player(w) => {
                         self.players[w as usize].score += 1;
@@ -2777,25 +2970,33 @@ impl World {
                     }
                     Winner::Draw => {}
                 }
-                // A voted law lasts `law_duration_rounds` completed rounds.
-                if self.law_rounds_left > 0 {
-                    self.law_rounds_left -= 1;
-                    if self.law_rounds_left == 0 {
-                        self.law = None;
-                    }
-                }
                 let target = self.ruleset.rounds_to_win as u32;
-                let (won, winner) = match self.mode_match_winner() {
-                    // Sides change between rounds (Last Stand): the match goes to a player.
-                    Some(m) => (m.is_some(), m.unwrap_or(winner)),
-                    None => (
-                        match winner {
-                            Winner::Player(w) => self.players[w as usize].score >= target,
-                            Winner::Team(t) => self.team_scores[t as usize] >= target,
-                            Winner::Draw => false,
-                        },
-                        winner,
-                    ),
+                let overtime = self.overtime_left > 0;
+                let (won, winner) = if overtime {
+                    // Overtime: after the agreed rounds the leader wins; while the lead
+                    // is tied, one more round at a time.
+                    self.overtime_left -= 1;
+                    match (self.overtime_left, self.overtime_leader()) {
+                        (0, Some(w)) => (true, w),
+                        (0, None) => {
+                            self.overtime_left = 1;
+                            (false, winner)
+                        }
+                        _ => (false, winner),
+                    }
+                } else {
+                    match self.mode_match_winner() {
+                        // Sides change between rounds (Last Stand): the match goes to a player.
+                        Some(m) => (m.is_some(), m.unwrap_or(winner)),
+                        None => (
+                            match winner {
+                                Winner::Player(w) => self.players[w as usize].score >= target,
+                                Winner::Team(t) => self.team_scores[t as usize] >= target,
+                                Winner::Draw => false,
+                            },
+                            winner,
+                        ),
+                    }
                 };
                 if won {
                     let mine = |p: &Player| match winner {
@@ -2813,7 +3014,9 @@ impl World {
                             }
                         }
                     }
-                    self.phase = RoundPhase::MatchOver { timer_ticks: 420, winner };
+                    self.overtime_left = 0;
+                    let timer_ticks = if self.can_continue() { CONTINUE_VOTE_TICKS } else { MATCH_OVER_TICKS };
+                    self.phase = RoundPhase::MatchOver { timer_ticks, winner, votes: 0, held: u32::MAX };
                     return;
                 }
                 self.begin_drafts(winner);
@@ -3182,6 +3385,7 @@ impl World {
         self.round += 1;
         self.round_ticks = 0;
         self.clear_arena();
+        self.rotate_map();
         self.mode_round_start();
         let spawns = self.map.spawns.clone();
         for i in 0..self.players.len() {
@@ -3260,6 +3464,8 @@ impl World {
         self.law = self.fixed_law();
         self.law_rounds_left = 0;
         self.team_scores = [0; MAX_TEAMS];
+        self.fight_wins = [0; MAX_PLAYERS];
+        self.overtime_left = 0;
         self.round = 0;
         self.deal_starting_cards();
         self.new_round();
@@ -3282,8 +3488,12 @@ impl World {
             RoundPhase::Ending { timer_ticks, .. } => 1 | timer_ticks << 4,
             RoundPhase::Picking(ps) => 2 | (ps.cursor as u32) << 4 | ps.ticks << 8,
             RoundPhase::Voting(vs) => 3 | vs.ticks << 4,
-            RoundPhase::MatchOver { timer_ticks, .. } => 4 | timer_ticks << 4,
+            RoundPhase::MatchOver { timer_ticks, votes, .. } => 4 | timer_ticks << 4 ^ votes.rotate_left(16),
         });
+        h.u32(self.map_index as u32 | (self.overtime_left as u32) << 16);
+        for &fw in self.fight_wins.iter().take(self.players.len()) {
+            h.u32(fw as u32);
+        }
         for p in &self.players {
             h.f32s(&[p.pos.x, p.pos.y, p.vel.x, p.vel.y, p.hp, p.max_hp, p.parry_timer, p.shield, p.block_cooldown]);
             h.f32s(&[p.fire_cooldown, p.reload_timer, p.ability_recharge, p.slow, p.burn_timer, p.freeze_timer, p.dash_timer]);
@@ -3425,6 +3635,9 @@ pub struct Snapshot {
     law_rounds_left: u8,
     ruleset: Ruleset,
     team_scores: [u32; MAX_TEAMS],
+    fight_wins: [u8; MAX_PLAYERS],
+    overtime_left: u8,
+    map_index: u16,
     mode: ModeState,
     npc_bots: Vec<crate::bot::Bot>,
     rng: Pcg32,
@@ -3454,6 +3667,9 @@ impl Snapshot {
             law_rounds_left: 0,
             ruleset: Ruleset::default(),
             team_scores: [0; MAX_TEAMS],
+            fight_wins: [0; MAX_PLAYERS],
+            overtime_left: 0,
+            map_index: NO_MAP,
             mode: ModeState::default(),
             npc_bots: Vec::new(),
             rng: Pcg32::new(0, 0),
@@ -3505,6 +3721,9 @@ impl World {
         snap.law_rounds_left = self.law_rounds_left;
         snap.ruleset = self.ruleset;
         snap.team_scores = self.team_scores;
+        snap.fight_wins = self.fight_wins;
+        snap.overtime_left = self.overtime_left;
+        snap.map_index = self.map_index;
         snap.mode = self.mode;
         snap.npc_bots.clone_from(&self.npc_bots);
         snap.rng = self.rng;
@@ -3542,6 +3761,11 @@ impl World {
         self.law_rounds_left = snap.law_rounds_left;
         self.ruleset = snap.ruleset;
         self.team_scores = snap.team_scores;
+        self.fight_wins = snap.fight_wins;
+        self.overtime_left = snap.overtime_left;
+        if snap.map_index != self.map_index && snap.map_index != NO_MAP {
+            self.set_map(snap.map_index);
+        }
         self.mode = snap.mode;
         self.npc_bots.clone_from(&snap.npc_bots);
         self.rng = snap.rng;

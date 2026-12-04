@@ -47,10 +47,11 @@ fn bots_finish_rounds_on_every_map() {
             let i = [bots[0].think(&w, 0), bots[1].think(&w, 1)];
             w.step(&i);
             w.visuals.clear();
-            if w.players[0].score + w.players[1].score >= 1 {
+            // A finished fight starts the next one (or a draft).
+            if w.round > 1 || !matches!(w.phase, ss_sim::world::RoundPhase::Fighting | ss_sim::world::RoundPhase::Ending { .. }) {
                 break;
             }
         }
-        assert!(w.players[0].score + w.players[1].score >= 1, "{}: no round finished in 2 minutes", map.name);
+        assert!(w.round > 1 || w.players[0].score + w.players[1].score >= 1, "{}: no fight finished in 2 minutes", map.name);
     }
 }

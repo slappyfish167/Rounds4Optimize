@@ -118,6 +118,30 @@ mods/examples   neon_pack  example mod using every feature
 game            stackshot  the binary: front end, input + gamepads, settings, HUD, local/online matches, headless modes
 ```
 
+## Match flow: ROUNDS-style points, a new map every fight, keep playing, solo practice
+
+- **Win two fights for a round point.** A fight is one life each; the second fight win earns a round point
+  (Teams: the team's), and only then does the loser draft a card. Small circles next to each score show the
+  fight wins toward the next point. **MATCH SETTINGS > FIGHTS PER ROUND POINT** sets 1-5 (1 = the old pace,
+  every fight scores). Classic and Teams only; the other modes score every fight.
+- **A new map every fight.** Each fight draws a different map from every built-in and mod map with enough
+  spawn points (seeded, so online peers draw the same one; rollback restores it). The map name shows over
+  the ROUND banner. **NEW MAP EVERY FIGHT** turns it off.
+- **Keep playing after a win.** The match-over screen asks everyone to press fire or jump within 12 seconds.
+  If every player agrees, the match goes on for 3 more round points with cards and scores kept, then the
+  leader wins (a tied lead plays one more round at a time). One "no" (not pressing) ends the match as before.
+  Local matches only count the people on this machine, never bots. **ADVANCED RULES > MATCH > KEEP PLAYING
+  AFTER A WIN** sets 0-10 rounds (0 = no vote).
+- **Solo practice and giving yourself cards.** In **LOCAL MATCH**, PLAYERS now goes down to 1: just you, no
+  opponents, the round never ends. In any offline match, **pause > GIVE CARDS** lists every card (mods
+  included) with a search box: right / Enter gives a copy, left / Backspace takes one back. Achievements are
+  off once you give yourself a card. Online matches don't have it.
+- **Ammo above the gun.** Little circles over each player's gun: filled for loaded rounds, hollow for spent
+  ones, refilling during the reload. Magazines past 12 show a count.
+
+The lobby's `SIM_VERSION` is 9 and the ruleset wire format is version 2 (99 bytes), so older builds refuse to
+join newer ones instead of desyncing.
+
 ## Character creator
 
 ![the character creator](docs/media/creator.jpg)

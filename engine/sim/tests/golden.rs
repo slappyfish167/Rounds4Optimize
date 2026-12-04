@@ -113,6 +113,10 @@ fn golden_teams_checksum() {
     assert_eq!(got, GOLDEN_TEAMS, "teams sim output changed (or this platform is not bit-identical)");
 }
 
+// SIM_VERSION 9: ROUNDS-style scoring (two fight wins per round point, drafts after a point),
+// the match-over "keep playing" vote, map rotation state, and the new ruleset fields. Every
+// value moved: fights no longer go straight to a draft, and the checksum layout grew (map
+// index, overtime, fight wins). The worlds here have no map pool, so no map rotation runs.
 // SIM_VERSION 8: smarter bots with difficulty levels. Every bot-driven value moved (the bots
 // drive these matches, and the Survival horde is a sim-side bot); the crowd scene, which has no
 // bots, stayed bit-identical.
@@ -123,11 +127,11 @@ fn golden_teams_checksum() {
 // SIM_VERSION 5: the 16-player cap, the ruleset/teams branch and card categories merged
 // (each branch verified its own change on its own); re-recorded on the merged build. The card
 // branch changes behaviour (new cards in the draft pool, stat order by card id), so every value moved.
-const GOLDEN_FOUR: u64 = 0xb0e3b79c426fbbd3;
-const GOLDEN_SIXTEEN: u64 = 0x49647ff09f324718;
-const GOLDEN_DUEL: u64 = 0x5aef9ebde112e2ca;
-const GOLDEN_CROWD: u64 = 0xf4a0b552044e464b;
-const GOLDEN_TEAMS: u64 = 0x91b0cce0004eebf5;
+const GOLDEN_FOUR: u64 = 0xd84658bfc2db7d00;
+const GOLDEN_SIXTEEN: u64 = 0x9ee294e4191e12f3;
+const GOLDEN_DUEL: u64 = 0x8920c9d6398c9d34;
+const GOLDEN_CROWD: u64 = 0xf7fd8100c26b669a;
+const GOLDEN_TEAMS: u64 = 0xe0bc6c6158f66945;
 // SIM_VERSION 6: King of the Hill, Hot Potato, Survival, Last Stand and mod modes. Every
 // value above stayed bit-identical (Classic / Teams don't touch the new mode state).
-const GOLDEN_MODES: [u64; 4] = [0x7518cbb47def4992, 0x803fe908eaea348b, 0x3fafdad8676fd666, 0xf6de5a9864ec9659];
+const GOLDEN_MODES: [u64; 4] = [0x2241c34b0c699807, 0x1ba14aae5910853c, 0xab5622ba6fc478eb, 0xa92e8db86511770f];

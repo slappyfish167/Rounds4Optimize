@@ -32,7 +32,8 @@ fn pool() -> CardPool {
 }
 
 fn world(players: u8) -> World {
-    let mut w = World::new(SimConfig { players, cards: pool(), ..Default::default() });
+    let ruleset = ss_sim::Ruleset { wins_per_point: 1, ..Default::default() };
+    let mut w = World::new(SimConfig { players, cards: pool(), ruleset, ..Default::default() });
     for (i, x) in [6.0, 14.0, 10.0].into_iter().enumerate().take(players as usize) {
         w.players[i].pos = Vec2::new(x, 1.45);
         w.players[i].prev = w.players[i].pos;

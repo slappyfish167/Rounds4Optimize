@@ -15,7 +15,9 @@ fn press(b: u8) -> PlayerInput {
 }
 
 fn world() -> World {
-    let mut w = World::new(SimConfig::default());
+    // Every fight scores (ROUNDS-style points have their own tests in `scoring.rs`).
+    let ruleset = ss_sim::Ruleset { wins_per_point: 1, ..Default::default() };
+    let mut w = World::new(SimConfig { ruleset, ..Default::default() });
     w.players[0].pos = Vec2::new(6.0, 1.45);
     w.players[1].pos = Vec2::new(14.0, 1.45);
     w.players[0].prev = w.players[0].pos;

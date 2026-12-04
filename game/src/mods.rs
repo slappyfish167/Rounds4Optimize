@@ -83,6 +83,15 @@ impl ModRuntime {
         self.set.mods.iter().map(|m| (m.manifest.id.clone(), m.manifest.name.clone())).collect()
     }
 
+    /// Maps for map rotation in a `players`-player match: built-in then mod maps
+    /// (the same order on every peer, since peers share the mod set), minus maps
+    /// without enough spawn points of their own (unless that leaves fewer than two).
+    pub fn map_pool(&self, players: usize) -> Vec<Map> {
+        let all = || builtin_maps().iter().chain(self.set.maps.iter());
+        let roomy: Vec<Map> = all().filter(|m| m.spawn_warning(players).is_none()).cloned().collect();
+        if roomy.len() >= 2 { roomy } else { all().cloned().collect() }
+    }
+
     /// Built-in maps (Foundry first), then mod maps.
     pub fn map_names(&self) -> Vec<String> {
         builtin_maps().iter().chain(self.set.maps.iter()).map(|m| m.name.clone()).collect()
