@@ -753,6 +753,17 @@ impl Renderer {
         self.style_hashes.len()
     }
 
+    /// The world switched maps mid-match (map rotation, or a rollback across a
+    /// fight): rebuild the map geometry and the arena mapping, keep everything else.
+    pub fn set_map(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
+        let (rects, rect_buf) = Self::map_geometry(device, world);
+        self.rect_buf = rect_buf;
+        self.rect_count = rects.len() as u32;
+        self.vfx.set_arena(world.map.size);
+        self.vfx_gpu.set_map(world.map.size, &rects);
+        self.refresh_palette(queue, world);
+    }
+
     fn build_palette(world: &World, theme: &Theme, trail_scale: f32, styles: &[u32]) -> Palette {
         let owner = Style::owners().map(hex);
         let mut arch = [[0.0; 4]; MAX_ARCH];

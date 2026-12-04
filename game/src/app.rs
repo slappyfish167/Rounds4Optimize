@@ -117,6 +117,8 @@ pub struct Game {
     creator: Option<crate::creator::Creator>,
     /// Looks the online lobby handed us, by player index (cosmetic, outside the sim).
     net_looks: Vec<Option<ss_render::avatar::Look>>,
+    /// The map the renderer was built for (`World::map_index`; map rotation).
+    map_index: u16,
 }
 
 impl Game {
@@ -149,6 +151,7 @@ impl Game {
             let typed = std::mem::take(&mut self.input.typed);
             let maps = self.mods.map_names();
             let steam_note = "STEAM LOBBIES NEED A STEAM BUILD WITH THE STEAM CLIENT RUNNING";
+            let held = self.held_card_ids();
             let ctx = Ctx {
                 pads: &self.pads,
                 maps: &maps,
@@ -159,6 +162,7 @@ impl Game {
                 lobby_lines: &self.lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: self.input.gilrs_error.as_deref(),
+                held_cards: &held,
             };
             let cmds = self.front.update(&actions, &typed, mouse, &mut self.settings, &ctx, dt as f32);
             for c in cmds {
@@ -316,6 +320,11 @@ impl Game {
 
     fn draw(&mut self, dt: f32) {
         ss_core::zone!("render");
+        if self.world.map_index != self.map_index {
+            self.map_index = self.world.map_index;
+            self.renderer.set_map(&self.gpu.device, &self.gpu.queue, &self.world);
+            self.audio.set_arena(self.world.map.size.x);
+        }
         if self.world.archetype_version != self.arch_version {
             self.arch_version = self.world.archetype_version;
             self.renderer.refresh_palette(&self.gpu.queue, &self.world);
@@ -385,6 +394,7 @@ impl Game {
             }
         } else if self.front.active() {
             let maps = self.mods.map_names();
+            let held = self.held_card_ids();
             let ctx = Ctx {
                 pads: &self.pads,
                 maps: &maps,
@@ -395,6 +405,7 @@ impl Game {
                 lobby_lines: &self.lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: self.input.gilrs_error.as_deref(),
+                held_cards: &held,
             };
             self.front.draw(&mut self.renderer, &self.settings, &ctx, !self.attract, &mut self.line);
         }
@@ -498,6 +509,41 @@ impl Game {
                 self.front.open(Screen::Mods);
                 self.perf.toast(format!("MODS RELOADED ({} problem(s))", self.mods.problems.len()));
             }
+            Cmd::GiveCard(_) | Cmd::TakeCard(_) | Cmd::ClearCards => self.edit_my_cards(c),
+        }
+    }
+
+    /// Ids of the cards our player holds (the give-cards screen).
+    fn held_card_ids(&self) -> Vec<String> {
+        let w = &self.world;
+        if self.attract {
+            return Vec::new();
+        }
+        w.players.get(self.me).map_or_else(Vec::new, |p| p.cards.iter().filter_map(|&c| w.cards.get(c).map(|c| c.id.clone())).collect())
+    }
+
+    /// Give / take cards on our player (offline matches only: online every peer must
+    /// simulate the same thing). Giving yourself cards turns achievements off.
+    fn edit_my_cards(&mut self, c: Cmd) {
+        if self.net.is_some() || self.attract || self.me >= self.world.players.len() {
+            return;
+        }
+        let me = self.me;
+        match c {
+            Cmd::GiveCard(id) => match self.world.cards.index_of(&id) {
+                Some(card) => {
+                    self.world.give_card(me, card);
+                    self.glue.untrack();
+                }
+                None => self.perf.toast(format!("NO CARD {}", id.to_uppercase())),
+            },
+            Cmd::TakeCard(id) => {
+                if let Some(card) = self.world.cards.index_of(&id) {
+                    self.world.take_card(me, card);
+                }
+            }
+            Cmd::ClearCards => self.world.clear_cards(me),
+            _ => {}
         }
     }
 
@@ -643,16 +689,18 @@ impl Game {
     }
 
     pub fn start_local(&mut self, controls: Vec<Control>, map: Option<String>, ruleset: ss_sim::Ruleset, card_filter: &CardFilter) {
-        let controls: Vec<Control> = controls.into_iter().take(MAX_PLAYERS).collect();
-        let mut controls = controls;
-        while controls.len() < 2 {
-            controls.push(Control::Bot);
+        let mut controls: Vec<Control> = controls.into_iter().take(MAX_PLAYERS).collect();
+        // One player is solo practice (no opponents: give yourself cards from the pause menu).
+        if controls.is_empty() {
+            controls.push(Control::Keyboard);
         }
         let n = controls.len() as u8;
         self.net = None;
         self.udp = None;
         self.world = make_world_filtered(&self.args, &mut self.mods, n, random_seed(), map.as_deref(), &ruleset, false, false, card_filter);
         self.me = controls.iter().position(|c| *c != Control::Bot).unwrap_or(0);
+        // Only the people here vote on "keep playing" after the match (bots never agree).
+        self.world.voters = controls.iter().enumerate().filter(|(_, c)| **c != Control::Bot).fold(0, |m, (i, _)| m | 1 << i);
         self.controls = controls;
         self.attract = false;
         self.front.close();
@@ -665,6 +713,7 @@ impl Game {
         let rs = &self.world.ruleset;
         let cards = if card_filter.is_empty() { String::new() } else { format!(", {}", card_filter.summary()) };
         match self.world.map.spawn_warning(n as usize) {
+            _ if n == 1 => self.perf.toast("SOLO PRACTICE: PAUSE (ESC / START) > GIVE CARDS TO BUILD A DECK".into()),
             Some(w) => self.perf.toast(format!("! {}", w.to_uppercase())),
             None => self.perf.toast(format!(
                 "{}: {} PLAYERS, {humans} HUMAN: FIRST TO {}{cards}",
@@ -919,6 +968,7 @@ impl Game {
         }
         self.visuals = Visuals::new();
         self.arch_version = u32::MAX;
+        self.map_index = self.world.map_index;
     }
 }
 
@@ -1057,6 +1107,7 @@ impl ApplicationHandler for App {
             wardrobe: crate::looks::Wardrobe::load(),
             creator: None,
             net_looks: Vec::new(),
+            map_index: ss_sim::world::NO_MAP,
             creator_actions: Vec::new(),
         };
         game.front.presets = crate::settings::presets::load();

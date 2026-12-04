@@ -10,8 +10,10 @@ use ss_sim::{PlayerInput, SimConfig, World, button};
 
 const IDLE: PlayerInput = PlayerInput { move_x: 0, buttons: 0, aim: 0, cursor_x: 0, cursor_y: 0 };
 
+/// Every fight scores here (`wins_per_point: 1`), so a won fight goes straight to
+/// the draft; ROUNDS-style points have their own tests in `scoring.rs`.
 fn world_with(players: u8, ruleset: Ruleset) -> World {
-    World::new(SimConfig { players, ruleset, ..Default::default() })
+    World::new(SimConfig { players, ruleset: Ruleset { wins_per_point: 1, ..ruleset }, ..Default::default() })
 }
 
 fn idle(w: &mut World, n: usize) {
@@ -455,8 +457,8 @@ fn last_team_standing_wins_and_scores_for_every_member() {
     assert_eq!(winner, Winner::Team(0));
     assert_eq!((w.career[0].matches_won, w.career[2].matches_won, w.career[1].matches_won), (1, 1, 0));
     assert_eq!(w.career[0].flawless_wins, 1);
-    // The next match starts from zero.
-    until(&mut w, 1000, "reset", |w| matches!(w.phase, RoundPhase::Fighting));
+    // Nobody votes to keep playing: the next match starts from zero.
+    until(&mut w, 2000, "reset", |w| matches!(w.phase, RoundPhase::Fighting));
     assert_eq!(w.team_scores, [0; 8]);
 }
 
@@ -589,6 +591,7 @@ fn teams_rules() -> Ruleset {
         friendly_fire_bullets: true,
         draft_style: DraftStyle::SharedPool,
         rounds_to_win: 2,
+        wins_per_point: 1,
         ..Default::default()
     }
 }

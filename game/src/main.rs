@@ -508,6 +508,7 @@ pub(crate) fn make_world_filtered(
         ruleset: *ruleset,
         card_filter: card_filter.clone(),
         mod_mode: mods.set.mode_for(ruleset.mod_mode).map(|m| m.def.clone()),
+        map_pool: if ruleset.map_rotation { mods.map_pool(players as usize) } else { Vec::new() },
         ..Default::default()
     });
     mods.attach(&mut w);
@@ -735,6 +736,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         }
     };
 
+    let seen_map = std::cell::Cell::new(ss_sim::world::NO_MAP);
     let mut frame = |renderer: &mut Renderer,
                      world: &World,
                      visuals: &Visuals,
@@ -742,6 +744,9 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
                      alpha: f32,
                      copy: bool|
      -> Result<f32, Box<dyn std::error::Error>> {
+        if world.map_index != seen_map.replace(world.map_index) {
+            renderer.set_map(&gpu.device, &gpu.queue, world);
+        }
         renderer.refresh_palette(&gpu.queue, world);
         let mut all = mod_lines.clone();
         all.extend(net_lines.borrow().iter().cloned());
@@ -775,6 +780,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
                 lobby_lines: &lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: None,
+                held_cards: &[],
             };
             let mut set = set.clone();
             front.update(&[], "", None, &mut set, &ctx, 1.0 / 60.0);

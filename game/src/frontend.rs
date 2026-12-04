@@ -51,6 +51,8 @@ pub enum Screen {
     CardPool,
     /// Whole card packs (the base game, each card mod) on/off.
     Packs,
+    /// Offline matches (pause menu): give yourself any card, or take cards back.
+    GiveCards,
 }
 
 impl Screen {
@@ -73,6 +75,7 @@ impl Screen {
             Screen::Presets => "SAVED PRESETS",
             Screen::CardPool => "CARD POOL",
             Screen::Packs => "CARD PACKS",
+            Screen::GiveCards => "GIVE CARDS",
         }
     }
 }
@@ -164,6 +167,12 @@ pub enum Cmd {
     SavePresets,
     /// Open the character creator.
     Characters,
+    /// Give our player a copy of a card (by id; offline matches only).
+    GiveCard(String),
+    /// Take back our newest copy of a card (by id).
+    TakeCard(String),
+    /// Take back every card our player holds.
+    ClearCards,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +250,14 @@ enum Id {
     Pack(u8),
     /// From the packs screen to the per-class / per-card list.
     PickCards,
+    /// Pause menu: open the give-cards screen.
+    GiveCards,
+    /// Give-cards search text.
+    CardSearch,
+    /// Give-cards: take back every card.
+    ClearCards,
+    /// Give-cards row: index into `Front::cards`.
+    Give(u16),
 }
 
 struct Item {
@@ -278,6 +295,8 @@ pub struct Ctx<'a> {
     pub lobby_lines: &'a [String],
     pub themes: &'a [&'static str],
     pub gamepad_note: Option<&'a str>,
+    /// Card ids our player holds (the give-cards screen), in pick order.
+    pub held_cards: &'a [String],
 }
 
 pub struct Front {
@@ -308,6 +327,8 @@ pub struct Front {
     packs: Vec<PackRow>,
     /// The filter as it was when the card-pool screen opened ("reset").
     filter_on_open: CardFilter,
+    /// Give-cards screen search (name or id, lower case).
+    pub card_search: String,
     /// First item drawn on screens too long to fit (Local with 16 slots, the card pool).
     scroll: usize,
     hover: [f32; MAX_ROWS],
@@ -347,6 +368,7 @@ impl Front {
             cards: Vec::new(),
             packs: vec![PackRow { id: String::new(), name: "Base game".into() }],
             filter_on_open: CardFilter::default(),
+            card_search: String::new(),
             scroll: 0,
             hover: [0.0; MAX_ROWS],
             opened_t: 0.0,
@@ -495,8 +517,13 @@ impl Front {
             Screen::Mods => vec![item(Id::Reload, "RELOAD MODS"), item(Id::Back, "BACK")],
             Screen::CardPool => self.card_pool_items(),
             Screen::Packs => self.pack_items(),
+            Screen::GiveCards => self.give_items(ctx),
             Screen::Pause => {
-                let mut v = vec![item(Id::Resume, "RESUME"), item(Id::Settings, "SETTINGS"), item(Id::Controls, "CONTROLS")];
+                let mut v = vec![item(Id::Resume, "RESUME")];
+                if !ctx.online_match {
+                    v.push(link(Id::GiveCards, "GIVE CARDS", format!("{} HELD", ctx.held_cards.len())));
+                }
+                v.extend([item(Id::Settings, "SETTINGS"), item(Id::Controls, "CONTROLS")]);
                 v.push(item(Id::ToMenu, if ctx.online_match { "LEAVE MATCH" } else { "QUIT TO MENU" }));
                 v.push(item(Id::Quit, "QUIT GAME"));
                 v
@@ -537,7 +564,7 @@ impl Front {
         self.text_focus = items.get(cur).is_some_and(|i| i.text && i.enabled);
         if self.text_focus && !typed.is_empty() {
             let field = self.field_mut(items[cur].id);
-            let name = items[cur].id == Id::PresetName;
+            let name = matches!(items[cur].id, Id::PresetName | Id::CardSearch);
             let ok = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']') || (name && matches!(c, ' ' | '_'));
             for c in typed.chars().filter(ok) {
                 if field.len() < 64 {
@@ -551,7 +578,19 @@ impl Front {
         }
         for (src, a) in acts {
             let it = &items[cur.min(n - 1)];
+            let give = match it.id {
+                Id::Give(i) => self.cards.get(i as usize).map(|c| c.id.clone()),
+                _ => None,
+            };
             match a {
+                Action::Right | Action::Confirm if give.is_some() => {
+                    out.push(Cmd::GiveCard(give.unwrap_or_default()));
+                    self.sfx.push(SoundId::UiConfirm);
+                }
+                Action::Left | Action::Backspace if give.is_some() => {
+                    out.push(Cmd::TakeCard(give.unwrap_or_default()));
+                    self.sfx.push(SoundId::UiBack);
+                }
                 Action::Up | Action::Down => {
                     let d = if a == Action::Up { n - 1 } else { 1 };
                     let mut k = cur;
@@ -650,6 +689,7 @@ impl Front {
             Id::HostPort => &mut self.port_text,
             Id::SteamLobby => &mut self.steam_id_text,
             Id::PresetName => &mut self.preset_name,
+            Id::CardSearch => &mut self.card_search,
             _ => &mut self.join_text,
         }
     }
@@ -733,6 +773,8 @@ impl Front {
                 self.card_filter = CardFilter::default();
                 None
             }
+            Id::GiveCards => go(self, Screen::GiveCards),
+            Id::ClearCards => Some(Cmd::ClearCards),
             Id::CardsReset => {
                 self.card_filter = self.filter_on_open.clone();
                 None
@@ -800,8 +842,9 @@ impl Front {
                         None => return false,
                     }
                 } else {
-                    // Never below 2 players; humans stay (change their slot to remove them).
-                    match slots.iter().enumerate().skip(2).rev().find(|(_, s)| **s == SlotChoice::Bot) {
+                    // Down to 1 player (solo practice); humans stay (change their slot to
+                    // remove them).
+                    match slots.iter().enumerate().skip(1).rev().find(|(_, s)| **s == SlotChoice::Bot) {
                         Some((k, _)) => slots[k] = SlotChoice::Off,
                         None => return false,
                     }
@@ -915,6 +958,8 @@ impl Front {
             "TYPE TO EDIT   BACKSPACE DELETE   UP/DOWN MOVE"
         } else if matches!(screen, Screen::Rules | Screen::RulesPage(_) | Screen::Presets) {
             "UP/DOWN MOVE   LEFT/RIGHT CHANGE   BACKSPACE / X RESET   ESC / B BACK"
+        } else if screen == Screen::GiveCards {
+            "UP/DOWN MOVE   RIGHT / ENTER / A: GIVE   LEFT / BACKSPACE: TAKE BACK   ESC / B BACK"
         } else if matches!(screen, Screen::CardPool | Screen::Packs) {
             "UP/DOWN MOVE   LEFT/RIGHT OR ENTER / A: TOGGLE   ESC / B BACK"
         } else if screen == Screen::Local {
@@ -1064,6 +1109,8 @@ impl Front {
                     format!("{}: {}", mode_name(r), mode_blurb(r)),
                     if r.mode == Mode::Survival && self.local_players() > SURVIVAL_MAX_PLAYERS {
                         format!("! SURVIVAL: UP TO {SURVIVAL_MAX_PLAYERS} PLAYERS (THE HORDE NEEDS THE OTHER SLOTS)")
+                    } else if self.local_players() == 1 {
+                        "SOLO PRACTICE: NO OPPONENTS. PAUSE > GIVE CARDS TO TRY ANY BUILD".into()
                     } else {
                         String::new()
                     },
@@ -1121,6 +1168,10 @@ impl Front {
             Screen::Pause if ctx.online_match => vec!["ONLINE MATCHES KEEP RUNNING WHILE THIS MENU IS OPEN".into()],
             Screen::CardPool => self.card_pool_info(),
             Screen::Packs => self.pack_info(),
+            Screen::GiveCards => vec![
+                format!("YOU HOLD {} CARD(S). CARDS STAY UNTIL THE MATCH ENDS", ctx.held_cards.len()),
+                "TYPE IN SEARCH TO FILTER BY NAME OR ID. ACHIEVEMENTS ARE OFF ONCE YOU GIVE CARDS".into(),
+            ],
             _ => Vec::new(),
         }
     }
@@ -1169,6 +1220,9 @@ pub enum RulesFor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     Rounds,
+    WinsPerPoint,
+    MapRotation,
+    Overtime,
     RoundTime,
     Timeout,
     Ending,
@@ -1307,6 +1361,8 @@ pub fn preset_of(r: &Ruleset) -> Ruleset {
 /// options most matches change. Everything else is under ADVANCED RULES.
 const QUICK_RULES: &[(Rule, &str)] = &[
     (Rule::Rounds, "FIRST TO"),
+    (Rule::WinsPerPoint, "FIGHTS PER ROUND POINT"),
+    (Rule::MapRotation, "NEW MAP EVERY FIGHT"),
     (Rule::RoundTime, "ROUND TIMER"),
     (Rule::MaxHp, "PLAYER HP"),
     (Rule::Damage, "DAMAGE"),
@@ -1366,7 +1422,9 @@ pub fn fair_rules(r: &Ruleset) -> bool {
 
 fn page_rules(page: RulesPage, r: &Ruleset, players: usize) -> Vec<Rule> {
     match page {
-        RulesPage::Match => vec![Rule::Rounds, Rule::RoundTime, Rule::Timeout, Rule::Ending],
+        RulesPage::Match => {
+            vec![Rule::Rounds, Rule::WinsPerPoint, Rule::MapRotation, Rule::Overtime, Rule::RoundTime, Rule::Timeout, Rule::Ending]
+        }
         RulesPage::Mode => match r.mode {
             Mode::Hill => vec![Rule::ZoneRadius, Rule::Capture, Rule::ZoneMove, Rule::Contested, Rule::Decay],
             Mode::Potato => vec![Rule::Fuse, Rule::FuseShrink, Rule::Bombs, Rule::CarrierSpeed, Rule::CarrierDamage],
@@ -1407,6 +1465,9 @@ fn page_rules(page: RulesPage, r: &Ruleset, players: usize) -> Vec<Rule> {
 fn rule_label(rule: Rule) -> String {
     match rule {
         Rule::Rounds => "FIRST TO".into(),
+        Rule::WinsPerPoint => "FIGHTS PER ROUND POINT".into(),
+        Rule::MapRotation => "NEW MAP EVERY FIGHT".into(),
+        Rule::Overtime => "KEEP PLAYING AFTER A WIN".into(),
         Rule::RoundTime => "ROUND TIMER".into(),
         Rule::Timeout => "WHEN TIME RUNS OUT".into(),
         Rule::Ending => "PAUSE AFTER A ROUND".into(),
@@ -1475,6 +1536,15 @@ fn rule_text(rule: Rule, r: &Ruleset) -> String {
     let rounds = |n: u8| format!("{n} ROUND{}", if n == 1 { "" } else { "S" });
     match rule {
         Rule::Rounds => rounds(r.rounds_to_win),
+        Rule::WinsPerPoint => match r.wins_per_point {
+            1 => "1 (EVERY FIGHT SCORES)".into(),
+            n => format!("WIN {n}"),
+        },
+        Rule::MapRotation => on_off(r.map_rotation),
+        Rule::Overtime => match r.overtime_rounds {
+            0 => "OFF".into(),
+            n => format!("VOTE: +{}", rounds(n)),
+        },
         Rule::RoundTime => match r.round_time_secs {
             0 => "OFF".into(),
             s if s % 60 == 0 => format!("{} MIN", s / 60),
@@ -1630,6 +1700,9 @@ fn rule_enabled(rule: Rule, r: &Ruleset) -> bool {
         Rule::FfBullets | Rule::FfExplosions => r.teams(),
         Rule::Respawn => r.teams() || matches!(r.mode, Mode::Hill | Mode::Survival) || r.mod_mode != 0,
         Rule::Timeout => r.round_time_secs > 0,
+        // Other modes score every fight, and have no continue vote.
+        Rule::WinsPerPoint => matches!(r.mode, Mode::Classic | Mode::Teams) && r.mod_mode == 0,
+        Rule::Overtime => !matches!(r.mode, Mode::Survival | Mode::LastStand) && r.mod_mode == 0,
         Rule::UnderdogExtra | Rule::UnderdogHp => r.underdog_gap > 0,
         Rule::FixedLaw => matches!(r.law_mode, LawMode::Fixed(_)),
         Rule::LawInterval | Rule::LawDuration | Rule::AllowLaw(_) => matches!(r.law_mode, LawMode::Vote | LawMode::Random),
@@ -1656,6 +1729,9 @@ fn rule_step(rule: Rule, r: &mut Ruleset, d: i32) -> bool {
     let before = *r;
     match rule {
         Rule::Rounds => step_u8(&mut r.rounds_to_win, d, 1, ROUNDS),
+        Rule::WinsPerPoint => step_u8(&mut r.wins_per_point, d, 1, WINS_PER_POINT),
+        Rule::MapRotation => r.map_rotation = !r.map_rotation,
+        Rule::Overtime => step_u8(&mut r.overtime_rounds, d, 1, OVERTIME),
         Rule::RoundTime => {
             let i = ROUND_TIMES.iter().position(|&t| t >= r.round_time_secs).unwrap_or(0) as i32;
             r.round_time_secs = ROUND_TIMES[(i + d).clamp(0, ROUND_TIMES.len() as i32 - 1) as usize];
@@ -1742,6 +1818,9 @@ fn rule_step(rule: Rule, r: &mut Ruleset, d: i32) -> bool {
 fn rule_copy(rule: Rule, r: &mut Ruleset, src: &Ruleset) {
     match rule {
         Rule::Rounds => r.rounds_to_win = src.rounds_to_win,
+        Rule::WinsPerPoint => r.wins_per_point = src.wins_per_point,
+        Rule::MapRotation => r.map_rotation = src.map_rotation,
+        Rule::Overtime => r.overtime_rounds = src.overtime_rounds,
         Rule::RoundTime => r.round_time_secs = src.round_time_secs,
         Rule::Timeout => r.timeout_rule = src.timeout_rule,
         Rule::Ending => r.ending_ticks = src.ending_ticks,
@@ -2169,6 +2248,29 @@ impl Front {
         self.card_filter.group_enabled(c.group) && !self.card_filter.card_listed(&c.id)
     }
 
+    /// Give-cards rows: search, clear, then every card matching the search.
+    fn give_items(&self, ctx: &Ctx) -> Vec<Item> {
+        let q = self.card_search.trim().to_lowercase();
+        let mut v = vec![
+            Item { text: true, ..value(Id::CardSearch, "SEARCH", self.card_search.clone()) },
+            Item { enabled: !ctx.held_cards.is_empty(), ..item(Id::ClearCards, "TAKE BACK ALL MY CARDS") },
+        ];
+        for (i, c) in self.cards.iter().enumerate() {
+            if !q.is_empty() && !c.name.to_lowercase().contains(&q) && !c.id.contains(&q) {
+                continue;
+            }
+            let held = ctx.held_cards.iter().filter(|h| **h == c.id).count();
+            let class = match c.group {
+                CardGroup::Universal => String::new(),
+                CardGroup::Class(cl) => format!(" {}", cl.label().to_uppercase()),
+            };
+            let label = format!("{}  [{}{class}]", c.name.to_uppercase(), rarity_name(c.rarity));
+            v.push(value(Id::Give(i as u16), &label, if held > 0 { format!("HELD x{held}") } else { "+".into() }));
+        }
+        v.push(item(Id::Back, "BACK"));
+        v
+    }
+
     fn card_pool_items(&self) -> Vec<Item> {
         let on = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
         let mut v = vec![item(Id::CardsAll, "ENABLE ALL"), item(Id::CardsReset, "RESET (UNDO CHANGES)")];
@@ -2335,6 +2437,7 @@ mod tests {
             lobby_lines: &[],
             themes: &["slate-pink", "ice", "sand"],
             gamepad_note: None,
+            held_cards: &[],
         }
     }
 
@@ -2777,6 +2880,8 @@ mod tests {
                 "MODE",
                 "MAP",
                 "FIRST TO",
+                "FIGHTS PER ROUND POINT",
+                "NEW MAP EVERY FIGHT",
                 "ROUND TIMER",
                 "PLAYER HP",
                 "DAMAGE",
