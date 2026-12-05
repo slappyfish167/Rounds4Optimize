@@ -206,3 +206,17 @@ unchanged).
 | `Cloak(seconds)` | action | Invisible for up to 8 s: homing bullets don't steer at the player, zaps skip them, bots ignore them beyond 3 m, and the renderer draws a faint shimmer without overlays. Firing ends it. Bullets still hit. |
 
 The Classic Arsenal pack (`mods/classic_arsenal`) has 20 cards built on these.
+
+## Starting gun: slower, semi-auto (sim version 10, mod API 1.6)
+
+The no-card gun is slower so early fights are about aim and blocks, and cards that raise fire rate and speed feel like real upgrades.
+
+| Stat | Before | Now |
+|---|---|---|
+| Bullet speed | 42 m/s | 24 m/s |
+| Fire rate | 3.6 shots/s (0.28 s) | 2 shots/s (0.5 s) |
+| Trigger | full auto (hold) | semi-auto: one shot per press |
+
+A press that lands up to 0.15 s before the gun is ready is buffered, so mashing never eats a shot. `FireRate` and `BulletSpeed`
+cards still stack on the new base as before. The new `FullAuto` stat (`Add(FullAuto, 1.0)`, any value above 0) lets the holder
+fire by holding; Hair Trigger, Overclock and Hose Down (Classic Arsenal) grant it. Bots pulse the trigger on semi-auto guns.

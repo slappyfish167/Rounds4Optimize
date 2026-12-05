@@ -108,7 +108,7 @@ impl ProjectileArchetype {
     pub fn basic() -> Self {
         Self {
             name: "basic",
-            speed: 42.0,
+            speed: 24.0,
             radius: 0.14,
             damage: 34.0,
             gravity: 0.35,

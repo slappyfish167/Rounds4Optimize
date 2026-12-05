@@ -44,7 +44,7 @@ use crate::wire::{Kind, Reader, Writer};
 ///    HORDE SKILL rule), piercing and growing bullets (a `pierce` projectile column), body size,
 ///    regeneration, delayed damage, revives, `FreezeArea`, `Blink` and `Cloak` (cloaked players are
 ///    hidden from homing, zaps and bots). Card effects are hashed only when in use.
-pub const SIM_VERSION: u32 = 9;
+pub const SIM_VERSION: u32 = 10;
 
 /// How an online match's packets travel. Each route has its own player cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

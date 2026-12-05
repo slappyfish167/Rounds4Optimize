@@ -245,7 +245,9 @@ fn hurt_reload_jump_triggers_and_haste() {
     let (mut reload_haste, mut jump_haste) = (false, false);
     for t in 0..600 {
         let j = if t % 40 < 2 { jump } else { PlayerInput::default() };
-        w.step(&[fire, j]);
+        // Guns are semi-auto: tap the trigger.
+        let f = if t % 2 == 0 { fire } else { PlayerInput { aim: 16384, ..Default::default() } };
+        w.step(&[f, j]);
         w.visuals.clear();
         reload_haste |= w.players[0].haste > 0.0;
         jump_haste |= w.players[1].haste > 0.0;

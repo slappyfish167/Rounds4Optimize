@@ -99,13 +99,28 @@ pub struct Gun {
     pub spread: f32,
     /// Random angular jitter per bullet (radians).
     pub jitter: f32,
+    /// Full auto: holding fire keeps shooting. Off by default (semi-auto: one shot
+    /// per press); the `FullAuto` card stat turns it on.
+    pub auto: bool,
 }
 
 impl Default for Gun {
     fn default() -> Self {
-        Self { archetype: 0, fire_interval: 0.28, ammo_max: 3, reload_time: 1.6, bullets_per_shot: 1, spread: 0.0, jitter: 0.01 }
+        Self {
+            archetype: 0,
+            fire_interval: 0.5,
+            ammo_max: 3,
+            reload_time: 1.6,
+            bullets_per_shot: 1,
+            spread: 0.0,
+            jitter: 0.01,
+            auto: false,
+        }
     }
 }
+
+/// How long a semi-auto press waits for the gun to come off cooldown (s).
+pub const FIRE_BUFFER: f32 = 0.15;
 
 pub const PLAYER_HALF: Vec2 = Vec2::new(0.45, 0.45);
 pub const PLAYER_HIT_RADIUS: f32 = crate::projectile::HIT_RADIUS;
@@ -150,6 +165,9 @@ pub struct Player {
     pub block_cooldown: f32,
     // --- weapon ---
     pub fire_cooldown: f32,
+    /// Semi-auto press buffer: a press that lands while the gun is still cooling
+    /// down fires as soon as it can, within [`FIRE_BUFFER`] seconds.
+    pub fire_buffer: f32,
     pub ammo: u16,
     pub reload_timer: f32,
     /// Next-shot empowerment (Kinetic Battery).
@@ -267,6 +285,7 @@ impl Player {
             shield: 1.0,
             block_cooldown: 0.0,
             fire_cooldown: 0.0,
+            fire_buffer: 0.0,
             ammo: gun.ammo_max,
             reload_timer: 0.0,
             charge_damage: 1.0,
@@ -323,6 +342,7 @@ impl Player {
         self.shield = 1.0;
         self.block_cooldown = 0.0;
         self.fire_cooldown = 0.0;
+        self.fire_buffer = 0.0;
         self.ammo = self.gun.ammo_max;
         self.reload_timer = 0.0;
         self.charge_damage = 1.0;
@@ -491,8 +511,17 @@ impl Player {
         }
 
         // Fire request (world spawns the bullets).
-        if input.held(button::FIRE) && self.fire_cooldown <= 0.0 && self.ammo > 0 && self.reload_timer <= 0.0 {
+        // Semi-auto (default) fires once per press; a press during the cooldown is
+        // buffered briefly. Full auto fires while the button is held.
+        if pressed & button::FIRE != 0 {
+            self.fire_buffer = FIRE_BUFFER;
+        } else {
+            self.fire_buffer = (self.fire_buffer - dt).max(0.0);
+        }
+        let want_fire = if self.gun.auto { input.held(button::FIRE) } else { self.fire_buffer > 0.0 };
+        if want_fire && self.fire_cooldown <= 0.0 && self.ammo > 0 && self.reload_timer <= 0.0 {
             out.fire = true;
+            self.fire_buffer = 0.0;
             self.fire_cooldown = self.gun.fire_interval;
             self.ammo -= 1;
             if self.ammo == 0 {
