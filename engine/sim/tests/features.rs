@@ -177,8 +177,9 @@ fn trigger_chains_stop_at_the_depth_limit() {
     let fire_down = PlayerInput { buttons: button::FIRE, aim: 49152, ..IDLE }; // straight down
     let mut capped = 0;
     let mut worst = 0;
-    for _ in 0..600 {
-        w.step(&[fire_down, IDLE]);
+    for t in 0..600 {
+        // Guns are semi-auto: tap the trigger.
+        w.step(&[if t % 2 == 0 { fire_down } else { IDLE }, IDLE]);
         w.visuals.clear();
         capped += w.stats.depth_capped;
         worst = worst.max(w.projectiles.len());

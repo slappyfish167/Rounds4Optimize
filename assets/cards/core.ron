@@ -9,6 +9,7 @@
 //           RunSpeed JumpPower AirJumps BlockCooldown(s) Trail Glow
 //           AbilityCooldown AbilityCharges AbilityAoe AbilityKnockback DeployableHp
 //           DeployableDuration DeployableExplode ParryWindow ReflectSpeed ReflectDamage DamageCap
+//           FullAuto (> 0: hold to keep firing; guns are semi-auto by default)
 // Category: Offense Defense Mobility Projectile Utility Chaos Ability  (required here; `tags: [...]` optional)
 // Kinds:    Generic (default) | BaseAbility(<ability>) | AbilityModifier(None | Some(Movement|Deployable|Control))
 // Triggers: Fire Hit Bounce Kill Block Expire Ability Parry Guard RoundStart
@@ -93,7 +94,7 @@
 
       category: Offense,
       text: "Fingers faster than thoughts.",
-      stats: [Mul(FireRate, 2.0), Add(Ammo, 2.0), Mul(Damage, 0.7), Add(Spread, 6.0)],
+      stats: [Mul(FireRate, 2.0), Add(Ammo, 2.0), Mul(Damage, 0.7), Add(Spread, 6.0), Add(FullAuto, 1.0)],
       visuals: (color: "#FFD23D", icon: Clock),
     ),
     (
@@ -228,7 +229,7 @@
       category: Offense, tags: [Chaos],
       rarity: Rare,
       text: "Warranty void if fired.",
-      stats: [Mul(FireRate, 1.7), Add(BulletsPerShot, 1.0), Mul(Damage, 0.8), Add(Spread, 10.0), Mul(Glow, 1.4)],
+      stats: [Mul(FireRate, 1.7), Add(BulletsPerShot, 1.0), Mul(Damage, 0.8), Add(Spread, 10.0), Mul(Glow, 1.4), Add(FullAuto, 1.0)],
       visuals: (color: "#FFE13D", icon: Bolt),
     ),
     (

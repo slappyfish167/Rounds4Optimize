@@ -550,6 +550,12 @@ impl Bot {
             }
         }
 
+        // Semi-auto guns fire once per press: release the trigger on the tick after a
+        // press so a held burst becomes a stream of taps.
+        if !p.gun.auto && p.prev_buttons & button::FIRE != 0 {
+            input.buttons &= !button::FIRE;
+        }
+
         // ---- defend
         let (incoming, tti) = if skill.scan_bullets { incoming(world, me) } else { (world.threats[me], 0.0) };
         let can_block = p.block_cooldown <= 0.0;

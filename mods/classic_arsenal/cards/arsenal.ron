@@ -87,7 +87,7 @@
       name: "Hose Down",
       category: Offense, tags: [Chaos],
       text: "A firehose of tiny bullets.",
-      stats: [Mul(FireRate, 3.5), Add(Ammo, 8.0), Mul(Damage, 0.3), Add(Spread, 14.0), Mul(BulletSize, 0.7)],
+      stats: [Mul(FireRate, 3.5), Add(Ammo, 8.0), Mul(Damage, 0.3), Add(Spread, 14.0), Mul(BulletSize, 0.7), Add(FullAuto, 1.0)],
       visuals: (color: "#3DC6FF", icon: Spray),
     ),
 

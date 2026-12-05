@@ -113,6 +113,9 @@ fn golden_teams_checksum() {
     assert_eq!(got, GOLDEN_TEAMS, "teams sim output changed (or this platform is not bit-identical)");
 }
 
+// SIM_VERSION 10: the starting gun is slower (24 m/s bullets, 0.5 s between shots) and
+// semi-auto by default (one shot per press; the `FullAuto` stat brings back hold-to-fire).
+// Every value moved: the base gun and bullet are hashed through each loadout, and bots now tap.
 // SIM_VERSION 9: ROUNDS-style scoring (two fight wins per round point, drafts after a point),
 // the match-over "keep playing" vote, map rotation state, and the new ruleset fields. Every
 // value moved: fights no longer go straight to a draft, and the checksum layout grew (map
@@ -127,11 +130,11 @@ fn golden_teams_checksum() {
 // SIM_VERSION 5: the 16-player cap, the ruleset/teams branch and card categories merged
 // (each branch verified its own change on its own); re-recorded on the merged build. The card
 // branch changes behaviour (new cards in the draft pool, stat order by card id), so every value moved.
-const GOLDEN_FOUR: u64 = 0xd84658bfc2db7d00;
-const GOLDEN_SIXTEEN: u64 = 0x9ee294e4191e12f3;
-const GOLDEN_DUEL: u64 = 0x8920c9d6398c9d34;
-const GOLDEN_CROWD: u64 = 0xf7fd8100c26b669a;
-const GOLDEN_TEAMS: u64 = 0xe0bc6c6158f66945;
+const GOLDEN_FOUR: u64 = 0xf89b0f3b951b78e7;
+const GOLDEN_SIXTEEN: u64 = 0xa0febf4000ee7ac3;
+const GOLDEN_DUEL: u64 = 0x663c4e5f1e523747;
+const GOLDEN_CROWD: u64 = 0x4985174d35b5b093;
+const GOLDEN_TEAMS: u64 = 0x5787bc8646bbffe8;
 // SIM_VERSION 6: King of the Hill, Hot Potato, Survival, Last Stand and mod modes. Every
 // value above stayed bit-identical (Classic / Teams don't touch the new mode state).
-const GOLDEN_MODES: [u64; 4] = [0x2241c34b0c699807, 0x1ba14aae5910853c, 0xab5622ba6fc478eb, 0xa92e8db86511770f];
+const GOLDEN_MODES: [u64; 4] = [0xeddeb16ff2fe90ed, 0xac05b8e7c2e16a80, 0x6e2bc91c2e831717, 0x427886a4a07f76f5];

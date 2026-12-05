@@ -25,7 +25,7 @@ The last 20 cards use the mod API 1.5 primitives (sim version 8): `Pierce`, `Bul
 | Smog Rounds | Offense | Mul(Damage, 0.85); On Hit: Burn(dps: 6.0, seconds: 3.0), Field(field: SlowPlayers, radius: 2.2, seconds: 2.5, strength: 0.35) |
 | Delay Charges | Offense | On Hit: Fuse(delay: 1.0, radius: 2.0, damage: 20.0) |
 | Finisher | Offense | On Kill: ChargeShot(damage_mul: 2.0, size_mul: 1.5), Reload(bullets: 0) |
-| Hose Down | Offense | Mul(FireRate, 3.5), Add(Ammo, 8.0), Mul(Damage, 0.3), Add(Spread, 14.0), Mul(BulletSize, 0.7) |
+| Hose Down | Offense | Mul(FireRate, 3.5), Add(Ammo, 8.0), Mul(Damage, 0.3), Add(Spread, 14.0), Mul(BulletSize, 0.7), Add(FullAuto, 1.0) |
 | Pellet Storm | Projectile | Add(BulletsPerShot, 5.0), Add(Spread, 38.0), Mul(Damage, 0.4), Mul(Lifetime, 0.6), Add(ReloadTime, 0.3) |
 | Volley Fire | Projectile | Add(BulletsPerShot, 3.0), Add(Spread, 8.0), Mul(Damage, 0.55), Add(Ammo, 2.0) |
 | Fat Slugs | Projectile | Mul(BulletSize, 1.9), Mul(Damage, 1.15), Mul(BulletSpeed, 0.85) |

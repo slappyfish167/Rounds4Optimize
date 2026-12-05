@@ -88,9 +88,11 @@ pub enum Stat {
     DelayedDamage,
     /// Extra lives per round (per life in respawn modes): revive instead of dying (API 1.5).
     Revives,
+    /// > 0: full-auto gun (hold to keep firing). Guns are semi-auto by default (API 1.6).
+    FullAuto,
 }
 
-pub const STAT_COUNT: usize = Stat::Revives as usize + 1;
+pub const STAT_COUNT: usize = Stat::FullAuto as usize + 1;
 
 impl Stat {
     /// Human label for card text.
@@ -134,6 +136,7 @@ impl Stat {
             Stat::Regen => "HP/s regen",
             Stat::DelayedDamage => "of damage taken slowly",
             Stat::Revives => "Revive",
+            Stat::FullAuto => "Full auto",
         }
     }
 
@@ -797,7 +800,9 @@ impl CardAnim {
             Stat::BulletSize | Stat::BulletGrowth | Stat::PlayerSize => CardAnim::Grow,
             Stat::Bounces => CardAnim::Ricochet,
             Stat::BulletsPerShot | Stat::Spread => CardAnim::Volley,
-            Stat::FireRate | Stat::Ammo | Stat::ReloadTime | Stat::AbilityCooldown | Stat::AbilityCharges => CardAnim::Gears,
+            Stat::FireRate | Stat::FullAuto | Stat::Ammo | Stat::ReloadTime | Stat::AbilityCooldown | Stat::AbilityCharges => {
+                CardAnim::Gears
+            }
             Stat::Homing => CardAnim::Seeker,
             Stat::BulletGravity | Stat::AbilityAoe | Stat::AbilityKnockback => CardAnim::Vortex,
             Stat::BulletSpeed | Stat::Lifetime | Stat::Drag => CardAnim::Beam,
@@ -1021,7 +1026,7 @@ pub fn stat_line(m: Modifier) -> (String, i8) {
         Modifier::Mul(s, v) => (s, v, true),
     };
     let frac_add = !mul && matches!(s, Stat::DelayedDamage | Stat::BulletGrowth);
-    let txt = if s == Stat::DeployableExplode {
+    let txt = if matches!(s, Stat::DeployableExplode | Stat::FullAuto) {
         s.label().to_string()
     } else if frac_add {
         format!("{}{:.0}% {}", if v >= 0.0 { "+" } else { "" }, v * 100.0, s.label())
@@ -1450,6 +1455,7 @@ impl Loadout {
         gun.spread = f(Stat::Spread, base_gun.spread.to_degrees(), 0.0, 360.0).to_radians();
         let rate = f(Stat::FireRate, 1.0 / base_gun.fire_interval.max(1e-3), 0.1, 60.0);
         gun.fire_interval = 1.0 / rate;
+        gun.auto = base_gun.auto || f(Stat::FullAuto, 0.0, 0.0, 1.0) > 0.0;
         gun.ammo_max = f(Stat::Ammo, base_gun.ammo_max as f32, 1.0, 1000.0).round() as u16;
         gun.reload_time = (f(Stat::ReloadTime, base_gun.reload_time, 0.05, 10.0) * law.reload_time).max(0.05);
 

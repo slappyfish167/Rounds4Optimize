@@ -62,9 +62,10 @@ pub const MIN_ABI_VERSION: i32 = 1;
 /// `Recoil` action; 1.3 added mod modes (`modes/*.ron`, binary ABI 3 directors); 1.4 added
 /// card classes (`class`, `class_entry`, `requires`, `unique`), the `Hurt` / `Reload` / `Jump`
 /// triggers and the `Haste` action; 1.5 added the `Pierce`, `BulletGrowth`, `PlayerSize`, `Regen`,
-/// `DelayedDamage` and `Revives` stats and the `FreezeArea`, `Blink` and `Cloak` actions.
+/// `DelayedDamage` and `Revives` stats and the `FreezeArea`, `Blink` and `Cloak` actions; 1.6
+/// made guns semi-auto by default and added the `FullAuto` stat.
 /// 1.0 modules keep working unchanged.
-pub const API_SEMVER: &str = "1.5.0";
+pub const API_SEMVER: &str = "1.6.0";
 /// I/O buffer size.
 pub const IO_BYTES: usize = 64 * 1024;
 /// Where the guest writes commands.

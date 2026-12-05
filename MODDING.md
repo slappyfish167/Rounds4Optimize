@@ -425,11 +425,12 @@ on 1 and 4 threads, and it survives rollback re-simulation.
 
 ## API versioning
 
-* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.5.0`). 1.1 widened the world view to 16 players;
+* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.6.0`). 1.1 widened the world view to 16 players;
   1.2 added card `category`/`tags` and the `Recoil` action; 1.3 added game modes (`modes/*.ron`, directors, binary ABI 3); 1.4 added
   card classes, the `Hurt` / `Reload` / `Jump` triggers (script event codes 10-12) and `Haste`; 1.5 added the `Pierce`, `BulletGrowth`,
-  `PlayerSize`, `Regen`, `DelayedDamage` and `Revives` stats and the `FreezeArea`, `Blink` and `Cloak` actions. A mod with a mode file
-  should ask for `api = "^1.3"`, one using classes for `"^1.4"`, one using the 1.5 stats or actions for `"^1.5"`.
+  `PlayerSize`, `Regen`, `DelayedDamage` and `Revives` stats and the `FreezeArea`, `Blink` and `Cloak` actions; 1.6 made guns semi-auto by
+  default (one shot per press) and added the `FullAuto` stat (`Add(FullAuto, 1.0)` lets the holder fire by holding). A mod with a mode file
+  should ask for `api = "^1.3"`, one using classes for `"^1.4"`, one using the 1.5 stats or actions for `"^1.5"`, one using `FullAuto` for `"^1.6"`.
 * Additive changes (new commands, new card actions, new optional fields) bump the minor version. Old mods keep working.
 * Record layout or export changes bump `ss_api_version`. If the host still serves the old layout to old modules (as for ABI 1 → 2, the
   16-player world view) it is a minor API bump; otherwise a major one.

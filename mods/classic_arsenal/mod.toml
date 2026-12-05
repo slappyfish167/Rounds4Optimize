@@ -4,6 +4,6 @@
 id = "classic_arsenal"
 name = "Classic Arsenal"
 version = "0.2.0"
-api = "^1.5"
+api = "^1.6"
 description = "70 genre-staple arena-shooter card effects under original working names. Pure data, no scripts."
 authors = ["Rounds4Optimize"]
