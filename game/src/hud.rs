@@ -168,9 +168,13 @@ fn score_row(r: &mut Renderer, world: &World, y: f32, ui: f32, wf: f32, line: &m
     }
 }
 
-/// Ammo as little circles floating above each living player's gun: filled for
-/// loaded rounds, hollow for spent ones; while reloading they refill left to
-/// right. Big magazines (cards) show as many circles as fit, then a count.
+/// Mirrors `GUN_REACH` in scene.wgsl: how far out from the body centre the gun is held.
+const GUN_REACH: f32 = 0.80;
+
+/// Ammo as little circles in a row locked just above each living player's gun,
+/// turning with the aim (the row runs along the barrel, on the gun's top side):
+/// filled for loaded rounds, hollow for spent ones; while reloading they refill
+/// from the grip end. Big magazines (cards) show as many circles as fit, then a count.
 fn ammo_pips(r: &mut Renderer, world: &World, alpha: f32, ui: f32) {
     const MAX_PIPS: u16 = 12;
     for (i, p) in world.players.iter().enumerate() {
@@ -183,20 +187,29 @@ fn ammo_pips(r: &mut Renderer, world: &World, alpha: f32, ui: f32) {
             let k = 1.0 - p.reload_timer / p.gun.reload_time.max(0.01);
             ((k.clamp(0.0, 1.0) * shown as f32) as u16).min(shown)
         } else {
-            // Spent rounds come off the right end.
+            // Spent rounds come off the muzzle end.
             (p.ammo as u32 * shown as u32).div_ceil(max as u32) as u16
         };
-        let size = p.size.max(0.3);
         let pos = p.prev.lerp(p.pos, alpha);
-        // Above the gun: out along the aim, then up past the hand.
-        let gun = pos + p.aim * 0.45 * size + Vec2::new(0.0, 0.7 * size);
-        let sp = r.world_to_screen(world, gun);
+        let aim = if p.aim.length_squared() > 1e-6 { p.aim.normalize() } else { Vec2::X };
+        // Same frame as the gun in scene.wgsl: `along` points down the barrel but
+        // stays left-to-right on screen, `up` is the gun's top side.
+        let flip = if aim.x < 0.0 { -1.0 } else { 1.0 };
+        let up = Vec2::new(-aim.y, aim.x) * flip;
+        let along = aim * flip;
+        // Over the middle of the gun (receiver + barrel span 0.07 behind to 0.53 ahead).
+        let anchor = pos + aim * (GUN_REACH + 0.22) + up * 0.26;
+        let sp = r.world_to_screen(world, anchor);
+        let dir = (r.world_to_screen(world, anchor + along) - sp).normalize_or(Vec2::X);
         let step = 9.0 * ui;
-        let x0 = sp.x - (shown as f32 - 1.0) * step * 0.5;
         let col = owner(i);
+        // Pip k counts from the grip end, so with `along` flipped it starts on the other side.
+        let first = -(shown as f32 - 1.0) * 0.5;
         for k in 0..shown {
+            let slot = if flip > 0.0 { first + k as f32 } else { -(first + k as f32) };
+            let c = sp + dir * slot * step;
             r.extras.ui.push(XInst {
-                a: [x0 + k as f32 * step, sp.y, 3.6 * ui, 3.6 * ui],
+                a: [c.x, c.y, 3.6 * ui, 3.6 * ui],
                 b: if p.reload_timer > 0.0 { [col[0], col[1], col[2], 0.75] } else { col },
                 c: [uik::MARKER, (k < loaded) as u8 as f32, 0.0, 0.0],
                 d: [0.0; 4],
@@ -205,7 +218,11 @@ fn ammo_pips(r: &mut Renderer, world: &World, alpha: f32, ui: f32) {
         if max > MAX_PIPS {
             let mut t = String::with_capacity(4);
             let _ = write!(t, "{}", p.ammo);
-            r.text.draw(x0 + shown as f32 * step, sp.y - 4.0 * ui, ui, col, &t);
+            // Past the muzzle end of the row.
+            let end = sp + dir * flip * (-first + 1.0) * step;
+            let tw = TextBatch::width(&t, ui);
+            let tx = if flip > 0.0 { end.x } else { end.x - tw };
+            r.text.draw(tx, end.y - 4.0 * ui, ui, col, &t);
         }
     }
 }

@@ -560,6 +560,8 @@ struct PlayerOut {
 };
 
 const PLAYER_QUAD: f32 = 1.7;
+// Distance from the body centre to the gun's receiver (the body radius is 0.57).
+const GUN_REACH: f32 = 0.80;
 
 @vertex
 fn vs_player(@builtin(vertex_index) vi: u32, inst: PlayerIn) -> PlayerOut {
@@ -636,10 +638,11 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     let wob = amp * sin(ang * 3.0 + tt * 2.6 + seed * 6.28) + amp * 0.7 * sin(ang * 5.0 - tt * 3.3 + seed * 3.0);
     let d_body = (length(qn) - 1.0 - wob) * min(rxy.x, rxy.y);
 
-    // ---- Gun (simple blocky pistol) and hand, with a stubby arm from the body.
+    // ---- Gun (simple blocky pistol) held out on a little arm, clear of the body.
+    // GUN_REACH is mirrored in hud.rs (ammo pips) and visuals.rs (muzzle flash).
     let flip = select(1.0, -1.0, aim.x < 0.0);
     let perp = vec2<f32>(-aim.y, aim.x) * flip;
-    let g_c = aim * (0.50 - recoil * 0.07);
+    let g_c = aim * (GUN_REACH - recoil * 0.07);
     let gp = vec2<f32>(dot(p - g_c, aim), dot(p - g_c, perp));
     let d_recv = sd_box(gp - vec2<f32>(0.10, 0.0), vec2<f32>(0.17, 0.075), 0.035);
     let d_barrel = sd_box(gp - vec2<f32>(0.38, 0.015), vec2<f32>(0.13, 0.04), 0.02);
@@ -649,7 +652,7 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     let hand_c = g_c + aim * 0.03 - perp * 0.06;
     let d_hand = length(p - hand_c) - 0.095;
     let shoulder = vec2<f32>(0.0, body_c.y - 0.08);
-    let d_arm_raw = sd_capsule(p, shoulder, hand_c, 0.07);
+    let d_arm_raw = sd_capsule(p, shoulder, hand_c, 0.055);
     // The arm only shows where it leaves the body.
     let d_arm = max(d_arm_raw, -d_body - 0.015);
 

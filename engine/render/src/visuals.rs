@@ -228,7 +228,9 @@ impl Visuals {
                     let p = &mut self.players[e.owner as usize % MAX_PLAYERS];
                     p.recoil = 1.0;
                     Flash {
-                        pos: e.pos + e.dir * 0.15,
+                        // The sim fires from 0.75 out; the drawn muzzle sits at
+                        // GUN_REACH + 0.53 (scene.wgsl), so the flash moves out to it.
+                        pos: e.pos + e.dir * 0.5,
                         dir: e.dir,
                         color: c,
                         radius: 0.55,
