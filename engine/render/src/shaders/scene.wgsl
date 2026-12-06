@@ -75,9 +75,14 @@ fn fs_background(i: FullscreenOut) -> @location(0) vec4<f32> {
     let tt = G.t.x;
     let centre = vec2<f32>(20.0, 11.25);
     let d = length((w - centre) / vec2<f32>(26.0, 15.0));
-    var col = mix(P.bg_b.rgb, P.bg_a.rgb, smoothstep(1.25, 0.0, d));
-    // Soft painted mottling.
-    col *= 0.86 + 0.28 * (0.5 + 0.28 * sin(w.x * 0.23 + tt * 0.07) + 0.22 * sin(w.y * 0.37 - w.x * 0.11 + 1.7));
+    let flat = P.info.w;
+    // Silhouette style: everything outside the arena is solid, like the blocks.
+    if (flat > 0.5 && (w.x < 0.0 || w.y < 0.0 || w.x > P.info.x || w.y > P.info.y)) {
+        return vec4<f32>(P.map_fill.rgb, 1.0);
+    }
+    var col = mix(P.bg_b.rgb, P.bg_a.rgb, smoothstep(1.25, mix(0.0, 0.35, flat), d));
+    // Soft painted mottling (classic themes only; the silhouette style is plain).
+    col *= mix(0.86 + 0.28 * (0.5 + 0.28 * sin(w.x * 0.23 + tt * 0.07) + 0.22 * sin(w.y * 0.37 - w.x * 0.11 + 1.7)), 1.0, flat);
 
     // Diagonal light shafts: wide soft bands across the light direction.
     let across = dot(w, vec2<f32>(-LIGHT_DIR.y, LIGHT_DIR.x));
@@ -164,13 +169,18 @@ fn fs_rect(i: RectOut) -> @location(0) vec4<f32> {
     var d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
     let cmax = min(CHAMFER, min(h.x, h.y) * 0.7);
     let cut = select(i.chamfer.x, i.chamfer.y, p.x > 0.0);
-    if (cut > 0.5 && p.y > 0.0) {
+    if (cut > 0.5 && p.y > 0.0 && P.info.w < 0.5) {
         d = max(d, (q.x + q.y + cmax) * 0.70710678);
     }
     let aa = fwidth(d) * 0.9;
     let alpha = 1.0 - smoothstep(-aa, aa, d);
     if (alpha <= 0.0) {
         discard;
+    }
+
+    // Silhouette style: one solid colour, shell included, no shading at all.
+    if (P.info.w > 0.5) {
+        return vec4<f32>(P.map_fill.rgb * alpha, alpha);
     }
 
     let w = i.world;
@@ -688,8 +698,10 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     let s_dark2 = (1.0 - smoothstep(-sa, sa, -facet(q, a3, o3))) * (1.0 - s_dark);
     fillc *= 1.0 - 0.15 * s_dark - 0.09 * s_dark2;
     fillc = mix(fillc, fillc * 1.2 + vec3<f32>(0.05), 0.55 * s_light);
+    // Silhouette style: one flat owner colour, no shards, highlight or shading.
+    fillc = mix(fillc, color, P.info.w);
     // Thin emissive rim (the HDR pass blooms this a little; the LDR pass clamps it).
-    let rim = smoothstep(-0.07, -0.01, d_body);
+    let rim = smoothstep(-0.07, -0.01, d_body) * (1.0 - 0.7 * P.info.w);
     var body = fillc * 0.95 + color * rim * 0.9;
     body = mix(body, vec3<f32>(2.0), pow(flash, 6.0));
     col = over(col, body, body_a);

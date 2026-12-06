@@ -6,7 +6,7 @@
 //!   stackshot --bot-skill easy|normal|hard|expert   bot difficulty (also LOCAL MATCH > BOT SKILL; saved)
 //!   stackshot --stress 50000        stress scene (chaos projectiles, invulnerable players)
 //!   stackshot --novsync             uncapped frame rate
-//!   stackshot --theme ice           map skin: slate-pink (default), ice, sand   [T cycles]
+//!   stackshot --theme ice           map skin: silhouette (default), slate-pink, ice, sand   [T cycles]
 //!   stackshot --shot out.png [--ticks 600] [--size 1920x1080] [--shot-frames 24]   headless screenshot
 //!   stackshot --quality low|medium|high|insane      VFX quality preset (F4 cycles at runtime)
 //!   stackshot --particles 1000000                   particle soak test (keeps ~N particles alive)
@@ -219,7 +219,7 @@ fn parse_args() -> Args {
                         a.theme = t;
                         a.theme_set = true;
                     }
-                    None => eprintln!("unknown theme {name:?}; try slate-pink, ice or sand"),
+                    None => eprintln!("unknown theme {name:?}; try silhouette, slate-pink, ice or sand"),
                 }
             }
             "--ticks" => a.ticks = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
