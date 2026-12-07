@@ -27,7 +27,8 @@ Neon Ink evolved toward simple, friendly, readable shapes. Render-side only: the
 | ![block](docs/media/art-block-ice.jpg) | ![50k](docs/media/art-stress.jpg) |
 
 - **Blob players:** wobbly flat neon bodies with faceted translucent shards (seeded per player), big oval eyes that follow the aim, a tiny mouth that reacts (neutral, "o" when firing, wavy when hurt, flat and narrowed when blocking, worried at low HP), a stubby hand with a simple gun, a jelly squash spring, and a thin ink outline. They are still drawn again after tonemapping so chaos never washes them out.
-- **Chunky flat blocks:** one solid colour per map with a lighter top face, soft inner shading, chamfered free corners and cheap-noise streaks. Collision remains plain AABBs. Three themes (`slate-pink`, `ice`, `sand`) are data in `engine/render/src/color.rs`; add one by adding a `Theme` const.
+- **Layered-shapes backdrop (default theme `shapes`):** three parallax layers of big circles, rounded squares and triangles in the dark, mid and light shades of one colour family. They drift, turn and keep sliding between shades, and every map gets its own family (dusk blue, ember, moss, grape, lagoon, amber, rose). Dark blocks with a tinted top face sit in front and still cast soft shadows.
+- **Chunky flat blocks:** one solid colour per map with a lighter top face, soft inner shading, chamfered free corners and cheap-noise streaks. Collision remains plain AABBs. Themes (`shapes`, plus the classic `slate-pink`, `ice` and `sand`) are data in `engine/render/src/color.rs`; add one by adding a `Theme` const.
 - **Navy backdrop with light:** diagonal light shafts, analytic shadow wedges cast by the blocks (no extra pass), drifting dust motes. The dot grid is gone.
 - **Rocket bullets:** capsule with a white-hot nose and a flickering owner-coloured flame. They collapse to plain dots when tiny or when the screen is crowded.
 - **Explosions as blob clusters:** bursts are overlapping soft discs fading white-hot, yellow, owner colour, plus hair-thin streak sparks. Kills add a second cluster, a hot core, a streak spray and a shockwave ring.
@@ -59,7 +60,7 @@ cargo run --release -- --bots               # watch two bots
 cargo run --release -- --stress 50000       # stress scene, perf overlay on
 cargo run --release -- --stress 250000 --novsync
 cargo run --release -- --shot out.png --ticks 900 --size 1920x1080   # headless screenshot
-cargo run --release -- --theme ice          # map skin: slate-pink (default), ice, sand
+cargo run --release -- --theme ice          # map skin: shapes (default), slate-pink, ice, sand
 cargo run --release -- --quality low|medium|high|insane              # VFX preset (default high)
 cargo run --release -- --bots --particles 1000000 --quality insane   # particle soak: keep ~1M particles alive
 cargo run --release -- --shot k.png --ticks 1490 --shot-frames 24    # screenshot after 24 live 60 fps frames

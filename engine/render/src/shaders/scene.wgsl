@@ -68,11 +68,100 @@ fn dust_motes(w: vec2<f32>, t: f32) -> f32 {
     return m;
 }
 
+// ---- Layered-shapes backdrop (theme `shapes`, P.info.w = 1).
+//
+// Three parallax layers of big shapes (circles, rounded squares, triangles) on a
+// hashed grid. Each shape drifts, turns slowly and keeps sliding between the
+// map's dark, mid and light shades, so the backdrop is always shifting colour.
+
+// Signed distance to an equilateral triangle with half-side `r` (Quilez).
+fn sd_tri(p_in: vec2<f32>, r: f32) -> f32 {
+    let k = 1.7320508;
+    var p = vec2<f32>(abs(p_in.x) - r, p_in.y + r / k);
+    if (p.x + k * p.y > 0.0) {
+        p = vec2<f32>(p.x - k * p.y, -k * p.x - p.y) * 0.5;
+    }
+    p.x -= clamp(p.x, -2.0 * r, 0.0);
+    return -length(p) * sign(p.y);
+}
+
+// Colour along the family dark -> mid -> light (s in 0..1).
+fn family(s: f32) -> vec3<f32> {
+    let a = mix(P.bg_b.rgb, P.bg_a.rgb, clamp(s * 2.0, 0.0, 1.0));
+    return mix(a, P.bg_shaft.rgb, clamp(s * 2.0 - 1.0, 0.0, 1.0));
+}
+
+fn shape_layer(w: vec2<f32>, t: f32, layer: f32, col_in: vec3<f32>) -> vec3<f32> {
+    var col = col_in;
+    let cell_size = 11.0 - layer * 3.0;
+    // Far layers drift slower (parallax), each in its own direction.
+    let drift = vec2<f32>(t * (0.22 + layer * 0.18), sin(t * 0.05 + layer * 2.0) * (1.5 + layer));
+    let q = (w + drift) / cell_size;
+    let base = floor(q);
+    let aa = fwidth(q.x) * 1.2;
+    for (var j = -1; j <= 1; j = j + 1) {
+        for (var k = -1; k <= 1; k = k + 1) {
+            let cell = base + vec2<f32>(f32(k), f32(j));
+            let h = hash21(cell + vec2<f32>(layer * 37.1, layer * 11.7));
+            if (h < 0.4) {
+                continue;
+            }
+            let h2 = hash21(cell * 1.31 + vec2<f32>(7.0 + layer, 3.0));
+            let h3 = hash21(cell * 0.73 + vec2<f32>(19.0, 5.0 + layer));
+            let c = cell + vec2<f32>(0.5) + (vec2<f32>(h2, h3) - 0.5) * 0.7;
+            let size = 0.32 + 0.38 * h2;
+            let spin = (h3 - 0.5) * 0.5;
+            let p = rot2(q - c, t * spin + h * 6.2832);
+            let kind = u32(h3 * 3.0);
+            var d: f32;
+            if (kind == 0u) {
+                d = length(p) - size;
+            } else if (kind == 1u) {
+                d = sd_box(p, vec2<f32>(size * 0.8), size * 0.2);
+            } else {
+                d = sd_tri(p, size * 1.1);
+            }
+            let a = 1.0 - smoothstep(-aa, aa, d);
+            if (a <= 0.0) {
+                continue;
+            }
+            // The shade keeps sliding through the family; nearer layers swing wider.
+            let phase = 0.5 + 0.5 * sin(t * (0.35 + 0.5 * h) + h2 * 6.2832);
+            let lo = 0.06 + 0.14 * layer;
+            let shade = family(lo + phase * (0.3 + 0.15 * layer));
+            // A slightly darker rim gives each shape a crisp edge.
+            let rim = smoothstep(-0.06, -0.01, d) * 0.25;
+            col = mix(col, shade * (1.0 - rim), a * (0.6 + 0.2 * layer));
+        }
+    }
+    return col;
+}
+
+fn shapes_background(w: vec2<f32>, t: f32) -> vec3<f32> {
+    let centre = vec2<f32>(P.info.x, P.info.y) * 0.5;
+    let d = length((w - centre) / vec2<f32>(P.info.x * 0.7, P.info.y * 0.7));
+    var col = mix(P.bg_b.rgb * 0.85, mix(P.bg_b.rgb, P.bg_a.rgb, 0.35), smoothstep(1.3, 0.0, d));
+    for (var l = 0; l < 3; l = l + 1) {
+        col = shape_layer(w, t, f32(l), col);
+    }
+    return col;
+}
+
 @fragment
 fn fs_background(i: FullscreenOut) -> @location(0) vec4<f32> {
     let clip = vec2<f32>(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
     let w = (clip - G.view.zw) / G.view.xy;
     let tt = G.t.x;
+    if (P.info.w > 0.5) {
+        var col = shapes_background(w, tt);
+        // Blocks still cast their soft shadow wedges onto the shapes.
+        col *= 1.0 - P.style.x * block_shadow(w);
+        // Outside the arena (narrow maps) the shapes sink into shadow.
+        if (w.x < 0.0 || w.y < 0.0 || w.x > P.info.x || w.y > P.info.y) {
+            col *= 0.45;
+        }
+        return vec4<f32>(col, 1.0);
+    }
     let centre = vec2<f32>(20.0, 11.25);
     let d = length((w - centre) / vec2<f32>(26.0, 15.0));
     var col = mix(P.bg_b.rgb, P.bg_a.rgb, smoothstep(1.25, 0.0, d));
