@@ -877,7 +877,7 @@ impl Front {
             Id::Theme => {
                 let n = ctx.themes.len().max(1) as i32;
                 let i = ctx.themes.iter().position(|t| *t == s.theme).unwrap_or(0) as i32;
-                s.theme = ctx.themes.get((i + d).rem_euclid(n) as usize).unwrap_or(&"slate-pink").to_string();
+                s.theme = ctx.themes.get((i + d).rem_euclid(n) as usize).unwrap_or(&"shapes").to_string();
                 true
             }
             Id::HudScale => {
@@ -2435,7 +2435,7 @@ mod tests {
             steam_note: "steam off",
             online_match: false,
             lobby_lines: &[],
-            themes: &["slate-pink", "ice", "sand"],
+            themes: &["shapes", "slate-pink", "ice", "sand"],
             gamepad_note: None,
             held_cards: &[],
         }

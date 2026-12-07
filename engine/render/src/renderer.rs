@@ -47,7 +47,7 @@ struct Palette {
     bg_shaft: [f32; 4],
     // x = shadow strength, y = shadow length (m), z = dust mote strength, w = shadow caster count
     style: [f32; 4],
-    // x, y = map size (m), z = total rect count in `rects`
+    // x, y = map size (m), z = total rect count in `rects`, w = 1 for the layered-shapes backdrop
     info: [f32; 4],
     // Map rects (min.xy, max.xy): shadow casters first (those not touching the
     // arena edge), then the shell. Used for backdrop shadows and corner chamfers.
@@ -790,18 +790,21 @@ impl Renderer {
             }
         }
         let with_a = |c: [f32; 4], a: f32| [c[0], c[1], c[2], a];
+        // [dark, mid, light, block, block_top]: per map for the shapes theme.
+        let fam = theme.colors_for(world.map_index);
         Palette {
             owner,
             arch,
-            map_fill: hex(theme.block),
-            map_rim: hex(theme.block_top),
+            map_fill: hex(fam[3]),
+            map_rim: hex(fam[4]),
             outline: hex(Style::INK),
-            bg_a: hex(theme.bg_center),
-            bg_b: hex(theme.bg_edge),
+            bg_a: hex(fam[1]),
+            bg_b: hex(fam[0]),
             map_fx: with_a(hex(theme.block_streak), theme.streaks),
-            bg_shaft: with_a(hex(theme.shaft), theme.shaft_strength),
-            style: [theme.shadow_strength, 7.0, 1.0, casters as f32],
-            info: [size.x, size.y, n as f32, 0.0],
+            // Classic: light shaft colour + strength. Shapes: the light shade.
+            bg_shaft: with_a(hex(fam[2]), theme.shaft_strength),
+            style: [theme.shadow_strength, 7.0, 1.0 - theme.shapes, casters as f32],
+            info: [size.x, size.y, n as f32, theme.shapes],
             rects,
         }
     }
