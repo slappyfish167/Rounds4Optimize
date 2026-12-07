@@ -17,12 +17,6 @@ pub fn hex(rgb: u32) -> [f32; 4] {
     [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), 1.0]
 }
 
-/// Scale an sRGB hex colour toward black (`k` = 1 keeps it).
-pub fn darken(rgb: u32, k: f32) -> u32 {
-    let ch = |s: u32| ((((rgb >> s) & 0xFF) as f32 * k).round().clamp(0.0, 255.0) as u32) << s;
-    ch(16) | ch(8) | ch(0)
-}
-
 pub fn scale(c: [f32; 4], k: f32) -> [f32; 4] {
     [c[0] * k, c[1] * k, c[2] * k, c[3]]
 }
@@ -124,12 +118,6 @@ pub struct Theme {
     /// Light shaft brightness and how dark the block shadows are (0..1).
     pub shaft_strength: f32,
     pub shadow_strength: f32,
-    /// 1 = silhouette style: solid flat blocks (no top face, chamfers or inner
-    /// shading), a plain backdrop and flat-filled players. 0 = the classic look.
-    pub flat: f32,
-    /// Backdrop colours cycled by map (a new one every fight). Empty = always
-    /// `bg_center` / `bg_edge`.
-    pub backdrops: &'static [u32],
 }
 
 impl Theme {
@@ -145,8 +133,6 @@ impl Theme {
         streaks: 0.25,
         shaft_strength: 1.0,
         shadow_strength: 0.55,
-        flat: 0.0,
-        backdrops: &[],
     };
     /// Pale ice blocks with faint blue streaks.
     pub const ICE: Theme = Theme {
@@ -160,8 +146,6 @@ impl Theme {
         streaks: 1.0,
         shaft_strength: 1.15,
         shadow_strength: 0.6,
-        flat: 0.0,
-        backdrops: &[],
     };
     /// Warm sand blocks on a deep indigo backdrop.
     pub const SAND: Theme = Theme {
@@ -175,44 +159,11 @@ impl Theme {
         streaks: 0.5,
         shaft_strength: 0.9,
         shadow_strength: 0.5,
-        flat: 0.0,
-        backdrops: &[],
     };
-    /// The default: near-black silhouette blocks on one plain, muted backdrop
-    /// colour that changes with every map. No light shafts, shadows or texture,
-    /// so the only bright things on screen are the players and their bullets.
-    pub const SILHOUETTE: Theme = Theme {
-        name: "silhouette",
-        bg_center: 0x30496A,
-        bg_edge: 0x1E2D42,
-        shaft: 0x000000,
-        block: 0x0E0D13,
-        block_top: 0x0E0D13,
-        block_streak: 0x0E0D13,
-        streaks: 0.0,
-        shaft_strength: 0.0,
-        shadow_strength: 0.0,
-        flat: 1.0,
-        backdrops: &Self::SILHOUETTE_BACKDROPS,
-    };
-    /// Muted mid-dark backdrops: dusk blue, clay, moss, plum, teal, ochre and
-    /// slate violet. Dark enough that the neon owner colours stay the brightest
-    /// thing on screen (tested below), saturated enough that each map has its
-    /// own mood.
-    pub const SILHOUETTE_BACKDROPS: [u32; 7] = [0x30496A, 0x6A3E32, 0x43552F, 0x563453, 0x2A5654, 0x655028, 0x423F69];
 
-    pub const ALL: [Theme; 4] = [Self::SILHOUETTE, Self::SLATE_PINK, Self::ICE, Self::SAND];
-    pub const NAMES: [&'static str; 4] = [Self::SILHOUETTE.name, Self::SLATE_PINK.name, Self::ICE.name, Self::SAND.name];
-    pub const DEFAULT: Theme = Self::SILHOUETTE;
-
-    /// (centre, edge) backdrop colours for the map at `map_index` in the rotation.
-    pub fn backdrop(&self, map_index: u16) -> (u32, u32) {
-        if self.backdrops.is_empty() {
-            return (self.bg_center, self.bg_edge);
-        }
-        let c = self.backdrops[map_index as usize % self.backdrops.len()];
-        (c, darken(c, 0.62))
-    }
+    pub const ALL: [Theme; 3] = [Self::SLATE_PINK, Self::ICE, Self::SAND];
+    pub const NAMES: [&'static str; 3] = [Self::SLATE_PINK.name, Self::ICE.name, Self::SAND.name];
+    pub const DEFAULT: Theme = Self::SLATE_PINK;
 
     pub fn by_name(name: &str) -> Option<Theme> {
         Self::ALL.into_iter().find(|t| t.name.eq_ignore_ascii_case(name))
@@ -285,8 +236,7 @@ mod tests {
 
     #[test]
     fn sixteen_owner_colours_are_distinct_and_readable() {
-        // Classic themes: dark backdrops, so plain luminance contrast carries it.
-        let bg = luminance(Theme::SLATE_PINK.bg_center).max(luminance(Theme::ICE.bg_center)).max(luminance(Theme::SAND.bg_center));
+        let bg = luminance(Theme::DEFAULT.bg_center).max(luminance(Theme::ICE.bg_center)).max(luminance(Theme::SAND.bg_center));
         for (name, pal, min_de) in [("default", Style::OWNERS, 25.0), ("colourblind", Style::OWNERS_COLORBLIND, 20.0)] {
             for (i, &a) in pal.iter().enumerate() {
                 // WCAG contrast against the brightest backdrop centre.
@@ -302,28 +252,6 @@ mod tests {
             uniq.dedup();
             assert_eq!(uniq.len(), OWNER_COLORS, "{name} palette has duplicates");
         }
-    }
-
-    /// The silhouette backdrops are mid-tones, so players separate from them by
-    /// their ink outline plus a clear colour difference rather than by brightness
-    /// alone.
-    #[test]
-    fn owner_colours_read_on_every_silhouette_backdrop() {
-        let ink = luminance(Style::INK);
-        for &b in &Theme::SILHOUETTE_BACKDROPS {
-            let outline = (luminance(b) + 0.05) / (ink + 0.05);
-            assert!(outline >= 1.8, "backdrop {b:06x}: ink outline contrast {outline:.2}");
-            for &o in Style::OWNERS.iter().chain(Style::OWNERS_COLORBLIND.iter()) {
-                let d = de(lab(o), lab(b));
-                assert!(d >= 30.0, "owner {o:06x} on backdrop {b:06x}: dE {d:.1}");
-            }
-            // Blocks stay near-black silhouettes against every backdrop.
-            let blocks = (luminance(b) + 0.05) / (luminance(Theme::SILHOUETTE.block) + 0.05);
-            assert!(blocks >= 1.8, "backdrop {b:06x}: block contrast {blocks:.2}");
-        }
-        assert_eq!(Theme::SILHOUETTE.backdrop(0).0, Theme::SILHOUETTE_BACKDROPS[0]);
-        assert_ne!(Theme::SILHOUETTE.backdrop(0), Theme::SILHOUETTE.backdrop(1), "each map gets its own backdrop");
-        assert_eq!(Theme::SLATE_PINK.backdrop(5), (Theme::SLATE_PINK.bg_center, Theme::SLATE_PINK.bg_edge));
     }
 
     #[test]

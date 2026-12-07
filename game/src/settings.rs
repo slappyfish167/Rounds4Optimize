@@ -19,11 +19,6 @@ pub struct Settings {
     // Video.
     pub quality: String,
     pub theme: String,
-    /// Bumped when the default art style changes, so a saved old default
-    /// theme moves to the new one (see [`Settings::sanitized`]). Missing in
-    /// older files, which reads as 0.
-    #[serde(default)]
-    pub style_version: u8,
     pub fullscreen: bool,
     pub vsync: bool,
     // Accessibility.
@@ -48,9 +43,6 @@ pub struct Settings {
     pub host_port: u16,
 }
 
-/// Current art-style revision: 1 = silhouette blocks on per-map backdrops.
-pub const STYLE_VERSION: u8 = 1;
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -59,8 +51,7 @@ impl Default for Settings {
             ui: 80,
             music: 60,
             quality: "high".into(),
-            theme: "silhouette".into(),
-            style_version: STYLE_VERSION,
+            theme: "slate-pink".into(),
             fullscreen: false,
             vsync: true,
             shake: 100,
@@ -166,12 +157,6 @@ impl Settings {
         if self.host_port == 0 {
             self.host_port = 7777;
         }
-        // Files saved before the silhouette style kept the old default theme;
-        // move them to the new default once. A deliberately picked theme stays.
-        if self.style_version < 1 && self.theme == "slate-pink" {
-            self.theme = "silhouette".into();
-        }
-        self.style_version = STYLE_VERSION;
         self
     }
 
@@ -205,14 +190,6 @@ mod tests {
         // Out-of-range values are clamped.
         let wild = Settings { shake: 250, hud_scale: 9, host_port: 0, ..Default::default() }.sanitized();
         assert_eq!((wild.shake, wild.hud_scale, wild.host_port), (100, 2, 7777));
-        // A file from before the silhouette style moves off the old default theme
-        // once, but a theme picked after that is kept.
-        let old: Settings = ron::from_str("(theme: \"slate-pink\")").unwrap();
-        assert_eq!(old.sanitized().theme, "silhouette");
-        let picked: Settings = ron::from_str("(theme: \"slate-pink\", style_version: 1)").unwrap();
-        assert_eq!(picked.sanitized().theme, "slate-pink");
-        let ice: Settings = ron::from_str("(theme: \"ice\")").unwrap();
-        assert_eq!(ice.sanitized().theme, "ice");
     }
 
     #[test]

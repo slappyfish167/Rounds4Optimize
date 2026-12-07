@@ -47,7 +47,7 @@ struct Palette {
     bg_shaft: [f32; 4],
     // x = shadow strength, y = shadow length (m), z = dust mote strength, w = shadow caster count
     style: [f32; 4],
-    // x, y = map size (m), z = total rect count in `rects`, w = flat (silhouette) style
+    // x, y = map size (m), z = total rect count in `rects`
     info: [f32; 4],
     // Map rects (min.xy, max.xy): shadow casters first (those not touching the
     // arena edge), then the shell. Used for backdrop shadows and corner chamfers.
@@ -93,12 +93,11 @@ pub struct PostSettings {
 impl Default for PostSettings {
     fn default() -> Self {
         Self {
-            // Clean and flat: no grain, barely any lens fringing, a light vignette.
-            chromatic_aberration: 0.0004,
+            chromatic_aberration: 0.0012,
             bloom_intensity: 0.5,
             exposure: 1.0,
-            grain: 0.0,
-            vignette: 0.24,
+            grain: 0.008,
+            vignette: 0.38,
             bloom_threshold: 1.0,
             bloom_knee: 0.5,
         }
@@ -797,12 +796,12 @@ impl Renderer {
             map_fill: hex(theme.block),
             map_rim: hex(theme.block_top),
             outline: hex(Style::INK),
-            bg_a: hex(theme.backdrop(world.map_index).0),
-            bg_b: hex(theme.backdrop(world.map_index).1),
+            bg_a: hex(theme.bg_center),
+            bg_b: hex(theme.bg_edge),
             map_fx: with_a(hex(theme.block_streak), theme.streaks),
             bg_shaft: with_a(hex(theme.shaft), theme.shaft_strength),
-            style: [theme.shadow_strength, 7.0, 1.0 - theme.flat, casters as f32],
-            info: [size.x, size.y, n as f32, theme.flat],
+            style: [theme.shadow_strength, 7.0, 1.0, casters as f32],
+            info: [size.x, size.y, n as f32, 0.0],
             rects,
         }
     }
