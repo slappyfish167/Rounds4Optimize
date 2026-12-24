@@ -416,6 +416,10 @@ pub struct World {
     pub visuals: VisualQueue,
     pub budgets: Budgets,
     pub stress: Option<StressConfig>,
+    /// Sandbox: one bit per player index; those players take no damage (hits,
+    /// knockback and on-hit triggers still happen). Offline only: not part of
+    /// snapshots or the checksum, and always 0 in normal and online matches.
+    pub invincible: u32,
     pub phase: RoundPhase,
     pub round: u32,
     /// Ticks since the current round started.
@@ -536,6 +540,7 @@ impl World {
             merge_hash: SpatialHash::new(map.size, 0.5, cap),
             merge_gone: Vec::with_capacity(cap),
             stress: cfg.stress,
+            invincible: 0,
             phase: RoundPhase::Fighting,
             round: 1,
             round_ticks: 0,
@@ -1534,7 +1539,7 @@ impl World {
             }
         }
         let tick = self.tick;
-        let invulnerable = self.invulnerable();
+        let invulnerable = self.invulnerable() || (pi < 32 && self.invincible & (1 << pi) != 0);
         let mode_taken = self.mode_damage_taken(pi);
         let p = &mut self.players[pi];
         if !p.alive || (p.intangible > 0.0 && kind != Dmg::Hazard) || dmg <= 0.0 {

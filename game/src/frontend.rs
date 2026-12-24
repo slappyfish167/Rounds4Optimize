@@ -53,6 +53,8 @@ pub enum Screen {
     Packs,
     /// Offline matches (pause menu): give yourself any card, or take cards back.
     GiveCards,
+    /// Sandbox match: give / take any card, invincibility, the opponent's behaviour.
+    Sandbox,
 }
 
 impl Screen {
@@ -76,6 +78,7 @@ impl Screen {
             Screen::CardPool => "CARD POOL",
             Screen::Packs => "CARD PACKS",
             Screen::GiveCards => "GIVE CARDS",
+            Screen::Sandbox => "SANDBOX",
         }
     }
 }
@@ -173,6 +176,46 @@ pub enum Cmd {
     TakeCard(String),
     /// Take back every card our player holds.
     ClearCards,
+    /// Open Steam's invite dialog for the current lobby.
+    Invite,
+    Sandbox(SandboxCmd),
+}
+
+/// Sandbox edits (the game applies them to the match world; card ids, not indices).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SandboxCmd {
+    /// Start a sandbox match (the device that asked plays).
+    Start(Source),
+    Give(String),
+    Take(String),
+    Clear,
+    /// Step which player gets the cards.
+    Target(i32),
+    /// Opponent: fighting bot <-> target dummy.
+    Opponent,
+    /// Invincibility for the target player.
+    Invincible,
+    /// Round-end card drafts on / off.
+    Drafts,
+    /// Heal, respawn and clear the arena (a fresh round; cards stay).
+    ResetRound,
+}
+
+/// What the sandbox screen shows about the match (built by the game each frame).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SandboxView {
+    /// Player receiving cards, and how many players there are.
+    pub target: usize,
+    pub players: usize,
+    /// The local player (labelled YOU).
+    pub me: usize,
+    pub opponent_bot: bool,
+    /// The target is invincible.
+    pub invincible: bool,
+    /// Losers still draft a card when a round ends.
+    pub drafts: bool,
+    /// Card ids the target holds, in pick order.
+    pub held: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +301,18 @@ enum Id {
     ClearCards,
     /// Give-cards row: index into `Front::cards`.
     Give(u16),
+    Sandbox,
+    Invite,
+    SbCards,
+    SbTarget,
+    SbOpponent,
+    SbInvincible,
+    SbDrafts,
+    SbReset,
+    SbClear,
+    SbSearch,
+    /// Index into `Front::cards`: Right / Enter gives a copy, Left takes one back.
+    SbCard(u16),
 }
 
 struct Item {
@@ -297,6 +352,10 @@ pub struct Ctx<'a> {
     pub gamepad_note: Option<&'a str>,
     /// Card ids our player holds (the give-cards screen), in pick order.
     pub held_cards: &'a [String],
+    /// In (or joining) a Steam lobby: offer INVITE FRIENDS.
+    pub steam_lobby: bool,
+    /// The match is a sandbox.
+    pub sandbox: Option<&'a SandboxView>,
 }
 
 pub struct Front {
@@ -315,6 +374,8 @@ pub struct Front {
     /// Saved named rulesets (loaded / saved by the game).
     pub presets: Vec<NamedRules>,
     pub preset_name: String,
+    /// Sandbox card search (matches names and ids).
+    pub sandbox_search: String,
     /// The cursor is on a text field: letters type instead of navigating.
     pub text_focus: bool,
     /// Sounds to play (drained by the game).
@@ -359,6 +420,7 @@ impl Front {
             rules_for: RulesFor::Local,
             presets: Vec::new(),
             preset_name: String::new(),
+            sandbox_search: String::new(),
             port_text: settings.host_port.to_string(),
             join_text: settings.last_join.clone(),
             steam_id_text: String::new(),
@@ -441,6 +503,7 @@ impl Front {
             Screen::Main => vec![
                 item(Id::Quick, "QUICK MATCH VS BOT"),
                 item(Id::Local, "LOCAL MATCH"),
+                item(Id::Sandbox, "SANDBOX (TRY ANY CARD)"),
                 item(Id::Online, "ONLINE"),
                 item(Id::Characters, "CHARACTERS"),
                 item(Id::Settings, "SETTINGS"),
@@ -481,7 +544,14 @@ impl Front {
                 v.push(item(Id::Back, "BACK"));
                 v
             }
-            Screen::Lobby => vec![item(Id::CancelLobby, "CANCEL")],
+            Screen::Lobby => {
+                let mut v = Vec::new();
+                if ctx.steam_lobby {
+                    v.push(item(Id::Invite, "INVITE FRIENDS (STEAM)"));
+                }
+                v.push(item(Id::CancelLobby, "CANCEL"));
+                v
+            }
             Screen::Settings => vec![
                 item(Id::Audio, "AUDIO"),
                 item(Id::Video, "VIDEO"),
@@ -520,8 +590,14 @@ impl Front {
             Screen::GiveCards => self.give_items(ctx),
             Screen::Pause => {
                 let mut v = vec![item(Id::Resume, "RESUME")];
-                if !ctx.online_match {
+                if ctx.sandbox.is_some() {
+                    // The sandbox menu gives cards too (to either player).
+                    v.push(item(Id::SbCards, "SANDBOX: CARDS AND CHEATS"));
+                } else if !ctx.online_match {
                     v.push(link(Id::GiveCards, "GIVE CARDS", format!("{} HELD", ctx.held_cards.len())));
+                }
+                if ctx.steam_lobby {
+                    v.push(item(Id::Invite, "INVITE FRIENDS (STEAM)"));
                 }
                 v.extend([item(Id::Settings, "SETTINGS"), item(Id::Controls, "CONTROLS")]);
                 v.push(item(Id::ToMenu, if ctx.online_match { "LEAVE MATCH" } else { "QUIT TO MENU" }));
@@ -529,6 +605,7 @@ impl Front {
                 v
             }
             Screen::Rules | Screen::Advanced | Screen::RulesPage(_) | Screen::Presets => self.rules_items(s, ctx),
+            Screen::Sandbox => self.sandbox_items(ctx),
         }
     }
 
@@ -564,7 +641,7 @@ impl Front {
         self.text_focus = items.get(cur).is_some_and(|i| i.text && i.enabled);
         if self.text_focus && !typed.is_empty() {
             let field = self.field_mut(items[cur].id);
-            let name = matches!(items[cur].id, Id::PresetName | Id::CardSearch);
+            let name = matches!(items[cur].id, Id::PresetName | Id::CardSearch | Id::SbSearch);
             let ok = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']') || (name && matches!(c, ' ' | '_'));
             for c in typed.chars().filter(ok) {
                 if field.len() < 64 {
@@ -607,7 +684,10 @@ impl Front {
                 }
                 Action::Left | Action::Right if it.value.is_some() && !it.text && !it.link && it.enabled => {
                     let d = if a == Action::Left { -1 } else { 1 };
-                    if self.adjust(it.id, d, set, ctx) {
+                    if let Some(c) = self.sandbox_step(it.id, d) {
+                        self.sfx.push(SoundId::UiMove);
+                        out.push(c);
+                    } else if self.adjust(it.id, d, set, ctx) {
                         self.sfx.push(SoundId::UiMove);
                         out.push(if it.id == Id::BotSkill { Cmd::Save } else { Cmd::Apply });
                     }
@@ -615,13 +695,22 @@ impl Front {
                 Action::Backspace if self.text_focus => {
                     self.field_mut(it.id).pop();
                 }
+                Action::Backspace if it.enabled && matches!(it.id, Id::SbCard(_)) => {
+                    if let Some(c) = self.sandbox_step(it.id, -1) {
+                        self.sfx.push(SoundId::UiBack);
+                        out.push(c);
+                    }
+                }
                 Action::Backspace if it.enabled => {
                     if let Some(c) = self.rules_erase(it.id) {
                         out.push(c);
                     }
                 }
                 Action::Confirm if it.enabled => {
-                    if it.value.is_some() && !it.text && !it.link {
+                    if let Some(c) = self.sandbox_step(it.id, 1) {
+                        self.sfx.push(SoundId::UiConfirm);
+                        out.push(c);
+                    } else if it.value.is_some() && !it.text && !it.link {
                         if self.adjust(it.id, 1, set, ctx) {
                             self.sfx.push(SoundId::UiMove);
                             out.push(if it.id == Id::BotSkill { Cmd::Save } else { Cmd::Apply });
@@ -640,12 +729,18 @@ impl Front {
                         self.claim_slot(p);
                     }
                 }
-                Action::Back | Action::Pause => {
+                Action::Back | Action::Pause | Action::Cards => {
                     if self.text_focus && a == Action::Back && src == Source::Keyboard {
                         self.text_focus = false;
                     }
                     match screen {
                         Screen::Main => {}
+                        // Opened over a sandbox match (C / Select, or the pause menu): back resumes it.
+                        Screen::Sandbox if self.stack.len() == 1 => {
+                            self.close();
+                            out.push(Cmd::Resume);
+                            self.sfx.push(SoundId::UiBack);
+                        }
                         Screen::Pause => {
                             self.close();
                             out.push(Cmd::Resume);
@@ -690,6 +785,7 @@ impl Front {
             Id::SteamLobby => &mut self.steam_id_text,
             Id::PresetName => &mut self.preset_name,
             Id::CardSearch => &mut self.card_search,
+            Id::SbSearch => &mut self.sandbox_search,
             _ => &mut self.join_text,
         }
     }
@@ -703,6 +799,9 @@ impl Front {
         match id {
             Id::Quick => Some(Cmd::Quick(src)),
             Id::Characters => Some(Cmd::Characters),
+            Id::Sandbox => Some(Cmd::Sandbox(SandboxCmd::Start(src))),
+            Id::SbCards => go(self, Screen::Sandbox),
+            Id::Invite => Some(Cmd::Invite),
             Id::Local => go(self, Screen::Local),
             Id::Online => go(self, Screen::Online),
             Id::Settings => go(self, Screen::Settings),
@@ -962,6 +1061,8 @@ impl Front {
             "UP/DOWN MOVE   RIGHT / ENTER / A: GIVE   LEFT / BACKSPACE: TAKE BACK   ESC / B BACK"
         } else if matches!(screen, Screen::CardPool | Screen::Packs) {
             "UP/DOWN MOVE   LEFT/RIGHT OR ENTER / A: TOGGLE   ESC / B BACK"
+        } else if screen == Screen::Sandbox {
+            "UP/DOWN MOVE   RIGHT / ENTER / A: GIVE   LEFT / BACKSPACE / X: TAKE   ESC / B RESUME"
         } else if screen == Screen::Local {
             "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER / A SELECT   START ON A PAD: JOIN   ESC / B BACK"
         } else {
@@ -1172,6 +1273,7 @@ impl Front {
                 format!("YOU HOLD {} CARD(S). CARDS STAY UNTIL THE MATCH ENDS", ctx.held_cards.len()),
                 "TYPE IN SEARCH TO FILTER BY NAME OR ID. ACHIEVEMENTS ARE OFF ONCE YOU GIVE CARDS".into(),
             ],
+            Screen::Sandbox => self.sandbox_info(ctx),
             _ => Vec::new(),
         }
     }
@@ -2348,6 +2450,97 @@ impl Front {
         v
     }
 
+    fn sandbox_items(&self, ctx: &Ctx) -> Vec<Item> {
+        let Some(sb) = ctx.sandbox else { return vec![item(Id::Resume, "RESUME")] };
+        let on = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
+        let who = if sb.target == sb.me {
+            format!("YOU (P{})", sb.target + 1)
+        } else {
+            format!("P{} ({})", sb.target + 1, if sb.opponent_bot { "BOT" } else { "DUMMY" })
+        };
+        let mut v = vec![
+            item(Id::Resume, "RESUME"),
+            Item { enabled: sb.players > 1, ..value(Id::SbTarget, "GIVE CARDS TO", who) },
+            value(Id::SbOpponent, "OPPONENT", if sb.opponent_bot { "FIGHTS BACK".into() } else { "TARGET DUMMY".into() }),
+            value(Id::SbInvincible, "INVINCIBLE", on(sb.invincible)),
+            value(Id::SbDrafts, "ROUND-END DRAFTS", on(sb.drafts)),
+            item(Id::SbReset, "RESET ROUND (HEAL AND RESPAWN)"),
+            Item { enabled: !sb.held.is_empty(), ..item(Id::SbClear, &format!("CLEAR CARDS ({})", sb.held.len())) },
+            Item { text: true, ..value(Id::SbSearch, "SEARCH", self.sandbox_search.clone()) },
+        ];
+        let mut group = None;
+        for (i, c) in self.cards.iter().enumerate().filter(|(_, c)| self.sandbox_match(c)) {
+            if group != Some(c.group) {
+                group = Some(c.group);
+                let title = match c.group {
+                    CardGroup::Universal => "== UNIVERSAL ==".to_string(),
+                    CardGroup::Class(cl) => format!("== CLASS: {} ==", cl.label().to_uppercase()),
+                };
+                v.push(Item { enabled: false, ..item(Id::SbSearch, &title) });
+            }
+            let tier = match (c.group, c.tier) {
+                (CardGroup::Universal, _) => String::new(),
+                (_, 0) => " ENTRY".into(),
+                (_, t) => format!(" T{t}"),
+            };
+            let label = format!("   {}  [{}{tier}]", c.name.to_uppercase(), rarity_name(c.rarity));
+            let n = sb.held.iter().filter(|h| **h == c.id).count();
+            v.push(value(Id::SbCard(i as u16), &label, format!("x{n}")));
+        }
+        if group.is_none() {
+            v.push(Item { enabled: false, ..item(Id::SbSearch, "NO CARD MATCHES THE SEARCH") });
+        }
+        v.push(item(Id::ToMenu, "QUIT TO MENU"));
+        v
+    }
+
+    /// The card matches the sandbox search (name, id or class; empty = everything).
+    fn sandbox_match(&self, c: &CardRow) -> bool {
+        let q = self.sandbox_search.trim();
+        if q.is_empty() {
+            return true;
+        }
+        let class = match c.group {
+            CardGroup::Universal => "universal".to_string(),
+            CardGroup::Class(cl) => cl.label().to_lowercase(),
+        };
+        c.name.to_lowercase().contains(q) || c.id.to_lowercase().contains(q) || class.contains(q)
+    }
+
+    fn sandbox_info(&self, ctx: &Ctx) -> Vec<String> {
+        let Some(sb) = ctx.sandbox else { return vec!["! NOT A SANDBOX MATCH".into()] };
+        let name = |id: &String| self.cards.iter().find(|c| c.id == *id).map_or_else(|| id.to_uppercase(), |c| c.name.to_uppercase());
+        let mut held = format!("P{} HOLDS {} CARD(S)", sb.target + 1, sb.held.len());
+        if !sb.held.is_empty() {
+            let last: Vec<String> = sb.held.iter().rev().take(4).map(name).collect();
+            let _ = write!(held, ": {}{}", last.join(", "), if sb.held.len() > 4 { ", ..." } else { "" });
+        }
+        let mut v = vec![held, "IN THE MATCH, C (SELECT ON A PAD) OPENS THIS MENU. NO ACHIEVEMENTS IN THE SANDBOX.".into()];
+        if !self.sandbox_search.trim().is_empty() {
+            let k = self.cards.iter().filter(|c| self.sandbox_match(c)).count();
+            v.push(format!("{k} CARD(S) MATCH \"{}\"", self.sandbox_search.trim().to_uppercase()));
+        }
+        v
+    }
+
+    /// A sandbox row was stepped (d > 0: right / confirm, d < 0: left / backspace).
+    fn sandbox_step(&self, id: Id, d: i32) -> Option<Cmd> {
+        let c = match id {
+            Id::SbCard(i) => {
+                let card = self.cards.get(i as usize)?.id.clone();
+                if d > 0 { SandboxCmd::Give(card) } else { SandboxCmd::Take(card) }
+            }
+            Id::SbTarget => SandboxCmd::Target(d),
+            Id::SbOpponent => SandboxCmd::Opponent,
+            Id::SbInvincible => SandboxCmd::Invincible,
+            Id::SbDrafts => SandboxCmd::Drafts,
+            Id::SbReset => SandboxCmd::ResetRound,
+            Id::SbClear => SandboxCmd::Clear,
+            _ => return None,
+        };
+        Some(Cmd::Sandbox(c))
+    }
+
     fn card_pool_info(&self) -> Vec<String> {
         let n = self.enabled_cards();
         let mut v = vec![
@@ -2438,6 +2631,8 @@ mod tests {
             themes: &["shapes", "slate-pink", "ice", "sand"],
             gamepad_note: None,
             held_cards: &[],
+            steam_lobby: false,
+            sandbox: None,
         }
     }
 
@@ -2994,6 +3189,91 @@ mod tests {
             let s = scroll_for(cur, 0, 10, 50);
             assert!(s <= cur && cur < s + 10);
         }
+    }
+
+    fn sandbox_ctx<'a>(sb: &'a SandboxView) -> Ctx<'a> {
+        Ctx { sandbox: Some(sb), ..ctx(&[], &[]) }
+    }
+
+    #[test]
+    fn sandbox_menu_gives_takes_and_searches_cards() {
+        let sb = SandboxView { target: 0, players: 2, me: 0, invincible: true, ..Default::default() };
+        let c = sandbox_ctx(&sb);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        f.set_card_catalog(&CardPool::builtin(), &[]);
+        // Main menu: SANDBOX is the third row and starts with the device that chose it.
+        f.reset_to(Screen::Main);
+        press(&mut f, &mut set, &c, Source::Pad(3), Action::Down);
+        press(&mut f, &mut set, &c, Source::Pad(3), Action::Down);
+        assert_eq!(press(&mut f, &mut set, &c, Source::Pad(3), Action::Confirm), vec![Cmd::Sandbox(SandboxCmd::Start(Source::Pad(3)))]);
+        // The game opens the sandbox screen over the match.
+        f.close();
+        f.open(Screen::Sandbox);
+        let k = Source::Keyboard;
+        let down = |f: &mut Front, set: &mut Settings, n: usize| {
+            for _ in 0..n {
+                press(f, set, &c, k, Action::Down);
+            }
+        };
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Right), vec![Cmd::Sandbox(SandboxCmd::Target(1))]);
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::Sandbox(SandboxCmd::Opponent)]);
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Left), vec![Cmd::Sandbox(SandboxCmd::Invincible)]);
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Right), vec![Cmd::Sandbox(SandboxCmd::Drafts)]);
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::Sandbox(SandboxCmd::ResetRound)]);
+        // CLEAR is disabled with no cards held: Down skips to SEARCH.
+        down(&mut f, &mut set, 1);
+        assert!(f.text_focus, "on the search field");
+        f.update(&[], "thick", None, &mut set, &c, 0.016);
+        assert_eq!(f.sandbox_search, "thick");
+        // Header row is skipped; the first match is Thick Skin.
+        down(&mut f, &mut set, 1);
+        let give = press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(give, vec![Cmd::Sandbox(SandboxCmd::Give("core:thick_skin".into()))]);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), give);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Left), vec![Cmd::Sandbox(SandboxCmd::Take("core:thick_skin".into()))]);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Backspace), vec![Cmd::Sandbox(SandboxCmd::Take("core:thick_skin".into()))]);
+        // A search matching nothing still leaves a usable menu.
+        f.sandbox_search = "zzzz".into();
+        let items = f.items(Screen::Sandbox, &set, &c);
+        assert!(items.iter().any(|i| i.label.contains("NO CARD MATCHES")));
+        assert!(!items.iter().any(|i| matches!(i.id, Id::SbCard(_))));
+        // Every card is listed with an empty search.
+        f.sandbox_search.clear();
+        let n = f.items(Screen::Sandbox, &set, &c).iter().filter(|i| matches!(i.id, Id::SbCard(_))).count();
+        assert_eq!(n, CardPool::builtin().len());
+        // Back resumes the match; so does Select (which opened it) on a pad.
+        assert_eq!(press(&mut f, &mut set, &c, Source::Pad(3), Action::Back), vec![Cmd::Resume]);
+        assert!(!f.active());
+        f.open(Screen::Sandbox);
+        assert_eq!(press(&mut f, &mut set, &c, Source::Pad(3), Action::Cards), vec![Cmd::Resume]);
+        assert!(!f.active());
+        // Opened from the pause menu, Back returns to it.
+        f.open(Screen::Pause);
+        f.open(Screen::Sandbox);
+        assert!(press(&mut f, &mut set, &c, k, Action::Back).is_empty());
+        assert_eq!(f.screen(), Some(Screen::Pause));
+    }
+
+    #[test]
+    fn sandbox_and_invite_rows_only_when_they_apply() {
+        let set = Settings::default();
+        let f = Front::new(&set);
+        let plain = ctx(&[], &[]);
+        let ids = |c: &Ctx, s: Screen| f.items(s, &set, c).iter().map(|i| i.id).collect::<Vec<_>>();
+        assert!(!ids(&plain, Screen::Pause).contains(&Id::SbCards));
+        assert!(!ids(&plain, Screen::Pause).contains(&Id::Invite));
+        assert!(!ids(&plain, Screen::Lobby).contains(&Id::Invite));
+        let sb = SandboxView::default();
+        let c = Ctx { steam_lobby: true, ..sandbox_ctx(&sb) };
+        assert!(ids(&c, Screen::Pause).contains(&Id::SbCards));
+        assert!(ids(&c, Screen::Pause).contains(&Id::Invite));
+        assert_eq!(ids(&c, Screen::Lobby), vec![Id::Invite, Id::CancelLobby]);
     }
 
     #[test]
