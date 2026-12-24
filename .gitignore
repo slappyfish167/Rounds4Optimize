@@ -1,6 +1,7 @@
 /target
 *.png
 !docs/**/*.png
+!tools/web/*.png
 /.claude/
 /dist/
 /tools/bench/bench_report_*.txt

@@ -69,11 +69,13 @@ pub struct HudOpts {
     pub hidden: bool,
     /// Mod problems (shown in red even with the overlay off).
     pub mod_problems: usize,
+    /// Touchscreen: hints say "tap" instead of naming keys.
+    pub touch: bool,
 }
 
 impl Default for HudOpts {
     fn default() -> Self {
-        Self { scale: 1.0, tags: false, hidden: false, mod_problems: 0 }
+        Self { scale: 1.0, tags: false, hidden: false, mod_problems: 0, touch: false }
     }
 }
 
@@ -932,6 +934,30 @@ pub fn card_hand(r: &mut Renderer, world: &World, first: usize, taken: bool) {
     }
 }
 
+/// The card (or law) under a tap at `p` on the card-pick / law-vote screens, for a `w` x `h` frame.
+pub fn pick_slot_at(world: &World, w: f32, h: f32, p: Vec2) -> Option<usize> {
+    let (n, cur) = match world.phase {
+        RoundPhase::Picking(ps) => (ps.n_offers as usize, ps.cursor as usize),
+        RoundPhase::Voting(vs) => (vs.n_options as usize, vs.cursors[0] as usize),
+        _ => return None,
+    };
+    let mut hover = [0.0; 16];
+    if let Some(c) = hover.get_mut(cur) {
+        *c = 1.0;
+    }
+    // Neighbours overlap at the corners when tilted: the nearest centre wins.
+    (0..n)
+        .filter_map(|i| {
+            let (center, angle, u) = fan(i, n, &hover, w, h);
+            let d = Vec2::from_angle(-angle).rotate(p - center).abs();
+            // A little slop: cards lift and grow while hovered, and the name sits above them.
+            let hit = d.x <= CARD_HALF.x * u * 1.1 && d.y <= CARD_HALF.y * u * 1.14;
+            hit.then(|| (i, p.distance_squared(center)))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     r: &mut Renderer,
@@ -1240,7 +1266,8 @@ pub fn build(
             // held), which decide the class cards offered. Clear of the fan and the face.
             let grey = [0.78, 0.8, 0.88, 1.0];
             let bottom = hf - 32.0 * ui;
-            for (k, hint) in ["A/D or STICK choose", "SPACE / CLICK / (A) take"].into_iter().enumerate() {
+            let hints = if opts.touch { ["TAP A CARD", "TO TAKE IT"] } else { ["A/D or STICK choose", "SPACE / CLICK / (A) take"] };
+            for (k, hint) in hints.into_iter().enumerate() {
                 let x = wf - 14.0 * ui - TextBatch::width(hint, ui);
                 r.text.draw(x, bottom + k as f32 * 11.0 * ui, ui, grey, hint);
             }
@@ -1298,7 +1325,7 @@ pub fn build(
             centered(r, 40.0 * ui, ui * 2.0, [1.0, 0.75, 0.55, 1.0], "VOTE THE NEXT ARENA LAW");
             line.clear();
             let left = VOTE_TIME.saturating_sub(vs.ticks) / 120;
-            let _ = write!(line, "{left}s    ties go to the trailing player    A/D + SPACE");
+            let _ = write!(line, "{left}s    ties go to the trailing player    {}", if opts.touch { "TAP TO VOTE" } else { "A/D + SPACE" });
             centered(r, 58.0 * ui, ui, [0.78, 0.8, 0.88, 1.0], line);
         }
         RoundPhase::MatchOver { winner, votes, timer_ticks, .. } => {
@@ -1310,7 +1337,8 @@ pub fn build(
                 line.clear();
                 let _ = write!(
                     line,
-                    "PRESS FIRE / JUMP TO KEEP PLAYING: {} MORE ROUNDS    {agreed}/{total} AGREE    {}s",
+                    "{} TO KEEP PLAYING: {} MORE ROUNDS    {agreed}/{total} AGREE    {}s",
+                    if opts.touch { "TAP" } else { "PRESS FIRE / JUMP" },
                     world.ruleset.overtime_rounds,
                     timer_ticks.div_ceil(120)
                 );
@@ -1485,6 +1513,33 @@ mod tests {
         for (i, a) in all.iter().enumerate() {
             assert!(all[i + 1..].iter().all(|b| b != a));
         }
+    }
+
+    #[test]
+    fn taps_find_the_card_under_the_finger() {
+        use ss_sim::SimConfig;
+        let mut w = World::new(SimConfig { seed: 3, ..Default::default() });
+        let (fw, fh) = (2400.0, 1080.0);
+        assert_eq!(pick_slot_at(&w, fw, fh, Vec2::new(fw * 0.5, fh * 0.445)), None, "no pick screen, no cards");
+        let mut bots = [ss_sim::bot::Bot::new(1), ss_sim::bot::Bot::new(2)];
+        for _ in 0..120 * 60 * 5 {
+            if matches!(w.phase, RoundPhase::Picking(_)) {
+                break;
+            }
+            let inputs = [bots[0].think(&w, 0), bots[1].think(&w, 1)];
+            w.step(&inputs);
+            w.visuals.clear();
+        }
+        let RoundPhase::Picking(ps) = w.phase else { panic!("expected a pick") };
+        let n = ps.n_offers as usize;
+        let mut hover = [0.0; 16];
+        hover[ps.cursor as usize] = 1.0;
+        for (fw, fh) in [(2400.0, 1080.0), (852.0, 393.0), (1280.0, 960.0)] {
+            for i in 0..n {
+                assert_eq!(pick_slot_at(&w, fw, fh, fan(i, n, &hover, fw, fh).0), Some(i), "{fw}x{fh}");
+            }
+        }
+        assert_eq!(pick_slot_at(&w, fw, fh, Vec2::new(5.0, 5.0)), None, "the backdrop is not a card");
     }
 
     #[test]

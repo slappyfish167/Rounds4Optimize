@@ -23,6 +23,9 @@ jobs:
       - run: cargo clippy -p ss_platform -p stackshot --features stackshot/steam --all-targets --release -- -D warnings
       # The Tracy profiler build (zones and plots compile in).
       - run: cargo clippy -p stackshot --features tracy --release -- -D warnings
+      # The browser build (wasm32 + WebGPU); see tools/web.
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo clippy -p stackshot --target wasm32-unknown-unknown --release -- -D warnings
 
   # The sim, netcode, mods and platform layers on every desktop OS. `golden`
   # pins exact checksums: passing on all three means Windows, macOS and Linux

@@ -356,7 +356,12 @@ pub struct Ctx<'a> {
     pub steam_lobby: bool,
     /// The match is a sandbox.
     pub sandbox: Option<&'a SandboxView>,
+    /// A touchscreen is in use (controls help, hints).
+    pub touch: bool,
 }
+
+/// The browser build: no online play, mods, fullscreen / vsync toggles or quit.
+const WEB: bool = cfg!(target_arch = "wasm32");
 
 pub struct Front {
     stack: Vec<(Screen, usize)>,
@@ -500,6 +505,10 @@ impl Front {
         let on = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
         let pct = |v: u8| format!("{v}%");
         match s {
+            // The browser build has no sockets, mod folders or window to close.
+            Screen::Main if WEB => {
+                vec![item(Id::Quick, "QUICK MATCH VS BOT"), item(Id::Local, "LOCAL MATCH"), item(Id::Settings, "SETTINGS")]
+            }
             Screen::Main => vec![
                 item(Id::Quick, "QUICK MATCH VS BOT"),
                 item(Id::Local, "LOCAL MATCH"),
@@ -572,7 +581,10 @@ impl Front {
                 value(Id::Fullscreen, "FULLSCREEN", on(set.fullscreen)),
                 value(Id::Vsync, "VSYNC", on(set.vsync)),
                 item(Id::Back, "BACK"),
-            ],
+            ]
+            .into_iter()
+            .filter(|i| !(WEB && matches!(i.id, Id::Fullscreen | Id::Vsync)))
+            .collect(),
             Screen::Access => vec![
                 value(Id::Shake, "SCREEN SHAKE", pct(set.shake)),
                 value(Id::Flashes, "FLASHES AND PULSES", pct(set.flashes)),
@@ -601,7 +613,9 @@ impl Front {
                 }
                 v.extend([item(Id::Settings, "SETTINGS"), item(Id::Controls, "CONTROLS")]);
                 v.push(item(Id::ToMenu, if ctx.online_match { "LEAVE MATCH" } else { "QUIT TO MENU" }));
-                v.push(item(Id::Quit, "QUIT GAME"));
+                if !WEB {
+                    v.push(item(Id::Quit, "QUIT GAME"));
+                }
                 v
             }
             Screen::Rules | Screen::Advanced | Screen::RulesPage(_) | Screen::Presets => self.rules_items(s, ctx),
@@ -1243,6 +1257,16 @@ impl Front {
                 v.push("PUT MODS IN ./MODS (SEE MODDING.MD); STEAM WORKSHOP ITEMS LOAD AUTOMATICALLY".into());
                 v
             }
+            Screen::Controls if ctx.touch => vec![
+                "TOUCHSCREEN".to_string(),
+                "LEFT THUMB: DRAG LEFT / RIGHT TO RUN, UP TO JUMP".into(),
+                "RIGHT THUMB: DRAG TO AIM, YOU FIRE WHILE THE STICK IS PUSHED".into(),
+                "BLOCK: TAP TO PARRY, HOLD TO BLOCK    SKILL: YOUR ABILITY    JUMP BUTTON".into(),
+                "TOP RIGHT: PAUSE".into(),
+                String::new(),
+                "CARD PICK / LAW VOTE: TAP A CARD".into(),
+                "MENUS: TAP, OR DRAG TO SCROLL".into(),
+            ],
             Screen::Controls => {
                 let mut v = vec![
                     "KEYBOARD + MOUSE".to_string(),
@@ -2633,6 +2657,7 @@ mod tests {
             held_cards: &[],
             steam_lobby: false,
             sandbox: None,
+            touch: false,
         }
     }
 

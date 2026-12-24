@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use ss_render::avatar::Look;
 
-use crate::settings::config_dir;
+use crate::settings::{read_saved, write_saved};
 
 /// Most saved characters.
 pub const MAX_CHARACTERS: usize = 32;
@@ -21,30 +21,23 @@ pub struct Wardrobe {
 }
 
 impl Wardrobe {
-    pub fn path() -> Option<std::path::PathBuf> {
-        config_dir().map(|d| d.join("characters.ron"))
-    }
+    pub const FILE: &'static str = "characters.ron";
 
     /// Load (validated); a missing or broken file gives an empty wardrobe.
     pub fn load() -> Self {
-        let Some(p) = Self::path() else { return Self::default() };
-        let Ok(s) = std::fs::read_to_string(&p) else { return Self::default() };
+        let Some(s) = read_saved(Self::FILE) else { return Self::default() };
         match ron::from_str::<Wardrobe>(&s) {
             Ok(w) => w.sanitized(),
             Err(e) => {
-                eprintln!("characters: {} is invalid ({e}); ignoring it", p.display());
+                warn!("characters: {} is invalid ({e}); ignoring it", Self::FILE);
                 Self::default()
             }
         }
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let p = Self::path().ok_or("no config directory")?;
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-        }
         let s = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default()).map_err(|e| e.to_string())?;
-        std::fs::write(&p, s).map_err(|e| e.to_string())
+        write_saved(Self::FILE, &s)
     }
 
     pub fn sanitized(mut self) -> Self {

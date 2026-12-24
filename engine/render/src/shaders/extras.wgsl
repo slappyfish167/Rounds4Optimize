@@ -342,7 +342,7 @@ fn vs_ui(@builtin(vertex_index) vi: u32, i: XIn) -> XOut {
     if (kind == 1u) {
         sx = max(abs(cos(i.c.y * PI)), 0.02);
     }
-    var pad = select(1.0, 1.25, kind == 1u || kind == 3u);
+    var pad = select(1.0, 1.25, kind == 1u || kind == 3u || kind == 7u);
     if (kind == 2u) {
         pad = 1.05;
     }
@@ -1267,6 +1267,12 @@ fn fs_ui(i: XOut) -> @location(0) vec4<f32> {
             // Faint diagonal hatching on the cover so it reads as a panel.
             let hatch = step(0.5, fract((p.x + p.y * 0.6) / 18.0));
             o = blend(o, i.d.rgb, cover * hatch * 0.05);
+        }
+        case 7u: {
+            // Touch control disc: translucent fill, soft ring just inside the edge.
+            let d = length(p) - hs.x;
+            o = blend(o, i.b.rgb, aa_fill(d, aa) * i.b.a);
+            o = blend(o, i.d.rgb, smoothstep(2.5, 0.5, abs(d + 2.0)) * i.d.a);
         }
         default: {}
     }

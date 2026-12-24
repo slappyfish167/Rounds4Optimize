@@ -60,6 +60,8 @@ pub mod uik {
     pub const WIPE: f32 = 5.0;
     /// The picker's bendy arm ([`UiBatch::arm`](super::UiBatch::arm)).
     pub const ARM: f32 = 6.0;
+    /// Translucent disc with a ring (touch controls): `b` fill rgba, `d` ring rgba, `a.z` radius.
+    pub const DISC: f32 = 7.0;
 }
 
 /// One card for [`UiBatch::card`].
