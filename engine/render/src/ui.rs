@@ -58,6 +58,33 @@ pub mod uik {
     pub const MARKER: f32 = 4.0;
     /// Full-screen phase wipe: `c.y` progress 0..1, `b` fill, `d` accent colour.
     pub const WIPE: f32 = 5.0;
+    /// The picker's bendy arm ([`UiBatch::arm`](super::UiBatch::arm)).
+    pub const ARM: f32 = 6.0;
+}
+
+/// One card for [`UiBatch::card`].
+#[derive(Clone, Copy, Debug)]
+pub struct CardInst {
+    pub center: Vec2,
+    pub half: Vec2,
+    /// Tilt in radians, clockwise, at most half a radian either way.
+    pub angle: f32,
+    /// Art colour (linear) and opacity.
+    pub color: [f32; 4],
+    /// 0 back face .. 1 front face.
+    pub flip: f32,
+    pub hover: f32,
+    pub chosen: f32,
+    /// 0 in the shade .. 1 fully lit.
+    pub lit: f32,
+    pub icon: f32,
+    /// 0 common, 1 uncommon, 2 rare.
+    pub rarity: f32,
+    pub seed: f32,
+    /// 0 card, 1 ability, 2 ability mod, 3 arena law.
+    pub kind: f32,
+    /// Animated-art motif (`CardAnim` index).
+    pub motif: f32,
 }
 
 /// Screen-space UI instances, filled by the HUD each frame.
@@ -91,6 +118,33 @@ impl UiBatch {
 
     pub fn as_slice(&self) -> &[XInst] {
         &self.items
+    }
+
+    /// A card (see `fs_ui` for how the look is built up).
+    pub fn card(&mut self, c: &CardInst) {
+        let turn = ((c.angle.clamp(-0.5, 0.5) + 0.5) * 4096.0).round();
+        self.push(XInst {
+            a: [c.center.x, c.center.y, c.half.x, c.half.y],
+            b: c.color,
+            c: [uik::CARD, c.flip, c.hover, c.icon + 64.0 * turn],
+            d: [c.rarity + 4.0 * (c.lit.clamp(0.0, 1.0) * 63.0).round(), c.seed, c.chosen, c.kind + 4.0 * c.motif],
+        });
+    }
+
+    /// A bendy arm from `shoulder` to `hand` (pixels), bowed by `bend` pixels to
+    /// its side, `width` thick. `front` draws only the fingers, which go over
+    /// the held card; without it the arm and palm go behind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm(&mut self, shoulder: Vec2, hand: Vec2, bend: f32, width: f32, angle: f32, front: bool, color: [f32; 4]) {
+        let s = shoulder - hand;
+        let mid = s * 0.5 + s.perp().normalize_or_zero() * bend;
+        let reach = s.abs().max(mid.abs()) + Vec2::splat(width * 3.0);
+        self.push(XInst {
+            a: [hand.x, hand.y, reach.x, reach.y],
+            b: color,
+            c: [uik::ARM, s.x, -s.y, mid.x],
+            d: [-mid.y, width, angle, front as u8 as f32],
+        });
     }
 
     /// Rounded panel: `center`/`half` in pixels, linear colours.

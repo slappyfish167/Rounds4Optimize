@@ -985,6 +985,18 @@ impl Card {
         }
     }
 
+    /// One line per trigger, with the exact numbers.
+    pub fn trigger_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for t in &self.triggers {
+            let acts: Vec<String> = t.actions.iter().map(|a| a.describe()).filter(|d| !d.is_empty()).collect();
+            if !acts.is_empty() {
+                out.push(format!("{}: {}", t.on.label(), acts.join(", ")));
+            }
+        }
+        out
+    }
+
     /// One line per modifier / trigger, with a polarity for colouring:
     /// +1 good, -1 bad, 0 neutral/info.
     pub fn lines(&self) -> Vec<(String, i8)> {
@@ -1009,12 +1021,7 @@ impl Card {
         for m in &self.stats {
             out.push(stat_line(*m));
         }
-        for t in &self.triggers {
-            let acts: Vec<String> = t.actions.iter().map(|a| a.describe()).filter(|d| !d.is_empty()).collect();
-            if !acts.is_empty() {
-                out.push((format!("{}: {}", t.on.label(), acts.join(", ")), 0));
-            }
-        }
+        out.extend(self.trigger_lines().into_iter().map(|l| (l, 0)));
         out
     }
 }

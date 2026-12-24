@@ -623,7 +623,7 @@ Sounds, sprites/textures, game modes, UI panels, post-processing shaders. Maps l
 
 ## M4 report: effects, cards, abilities, parry, arena laws
 
-| Card pick (flip-in, hover glow, the picker's blob watching) | Arena-law vote (markers per player, trailing player breaks ties) |
+| Card pick (cards fanned out over the picker's huge face, which holds up the highlighted one) | Arena-law vote (markers per player, trailing player breaks ties) |
 |---|---|
 | ![pick](docs/media/m4-pick.jpg) | ![vote](docs/media/m4-vote.jpg) |
 | **Volatile Map** crates/barrels, Mini-Turret, Holo-Decoy, ability pips | **First to 5**: match over after drafts and two law votes |

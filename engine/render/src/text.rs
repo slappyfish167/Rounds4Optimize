@@ -5,6 +5,7 @@
 use std::sync::LazyLock;
 
 use bytemuck::{Pod, Zeroable};
+use glam::Vec2;
 
 pub const ATLAS_W: u32 = 1024;
 pub const ATLAS_H: u32 = 512;
@@ -41,6 +42,8 @@ fn glyph(ch: char) -> usize {
 pub struct GlyphInst {
     a: [f32; 4],
     color: [f32; 4],
+    /// Cosine and sine of the tilt.
+    rot: [f32; 2],
 }
 
 /// Reusable glyph instance list. Clear and refill each frame (no allocation
@@ -48,15 +51,19 @@ pub struct GlyphInst {
 pub struct TextBatch {
     glyphs: Vec<GlyphInst>,
     cap: usize,
+    /// While set, text is turned about a pivot (pixels) by an angle (radians,
+    /// clockwise). Cleared by [`TextBatch::clear`].
+    pub tilt: Option<(Vec2, f32)>,
 }
 
 impl TextBatch {
     pub fn with_capacity(cap: usize) -> Self {
-        Self { glyphs: Vec::with_capacity(cap), cap }
+        Self { glyphs: Vec::with_capacity(cap), cap, tilt: None }
     }
 
     pub fn clear(&mut self) {
         self.glyphs.clear();
+        self.tilt = None;
     }
 
     pub fn len(&self) -> usize {
@@ -76,6 +83,10 @@ impl TextBatch {
     pub fn draw(&mut self, x: f32, y: f32, scale: f32, color: [f32; 4], s: &str) {
         let line = MAX_ADVANCE * scale;
         let (mut cx, mut cy) = (x, y);
+        let (pivot, angle) = self.tilt.unwrap_or_default();
+        let rot = Vec2::from_angle(angle);
+        let place = |x: f32, y: f32| pivot + rot.rotate(Vec2::new(x, y) - pivot);
+        let rot = rot.to_array();
         for ch in s.chars() {
             if ch == '\n' {
                 cx = x;
@@ -84,8 +95,9 @@ impl TextBatch {
             }
             let g = glyph(ch);
             if ch != ' ' && self.glyphs.len() + 2 <= self.cap {
-                self.glyphs.push(GlyphInst { a: [cx + scale, cy + scale, g as f32, scale], color: [0.0, 0.0, 0.0, color[3] * 0.85] });
-                self.glyphs.push(GlyphInst { a: [cx, cy, g as f32, scale], color });
+                let (p, s) = (place(cx, cy), place(cx + scale, cy + scale));
+                self.glyphs.push(GlyphInst { a: [s.x, s.y, g as f32, scale], color: [0.0, 0.0, 0.0, color[3] * 0.85], rot });
+                self.glyphs.push(GlyphInst { a: [p.x, p.y, g as f32, scale], color, rot });
             }
             cx += ADVANCE[g] * scale;
         }
@@ -111,6 +123,18 @@ mod tests {
             assert!(ink, "glyph {g} is empty");
         }
         assert!(('0'..='9').all(|c| ADVANCE[c as usize] == ADVANCE['0' as usize]), "digits share a width");
+    }
+
+    #[test]
+    fn tilted_text_turns_about_the_pivot() {
+        let mut t = TextBatch::with_capacity(8);
+        t.tilt = Some((Vec2::new(10.0, 10.0), std::f32::consts::FRAC_PI_2));
+        t.draw(30.0, 10.0, 1.0, [1.0; 4], "A");
+        let g = t.instances().last().unwrap();
+        // A quarter turn clockwise: right of the pivot becomes below it.
+        assert!((g.a[0] - 10.0).abs() < 1e-3 && (g.a[1] - 30.0).abs() < 1e-3, "{:?}", g.a);
+        t.clear();
+        assert!(t.tilt.is_none());
     }
 
     #[test]

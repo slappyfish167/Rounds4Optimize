@@ -24,7 +24,7 @@ Rules:
 * Gating is `CardPool::eligible(card, ability, held)`: the ability-slot rules as before, plus the class rules and `unique`. Bots, the shared
   pool, starting cards, Survival horde cards and Last Stand boss cards all draft through it.
 * Class cards are ordinary cards: they stack like any other, run through the same budgets, and are rollback-safe.
-* Card faces show the class and tier in the class colour ("PYROMANCER ENTRY", "MEDIC T2", "DUELIST CAPSTONE"); the pick screen lists the
+* Card faces show the class and tier in the class colour ("PYROMANCER ENTRY", "MEDIC T2", "DUELIST CAPSTONE"), along the bottom edge; the corner triangles show rarity (grey, blue, pink); the pick screen lists the
   picker's classes with how many cards they hold of each.
 
 | class | colour | fantasy | key tools |

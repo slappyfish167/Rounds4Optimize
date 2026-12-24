@@ -122,6 +122,8 @@ struct TextIn {
     // x, y (pixels, top-left origin), glyph index, scale
     @location(0) a: vec4<f32>,
     @location(1) color: vec4<f32>,
+    // cos, sin of the tilt (clockwise)
+    @location(2) rot: vec2<f32>,
 };
 
 struct TextOut {
@@ -137,7 +139,8 @@ fn vs_text(@builtin(vertex_index) vi: u32, inst: TextIn) -> TextOut {
     let q = quad_corner(vi) * 0.5 + 0.5; // [0,1], y up
     let corner = vec2<f32>(q.x, 1.0 - q.y);   // y down
     // A cell covers 12 units, 2 of them left of and above the glyph origin.
-    let px = inst.a.xy + (corner * 12.0 - 2.0) * inst.a.w;
+    let l = (corner * 12.0 - 2.0) * inst.a.w;
+    let px = inst.a.xy + vec2<f32>(l.x * inst.rot.x - l.y * inst.rot.y, l.x * inst.rot.y + l.y * inst.rot.x);
     var o: TextOut;
     o.clip = vec4<f32>(px.x * G.screen.z * 2.0 - 1.0, 1.0 - px.y * G.screen.w * 2.0, 0.0, 1.0);
     let g = u32(inst.a.z);

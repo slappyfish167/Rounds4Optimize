@@ -19,6 +19,7 @@ use ss_vfx::{FrameParams, Quality, Vfx, VfxGpu};
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const BLOOM_MIPS: usize = 6;
 const MAX_ARCH: usize = 64;
+const GLYPH_STRIDE: u64 = std::mem::size_of::<crate::text::GlyphInst>() as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -372,7 +373,7 @@ impl Renderer {
         let rect_attr = wgpu::vertex_attr_array![0 => Float32x4];
         let player_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
         let flash_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
-        let text_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+        let text_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2];
 
         let premul = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let p_background =
@@ -447,7 +448,7 @@ impl Renderer {
             &post,
             "vs_text",
             "fs_text",
-            &[Some(instance_layout(32, &text_attr))],
+            &[Some(instance_layout(GLYPH_STRIDE, &text_attr))],
             output_format,
             premul,
         );
@@ -507,7 +508,7 @@ impl Renderer {
         let text_cap = 8192;
         let text_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("text"),
-            size: 32 * text_cap as u64,
+            size: GLYPH_STRIDE * text_cap as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1030,7 +1031,7 @@ impl Renderer {
         if nt > 0 {
             rp.set_pipeline(&self.p_text);
             rp.set_bind_group(1, &self.font_group, &[]);
-            rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * 32));
+            rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * GLYPH_STRIDE));
             rp.draw(0..6, 0..nt as u32);
         }
         drop(rp);
@@ -1158,7 +1159,7 @@ impl Renderer {
         let nt = self.text.len().min(self.text_cap);
         if nt > 0 {
             queue.write_buffer(&self.text_buf, 0, bytemuck::cast_slice(&self.text.instances()[..nt]));
-            upload += nt as u64 * 32;
+            upload += nt as u64 * GLYPH_STRIDE;
         }
 
         let mut draws = 0u32;
@@ -1316,7 +1317,7 @@ impl Renderer {
             if nt > 0 {
                 rp.set_pipeline(&self.p_text);
                 rp.set_bind_group(1, &self.font_group, &[]);
-                rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * 32));
+                rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * GLYPH_STRIDE));
                 rp.draw(0..6, 0..nt as u32);
                 draws += 1;
             }

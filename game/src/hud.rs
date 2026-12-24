@@ -8,9 +8,9 @@ use glam::Vec2;
 use ss_render::Renderer;
 use ss_render::color::{Style, hex};
 use ss_render::text::TextBatch;
-use ss_render::ui::{XInst, uik};
+use ss_render::ui::{CardInst, XInst, uik};
 use ss_sim::World;
-use ss_sim::cards::{Card, CardAnim, CardKind, Icon};
+use ss_sim::cards::{Card, CardAnim, CardKind, Icon, stat_line};
 use ss_sim::laws::Law;
 use ss_sim::world::{PICK_REVEAL, RoundPhase, VOTE_REVEAL, VOTE_TIME, Winner};
 
@@ -465,19 +465,18 @@ fn law_color(l: Law) -> [f32; 4] {
     })
 }
 
-/// What a card slot shows. The face itself stays clean (art, name, one line);
-/// the full stat list and flavour go in the details panel of the highlighted card.
+/// What a card slot shows: art, name, a few words and the stat changes. What does
+/// not fit goes in the small plate under the highlighted card.
 struct Face<'a> {
     name: &'a str,
     tag: String,
     tag_color: [f32; 3],
-    /// The one-line effect.
+    /// What it does, in a few words (empty when the stats say it all).
     headline: String,
-    /// The main drawback, if any (red, under the headline).
-    downside: Option<String>,
-    /// Every stat / trigger line, for the details panel.
-    details: Vec<(String, i8)>,
-    flavour: &'a str,
+    /// Stat changes with their polarity (+1 good, -1 bad, 0 neutral).
+    stats: Vec<(String, i8)>,
+    /// Lines for the plate.
+    details: Vec<String>,
     color: [f32; 4],
     icon: f32,
     rarity: f32,
@@ -511,15 +510,21 @@ fn card_face(c: &Card) -> Face<'_> {
             CardKind::AbilityModifier(_) => ("ABILITY MOD".to_string(), [0.95, 0.7, 1.0]),
         },
     };
-    let (headline, downside) = c.headline();
+    let mut stats: Vec<(String, i8)> = c.stats.iter().map(|m| stat_line(*m)).collect();
+    // A headline that only repeats a stat is left out.
+    let mut headline = c.headline().0;
+    if stats.iter().any(|(s, _)| *s == headline) {
+        headline.clear();
+    }
+    let cut = stats.split_off(stats.len().min(if headline.is_empty() { 5 } else { 4 }));
+    let details = c.trigger_lines().into_iter().chain(cut.into_iter().map(|(s, _)| s)).collect();
     Face {
         name: &c.name,
         tag,
         tag_color,
         headline,
-        downside,
-        details: c.lines(),
-        flavour: &c.text,
+        stats,
+        details,
         color: parse_hex(&c.visuals.color),
         icon: face_icon(c) as u8 as f32,
         rarity: c.rarity as u8 as f32,
@@ -574,10 +579,9 @@ fn law_face(l: Law) -> Face<'static> {
         name: l.name(),
         tag: "ARENA LAW".to_string(),
         tag_color: [1.0, 0.95, 0.75],
-        headline: l.lines().join(" "),
-        downside: None,
+        headline: l.lines().join(". "),
+        stats: Vec::new(),
         details: Vec::new(),
-        flavour: "Active for 2 rounds.",
         color: law_color(l),
         icon: law_icon(l),
         rarity: 2.0,
@@ -586,121 +590,209 @@ fn law_face(l: Law) -> Face<'static> {
     }
 }
 
-/// Card size in UI units (half extents); multiply by the HUD's `u`.
-const CARD_HALF: Vec2 = Vec2::new(100.0, 128.0);
+/// Card size in UI units (half extents); multiply by the HUD's `u`. The shader
+/// measures its frame in these units too.
+const CARD_HALF: Vec2 = Vec2::new(92.0, 126.0);
 
-/// Lines of `s` wrapped to `max_chars`, at most `max_lines` (the last one
-/// ellipsised when cut).
-fn wrap_max(s: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
-    let mut w = wrap(s, max_chars);
-    if w.len() > max_lines {
-        w.truncate(max_lines);
-        if let Some(last) = w.last_mut() {
-            while last.chars().count() + 2 > max_chars && last.pop().is_some() {}
-            last.push_str("..");
+/// Text size on the card, and the distance between its lines (UI units).
+const CARD_TEXT: f32 = 1.45;
+const CARD_LINE: f32 = 14.0;
+/// Most lines of text a card face holds.
+const CARD_ROWS: usize = 6;
+
+/// `s` broken on spaces into lines at most `width` pixels wide.
+fn wrap_px(s: &str, scale: f32, width: f32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in s.split_whitespace() {
+        match out.last_mut() {
+            Some(l) if TextBatch::width(l, scale) + TextBatch::width(" ", scale) + TextBatch::width(word, scale) <= width => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => out.push(word.to_string()),
         }
     }
-    w
+    out
 }
 
-/// Draw one card (shape + text). Big animated art, the name and a one-line
-/// effect; details live in [`draw_details`].
-#[allow(clippy::too_many_arguments)]
-fn draw_card(r: &mut Renderer, face: &Face, center: Vec2, u: f32, flip: f32, hover: f32, chosen: f32, alpha: f32, seed: f32) {
-    let lift = hover * 12.0 * u + chosen * 26.0 * u;
-    let c = center - Vec2::new(0.0, lift);
-    let scale = 1.0 + hover * 0.04 + chosen * 0.08;
-    let half = CARD_HALF * u * scale;
-    r.extras.ui.push(XInst {
-        a: [c.x, c.y, half.x, half.y],
-        b: [face.color[0], face.color[1], face.color[2], alpha],
-        c: [uik::CARD, flip, hover, face.icon],
-        d: [face.rarity, seed, chosen, face.kind + 4.0 * face.anim],
+/// Where and how a card is drawn.
+#[derive(Clone, Copy)]
+struct Pose {
+    center: Vec2,
+    u: f32,
+    /// Tilt, clockwise (radians).
+    angle: f32,
+    /// 0 back .. 1 front.
+    flip: f32,
+    hover: f32,
+    /// 0 .. 1 as the card is taken.
+    chosen: f32,
+    /// 0 in the shade .. 1 lit.
+    lit: f32,
+    alpha: f32,
+    seed: f32,
+}
+
+impl Pose {
+    /// Centre and half size once lifted and grown by hovering / being taken.
+    fn grown(&self) -> (Vec2, Vec2) {
+        let up = Vec2::from_angle(self.angle).rotate(Vec2::new(0.0, -(self.hover * 8.0 + self.chosen * 14.0) * self.u));
+        (self.center + up, CARD_HALF * self.u * (1.0 + self.hover * 0.1 + self.chosen * 0.08))
+    }
+}
+
+/// Draw one card: the name above it, its picture, then a short description and
+/// the stat changes (value in green or red). The rest is in [`draw_details`].
+fn draw_card(r: &mut Renderer, face: &Face, pose: &Pose) {
+    let (c, half) = pose.grown();
+    let u = half.x / CARD_HALF.x;
+    r.extras.ui.card(&CardInst {
+        center: c,
+        half,
+        angle: pose.angle,
+        color: [face.color[0], face.color[1], face.color[2], pose.alpha],
+        flip: pose.flip,
+        hover: pose.hover,
+        chosen: pose.chosen,
+        lit: pose.lit,
+        icon: face.icon,
+        rarity: face.rarity,
+        seed: pose.seed,
+        kind: face.kind,
+        motif: face.anim,
     });
     // Text only on the front face, fading in after the flip.
-    let ta = ((flip - 0.6) / 0.3).clamp(0.0, 1.0) * alpha;
+    // and gone early when the card fades: text is drawn over every card.
+    let ta = ((pose.flip - 0.6) / 0.3).clamp(0.0, 1.0) * (pose.alpha * 2.0 - 1.0).max(0.0);
     if ta <= 0.01 {
         return;
     }
-    let small = u.round().max(1.0);
-    let top = c.y - half.y;
-    let inner = half.x * 2.0 - 16.0 * u;
-    if !face.tag.is_empty() {
-        let tw = TextBatch::width(&face.tag, small);
-        let [cr, cg, cb] = face.tag_color;
-        r.text.draw(c.x - tw * 0.5, top + half.y * 0.07 - 4.0 * small, small, [cr, cg, cb, ta], &face.tag);
+    let shade = |c: [f32; 3], dim: f32| {
+        let k = dim + (1.0 - dim) * pose.lit;
+        [c[0] * k, c[1] * k, c[2] * k, ta]
+    };
+    r.text.tilt = Some((c, pose.angle));
+    let mut centered = |y: f32, scale: f32, col: [f32; 4], s: &str| {
+        r.text.draw(c.x - TextBatch::width(s, scale) * 0.5, y, scale, col, s);
+    };
+
+    // Name, in capitals, floating above the card.
+    let name = face.name.to_uppercase();
+    let ns = (2.1 * u).min(half.x * 2.0 / TextBatch::width(&name, 1.0));
+    let tint = |c: f32| 0.72 + 0.28 * c;
+    let bright = [tint(face.color[0]), tint(face.color[1]), tint(face.color[2])];
+    centered(c.y - half.y - 11.0 * u - 8.0 * ns, ns, shade(bright, 0.3), &name);
+    // Class or kind, along the bottom edge.
+    centered(c.y + half.y - 14.0 * u, 0.95 * u, shade(face.tag_color, 0.3), &face.tag);
+
+    let (size, inner) = (CARD_TEXT * u, half.x * 2.0 - 14.0 * u);
+    let mut desc = wrap_px(&face.headline, size, inner);
+    desc.truncate(CARD_ROWS - face.stats.len());
+    let rows = desc.len() + face.stats.len();
+    // Centred between the picture and the class label.
+    let (top, bottom) = (c.y + half.y * 0.1 + 4.0 * u, c.y + half.y - 17.0 * u);
+    let mut y = (top + bottom - rows as f32 * CARD_LINE * u) * 0.5 + 2.0 * u;
+    for l in &desc {
+        centered(y, size, shade([0.94, 0.96, 1.0], 0.3), l);
+        y += CARD_LINE * u;
     }
-    // Name: as big as fits on one line, else two lines at the small size.
-    let mut y = c.y + half.y * 0.38;
-    let sizes = [small * 2.0, (small * 1.5).round(), small];
-    match sizes.iter().find(|&&s| TextBatch::width(face.name, s) <= inner) {
-        Some(&ts) => {
-            let nw = TextBatch::width(face.name, ts);
-            r.text.draw(c.x - nw * 0.5 + ts * 0.5, y + ts * 0.5, ts, [0.0, 0.0, 0.0, ta * 0.6], face.name);
-            r.text.draw(c.x - nw * 0.5, y, ts, [1.0, 1.0, 1.0, ta], face.name);
-            y += 8.0 * ts + 7.0 * u;
-        }
-        None => {
-            for l in wrap_max(face.name, (inner / (8.0 * small)).floor().max(4.0) as usize, 2) {
-                let nw = TextBatch::width(&l, small);
-                r.text.draw(c.x - nw * 0.5, y, small, [1.0, 1.0, 1.0, ta], &l);
-                y += 10.0 * small;
-            }
-            y += 5.0 * u;
-        }
+    for (txt, pol) in &face.stats {
+        let size = size.min(inner / TextBatch::width(txt, 1.0));
+        // "+80% Fire rate": the value is coloured, the stat's name is white.
+        let col = match pol {
+            1 => [0.42, 0.95, 0.3],
+            -1 => [1.0, 0.2, 0.17],
+            _ => [0.95, 0.75, 0.3],
+        };
+        let cut = txt.find(' ').filter(|_| txt.starts_with(['+', '-'])).unwrap_or(txt.len());
+        let (value, stat) = txt.split_at(cut);
+        let x = c.x - TextBatch::width(txt, size) * 0.5;
+        r.text.draw(x, y, size, shade(col, 0.3), value);
+        r.text.draw(x + TextBatch::width(value, size), y, size, shade([0.94, 0.96, 1.0], 0.3), stat);
+        y += CARD_LINE * u;
     }
-    // The one-line effect (two at most), then the drawback.
-    let max_chars = (inner / (8.0 * small)).floor().max(8.0) as usize;
-    let lift_col = |c: f32| 0.55 + 0.45 * c;
-    let accent = [lift_col(face.color[0]), lift_col(face.color[1]), lift_col(face.color[2]), ta];
-    for l in wrap_max(&face.headline, max_chars, 2) {
-        let w = TextBatch::width(&l, small);
-        r.text.draw(c.x - w * 0.5, y, small, accent, &l);
-        y += 10.0 * small;
+    r.text.tilt = None;
+}
+
+/// What the face leaves out about the highlighted card (exact trigger numbers,
+/// stats beyond the first few), in a small plate under it.
+fn draw_details(r: &mut Renderer, face: &Face, pose: &Pose, alpha: f32) {
+    if alpha <= 0.01 || face.details.is_empty() {
+        return;
     }
-    if let Some(down) = &face.downside {
-        for l in wrap_max(down, max_chars, 1) {
-            let w = TextBatch::width(&l, small);
-            r.text.draw(c.x - w * 0.5, y + 2.0 * u, small, [1.0, 0.45, 0.45, ta * 0.9], &l);
-        }
+    let (wf, u) = (r.size().0 as f32, pose.u);
+    let (c, half) = pose.grown();
+    let size = 1.1 * u;
+    let line_h = 11.5 * u;
+    let rows: Vec<String> = face.details.iter().flat_map(|l| wrap_px(l, size, 210.0 * u)).collect();
+    let w = rows.iter().map(|l| TextBatch::width(l, size)).fold(0.0, f32::max) + 20.0 * u;
+    let h = rows.len() as f32 * line_h + 9.0 * u;
+    let at = c + Vec2::from_angle(pose.angle).rotate(Vec2::new(0.0, half.y + 12.0 * u));
+    let x = at.x.clamp(w * 0.5 + 8.0 * u, (wf - w * 0.5 - 8.0 * u).max(w * 0.5));
+    r.extras.ui.panel(
+        Vec2::new(x, at.y + h * 0.5),
+        Vec2::new(w * 0.5, h * 0.5),
+        [0.0035, 0.0065, 0.014, 0.94 * alpha],
+        [face.color[0], face.color[1], face.color[2], 0.8 * alpha],
+    );
+    let mut y = at.y + 6.0 * u;
+    for l in &rows {
+        r.text.draw(x - TextBatch::width(l, size) * 0.5, y, size, [0.85, 0.9, 1.0, alpha], l);
+        y += line_h;
     }
 }
 
-/// The highlighted card's full stats and flavour, in a panel under the hand.
-fn draw_details(r: &mut Renderer, face: &Face, cx: f32, top: f32, u: f32, wf: f32, alpha: f32) {
-    if alpha <= 0.01 || (face.details.is_empty() && face.flavour.is_empty()) {
-        return;
+/// Resting place, tilt and scale of card `i` of `n`: fanned in an arc, the outer
+/// ones lower and tilted outwards. The cards beside
+/// the highlighted one (`hover`) make room for it.
+fn fan(i: usize, n: usize, hover: &[f32], wf: f32, hf: f32) -> (Vec2, f32, f32) {
+    let u = (hf / 540.0).max(0.6).min(wf / 900.0);
+    let k = i as f32 - (n as f32 - 1.0) * 0.5;
+    let gap = (226.0 * u).min((wf - 250.0 * u) / (n as f32 - 1.0).max(1.0));
+    let push: f32 = hover.iter().take(n).enumerate().map(|(j, h)| h * (i as f32 - j as f32).clamp(-1.0, 1.0)).sum();
+    (Vec2::new(wf * 0.5 + k * gap + push * 9.0 * u, hf * 0.445 + k * k * 26.0 * u), k * 0.12, u)
+}
+
+/// The pick screen's wall of paint, in a hint of `tint`.
+fn pick_backdrop(r: &mut Renderer, tint: [f32; 4]) {
+    let (w, h) = r.size();
+    let half = Vec2::new(w as f32, h as f32) * 0.5;
+    r.extras.ui.push(XInst { a: [half.x, half.y, half.x, half.y], b: [0.0, 0.0, 0.0, 0.96], c: [uik::BACKDROP, 1.0, 0.0, 0.0], d: tint });
+}
+
+/// A dealt hand with the picker behind it: a huge face at the bottom that
+/// watches card `cur`, and an arm that holds it up. `reach` 0..1 brings the arm
+/// in, `joy` 0..1 is the reaction to a card being taken.
+fn draw_hand(r: &mut Renderer, cards: &[(Face, Pose)], cur: usize, col: [f32; 4], t: f32, reach: f32, joy: f32) {
+    let (w, h) = r.size();
+    let (wf, hf) = (w as f32, h as f32);
+    let u = (hf / 540.0).max(0.6);
+    let br = 205.0 * u;
+    let head = Vec2::new(wf * 0.5, hf + br * (0.1 - 0.06 * joy));
+    let held = cards.get(cur);
+    let look = held.map_or(0.0, |(_, p)| (p.center.x - wf * 0.5) / (wf * 0.35)).clamp(-1.0, 1.0);
+    r.extras.ui.push(XInst {
+        a: [head.x, head.y, br, br],
+        b: col,
+        c: [uik::BLOB, look, 0.8, ((t * 0.4).fract() > 0.965) as u8 as f32],
+        d: [joy, 0.0, 0.0, 0.0],
+    });
+    // The others first, so the held card and its hand are never covered.
+    for (_, (face, pose)) in cards.iter().enumerate().filter(|(i, _)| *i != cur) {
+        draw_card(r, face, pose);
     }
-    let small = u.round().max(1.0);
-    let line_h = 10.0 * small;
-    let max_chars = 34usize;
-    let mut rows: Vec<(String, [f32; 4])> = Vec::new();
-    for (txt, pol) in &face.details {
-        let col = match pol {
-            1 => [0.45, 1.0, 0.55, alpha],
-            -1 => [1.0, 0.45, 0.45, alpha],
-            _ => [0.9, 0.92, 1.0, alpha],
-        };
-        for l in wrap(txt, max_chars) {
-            rows.push((l, col));
-        }
-    }
-    for l in wrap(face.flavour, max_chars) {
-        rows.push((l, [0.62, 0.64, 0.76, alpha]));
-    }
-    let w = rows.iter().map(|(l, _)| TextBatch::width(l, small)).fold(0.0, f32::max) + 24.0 * u;
-    let h = rows.len() as f32 * line_h + 14.0 * u;
-    let x = cx.clamp(w * 0.5 + 8.0 * u, (wf - w * 0.5 - 8.0 * u).max(w * 0.5));
-    r.extras.ui.panel(
-        Vec2::new(x, top + h * 0.5),
-        Vec2::new(w * 0.5, h * 0.5),
-        [0.03, 0.035, 0.06, 0.92 * alpha],
-        [face.color[0], face.color[1], face.color[2], 0.8 * alpha],
-    );
-    let mut y = top + 7.0 * u + small;
-    for (l, col) in &rows {
-        r.text.draw(x - w * 0.5 + 12.0 * u, y, small, *col, l);
-        y += line_h;
+    let Some((face, pose)) = held else { return };
+    // Grip the lower outer corner, coming round the side of the head.
+    let side = if pose.center.x < wf * 0.5 - 1.0 { -1.0 } else { 1.0 };
+    let (c, half) = pose.grown();
+    let grip = c + Vec2::from_angle(pose.angle).rotate(Vec2::new(side * (half.x + 1.0 * u), half.y * 0.62));
+    let shoulder = head + Vec2::new(side * br * 0.86, -br * 0.1);
+    let hand = shoulder.lerp(grip, reach);
+    let turn = pose.angle - side * 0.95;
+    r.extras.ui.arm(shoulder, hand, -side * 34.0 * u, 13.0 * u, turn, false, col);
+    draw_card(r, face, pose);
+    if reach > 0.8 {
+        r.extras.ui.arm(shoulder, hand, -side * 34.0 * u, 13.0 * u, turn, true, col);
     }
 }
 
@@ -776,11 +868,6 @@ fn backdrop(r: &mut Renderer, a: f32) {
     });
 }
 
-fn slot_x(i: usize, n: usize, w: f32, u: f32) -> f32 {
-    let gap = 222.0 * u;
-    w * 0.5 + (i as f32 - (n as f32 - 1.0) * 0.5) * gap
-}
-
 /// Headless review sheet: page `page` of a grid of every loaded card (faces,
 /// animated art at the current time), instead of the HUD.
 pub fn card_gallery(r: &mut Renderer, world: &World, page: usize) {
@@ -795,7 +882,7 @@ pub fn card_gallery(r: &mut Renderer, world: &World, page: usize) {
         d: [0.0; 4],
     });
     let u = (hf / 900.0).max(0.6);
-    let cell = Vec2::new(CARD_HALF.x * 2.0 + 14.0, CARD_HALF.y * 2.0 + 14.0) * u;
+    let cell = Vec2::new(CARD_HALF.x * 2.0 + 18.0, CARD_HALF.y * 2.0 + 44.0) * u;
     let cols = ((wf - 20.0 * u) / cell.x).floor().max(1.0) as usize;
     let rows = ((hf - 40.0 * u) / cell.y).floor().max(1.0) as usize;
     let per = cols * rows;
@@ -807,34 +894,41 @@ pub fn card_gallery(r: &mut Renderer, world: &World, page: usize) {
     let x0 = (wf - cols as f32 * cell.x) * 0.5 + cell.x * 0.5;
     for (k, card) in cards.iter().skip(page * per).take(per).enumerate() {
         let (cx, cy) = (k % cols, k / cols);
-        let c = Vec2::new(x0 + cx as f32 * cell.x, 30.0 * u + cell.y * 0.5 + cy as f32 * cell.y);
-        draw_card(r, &card_face(card), c, u, 1.0, 0.0, 0.0, 1.0, k as f32 * 0.37);
+        let c = Vec2::new(x0 + cx as f32 * cell.x, 42.0 * u + cell.y * 0.5 + cy as f32 * cell.y);
+        let pose = Pose { center: c, u, angle: 0.0, flip: 1.0, hover: 0.0, chosen: 0.0, lit: 1.0, alpha: 1.0, seed: k as f32 * 0.37 };
+        draw_card(r, &card_face(card), &pose);
     }
 }
 
-/// Headless review: a pick-screen hand of three cards starting at pool index
-/// `first`, laid out exactly like the real picker, the middle one highlighted
+/// Headless review: a pick-screen hand of four cards starting at pool index
+/// `first`, laid out exactly like the real picker, the second one highlighted
 /// (details panel shown) or, with `taken`, mid-way through being taken.
 pub fn card_hand(r: &mut Renderer, world: &World, first: usize, taken: bool) {
     let (w, h) = r.size();
     let (wf, hf) = (w as f32, h as f32);
-    let u = (hf / 540.0).max(0.6);
     r.text.clear();
     r.extras.ui.clear();
-    backdrop(r, 0.72);
-    let n = 3;
-    for i in 0..n {
-        let Some(card) = world.cards.cards.get(first + i) else { continue };
-        let hl = i == 1;
-        let (hover, chosen, fade) = match (taken, hl) {
-            (true, true) => (1.0, 0.55, 1.0),
-            (true, false) => (0.0, 0.0, 0.45),
-            (false, h) => (h as u8 as f32, 0.0, 1.0),
-        };
-        draw_card(r, &card_face(card), Vec2::new(slot_x(i, n, wf, u), hf * 0.47), u, 1.0, hover, chosen, fade, i as f32 * 0.37);
-    }
-    if !taken && let Some(card) = world.cards.cards.get(first + 1) {
-        draw_details(r, &card_face(card), slot_x(1, n, wf, u), hf * 0.47 + CARD_HALF.y * u + 14.0 * u, u, wf, 1.0);
+    let col = owner(1);
+    pick_backdrop(r, col);
+    let n = 4.min(world.cards.cards.len().saturating_sub(first));
+    let cur = 1;
+    let hand: Vec<(Face, Pose)> = (0..n)
+        .map(|i| {
+            let (mut center, mut angle, u) = fan(i, n, &[0.0, 1.0], wf, hf);
+            let hl = (i == cur) as u8 as f32;
+            let took = if taken { hl * 0.55 } else { 0.0 };
+            if took > 0.0 {
+                center = center.lerp(Vec2::new(wf * 0.5, hf * 0.45), took);
+                angle *= 1.0 - took;
+            }
+            let alpha = if taken && i != cur { 0.45 } else { 1.0 };
+            let seed = i as f32 * 0.37;
+            (card_face(&world.cards.cards[first + i]), Pose { center, u, angle, flip: 1.0, hover: hl, chosen: took, lit: hl, alpha, seed })
+        })
+        .collect();
+    draw_hand(r, &hand, cur, col, 0.5, 1.0, if taken { 0.55 } else { 0.0 });
+    if !taken && let Some((face, pose)) = hand.get(cur) {
+        draw_details(r, face, pose, 1.0);
     }
 }
 
@@ -1091,86 +1185,81 @@ pub fn build(
             menu.ease(None, dt);
         }
         RoundPhase::Picking(ps) => {
-            backdrop(r, 0.72);
             let picker = ps.picker as usize;
             let t = (ps.ticks as f32 + alpha) / 120.0;
             menu.ease(if ps.chosen.is_none() { Some(ps.cursor) } else { ps.chosen }, dt);
             let n = ps.n_offers as usize;
             let reveal = ps.chosen.map(|_| (ps.chosen_ticks as f32 / PICK_REVEAL as f32).clamp(0.0, 1.0)).unwrap_or(0.0);
-            // Big blob peeking from the bottom, looking at the highlighted card.
-            let look_x = (slot_x(ps.cursor as usize, n, wf, u) - wf * 0.5) / (wf * 0.5);
             let col = owner(picker);
-            let br = 120.0 * u;
-            r.extras.ui.push(XInst {
-                a: [wf * 0.5, hf + br * 0.35, br, br],
-                b: col,
-                c: [uik::BLOB, look_x * 1.4, 0.9, ((t * 0.9).fract() > 0.96) as u8 as f32],
-                d: [0.0; 4],
-            });
+            pick_backdrop(r, col);
+            let cur = ps.chosen.unwrap_or(ps.cursor) as usize;
+            let mut hand: Vec<(Face, Pose)> = Vec::with_capacity(n);
             for i in 0..n {
                 let Some(card) = world.cards.get(ps.offers[i]) else { continue };
-                let face = card_face(card);
                 // Dealt up from below one after another, then flipped face up.
                 let (deal, flip) = deal_in(t, i);
                 let is_chosen = ps.chosen == Some(i as u8);
-                let fade = if ps.chosen.is_some() && !is_chosen { 1.0 - reveal } else { 1.0 };
                 let chosen = if is_chosen { reveal.clamp(0.2, 1.0) } else { 0.0 };
-                let mut cy = hf * 0.47 + if ps.chosen.is_some() && !is_chosen { reveal * 40.0 * u } else { 0.0 };
-                cy += (1.0 - deal) * hf * 0.75;
-                // The taken card glides to centre stage.
-                let mut cx = slot_x(i, n, wf, u);
+                let (mut center, mut angle, u) = fan(i, n, &menu.hover, wf, hf);
+                center.y += (1.0 - deal) * hf * 0.95;
+                let mut alpha = 1.0;
                 if is_chosen {
+                    // The taken card glides to centre stage and straightens up.
                     let e = reveal * reveal * (3.0 - 2.0 * reveal);
-                    cx += (wf * 0.5 - cx) * e;
+                    center = center.lerp(Vec2::new(wf * 0.5, hf * 0.45), e);
+                    angle *= 1.0 - e;
+                } else if ps.chosen.is_some() {
+                    center.y += reveal * 60.0 * u;
+                    alpha = 1.0 - reveal;
                 }
-                draw_card(r, &face, Vec2::new(cx, cy), u, flip, menu.hover[i], chosen, fade, i as f32 * 0.37 + ps.offers[i] as f32 * 0.11);
+                let hover = menu.hover[i];
+                let seed = i as f32 * 0.37 + ps.offers[i] as f32 * 0.11;
+                hand.push((card_face(card), Pose { center, u, angle, flip, hover, chosen, lit: hover, alpha, seed }));
             }
-            // Full stats of the highlighted card, under the hand (hidden once one is taken).
-            let cur = ps.cursor as usize;
+            // The arm swings over to each newly highlighted card.
+            let held = menu.hover.get(cur).copied().unwrap_or(1.0) * deal_in(t, cur).1;
+            draw_hand(r, &hand, cur, col, t, held, reveal);
             if ps.chosen.is_none()
-                && cur < n
-                && let Some(card) = world.cards.get(ps.offers[cur])
+                && let Some((face, pose)) = hand.get(cur)
             {
-                let (deal, flip) = deal_in(t, cur);
-                let a = ((flip - 0.8) / 0.2).clamp(0.0, 1.0) * deal.min(1.0) * menu.hover.get(cur).copied().unwrap_or(1.0).max(0.6);
-                let top = hf * 0.47 + CARD_HALF.y * u + 14.0 * u;
-                draw_details(r, &card_face(card), slot_x(cur, n, wf, u), top, u, wf, a);
+                draw_details(r, face, pose, ((held - 0.7) / 0.3).clamp(0.0, 1.0));
             }
             line.clear();
             let _ = write!(line, "{} PICKS A CARD", name(picker));
-            centered(r, 40.0 * ui, ui * 2.0, col, line);
+            // The taken card needs the room.
+            let a = 1.0 - (reveal * 4.0).min(1.0);
+            centered(r, 40.0 * ui, ui * 2.0, [col[0], col[1], col[2], a], line);
             if n > world.ruleset.offers as usize && ps.shared == 0 {
                 line.clear();
                 let _ = write!(line, "UNDERDOG: {n} CHOICES");
-                centered(r, 62.0 * ui, ui, [1.0, 0.85, 0.4, 1.0], line);
+                centered(r, 58.0 * ui, ui, [1.0, 0.85, 0.4, a], line);
             } else if ps.shared > 0 {
-                centered(r, 62.0 * ui, ui, [0.7, 0.85, 1.0, 1.0], "SHARED POOL: TAKEN CARDS ARE GONE");
+                centered(r, 58.0 * ui, ui, [0.7, 0.85, 1.0, a], "SHARED POOL: TAKEN CARDS ARE GONE");
             }
-            centered(r, 72.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], "A/D or STICK choose    SPACE / CLICK / (A) take");
-            // The picker's classes (class cards held), which decide the class cards offered.
+            // Controls bottom right; bottom left the picker's classes (class cards
+            // held), which decide the class cards offered. Clear of the fan and the face.
+            let grey = [0.78, 0.8, 0.88, 1.0];
+            let bottom = hf - 32.0 * ui;
+            for (k, hint) in ["A/D or STICK choose", "SPACE / CLICK / (A) take"].into_iter().enumerate() {
+                let x = wf - 14.0 * ui - TextBatch::width(hint, ui);
+                r.text.draw(x, bottom + k as f32 * 11.0 * ui, ui, grey, hint);
+            }
             let counts = world.cards.class_counts(&world.players[picker].cards);
-            let joined: Vec<(String, [f32; 4])> = ss_sim::cards::CardClass::ALL
-                .iter()
-                .filter(|cl| counts[**cl as usize] > 0)
-                .map(|cl| (format!(" {} x{}", cl.label().to_uppercase(), counts[*cl as usize]), parse_hex(cl.color())))
-                .collect();
-            let head = if joined.is_empty() {
-                format!("NO CLASS YET: PICK AN ENTRY CARD TO JOIN ONE (UP TO {})", ss_sim::cards::MAX_CLASSES)
-            } else {
-                "CLASSES:".to_string()
-            };
-            let total = TextBatch::width(&head, ui) + joined.iter().map(|(t, _)| TextBatch::width(t, ui)).sum::<f32>();
-            let mut x = wf * 0.5 - total * 0.5;
-            let y = 84.0 * ui;
-            r.text.draw(x, y, ui, [0.7, 0.74, 0.86, 1.0], &head);
-            x += TextBatch::width(&head, ui);
-            for (t, c) in &joined {
-                r.text.draw(x, y, ui, *c, t);
-                x += TextBatch::width(t, ui);
+            let mut held = ss_sim::cards::CardClass::ALL.iter().filter(|cl| counts[**cl as usize] > 0).peekable();
+            if held.peek().is_none() {
+                r.text.draw(14.0 * ui, bottom, ui, grey, "NO CLASS YET");
+                line.clear();
+                let _ = write!(line, "An ENTRY card joins one (up to {})", ss_sim::cards::MAX_CLASSES);
+                r.text.draw(14.0 * ui, bottom + 11.0 * ui, ui, grey, line);
+            }
+            for (k, cl) in held.enumerate() {
+                line.clear();
+                let _ = write!(line, "{} x{}", cl.label().to_uppercase(), counts[*cl as usize]);
+                r.text.draw(14.0 * ui, bottom + (1.0 - k as f32) * 11.0 * ui, ui, parse_hex(cl.color()), line);
             }
         }
         RoundPhase::Voting(vs) => {
-            backdrop(r, 0.72);
+            pick_backdrop(r, [1.0, 0.75, 0.55, 1.0]);
             let t = (vs.ticks as f32 + alpha) / 120.0;
             let n = vs.n_options as usize;
             let reveal = vs.result.map(|_| (vs.result_ticks as f32 / VOTE_REVEAL as f32).clamp(0.0, 1.0)).unwrap_or(0.0);
@@ -1182,25 +1271,21 @@ pub fn build(
                 let won = vs.result == Some(i as u8);
                 let fade = if vs.result.is_some() && !won { 1.0 - reveal * 0.8 } else { 1.0 };
                 let chosen = if won { reveal.max(0.2) } else { 0.0 };
-                let x = slot_x(i, n, wf, u);
-                draw_card(
-                    r,
-                    &face,
-                    Vec2::new(x, hf * 0.47 + (1.0 - deal) * hf * 0.75),
-                    u,
-                    flip,
-                    menu.hover[i],
-                    chosen,
-                    fade,
-                    i as f32 * 0.5 + 3.0,
-                );
+                let (mut center, angle, u) = fan(i, n, &menu.hover, wf, hf);
+                center.y += (1.0 - deal) * hf * 0.95;
+                let hover = menu.hover[i];
+                // Everyone is choosing at once: nothing is left fully in the shade.
+                let lit = 0.45 + 0.55 * hover;
+                let pose = Pose { center, u, angle, flip, hover, chosen, lit, alpha: fade, seed: i as f32 * 0.5 + 3.0 };
+                draw_card(r, &face, &pose);
+                let under = center + Vec2::from_angle(angle).rotate(Vec2::new(0.0, 160.0 * u));
                 // Vote markers under the card: filled = voted, hollow = still choosing.
                 let np = world.players.len().min(vs.votes.len());
                 for p in 0..np {
                     let voted = vs.votes[p] == i as u8;
                     let hovering = vs.votes[p] == u8::MAX && vs.cursors[p] == i as u8;
                     if voted || hovering {
-                        let m = marker_pos(p, np, x, hf * 0.47 + 150.0 * u, u);
+                        let m = marker_pos(p, np, under.x, under.y, u);
                         r.extras.ui.push(XInst {
                             a: [m.x, m.y, 7.0 * u, 7.0 * u],
                             b: owner(p),
@@ -1214,7 +1299,7 @@ pub fn build(
             line.clear();
             let left = VOTE_TIME.saturating_sub(vs.ticks) / 120;
             let _ = write!(line, "{left}s    ties go to the trailing player    A/D + SPACE");
-            centered(r, 62.0 * ui, ui, [0.7, 0.74, 0.86, 1.0], line);
+            centered(r, 58.0 * ui, ui, [0.78, 0.8, 0.88, 1.0], line);
         }
         RoundPhase::MatchOver { winner, votes, timer_ticks, .. } => {
             backdrop(r, 0.6);
@@ -1410,5 +1495,25 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), ss_sim::MAX_PLAYERS);
+    }
+
+    /// Every built-in card and law fits on its face: nothing is cut off, and no
+    /// line has to be squeezed much to fit the width.
+    #[test]
+    fn card_faces_hold_their_text() {
+        let pool = ss_sim::cards::CardPool::builtin();
+        let inner = CARD_HALF.x * 2.0 - 14.0;
+        let check = |f: Face| {
+            let desc = wrap_px(&f.headline, CARD_TEXT, inner);
+            assert!(!desc.is_empty() || !f.stats.is_empty(), "{} says nothing", f.name);
+            assert!(desc.len() + f.stats.len() <= CARD_ROWS, "{}: too many lines {desc:?} {:?}", f.name, f.stats);
+            for l in desc.iter().chain(f.stats.iter().map(|s| &s.0)) {
+                assert!(TextBatch::width(l, CARD_TEXT) <= inner * 1.1, "{}: too wide {l:?}", f.name);
+            }
+            assert!(TextBatch::width(&f.name.to_uppercase(), 1.3) <= CARD_HALF.x * 2.0, "{}: name too long", f.name);
+            assert!(TextBatch::width(&f.tag, 0.95) <= (CARD_HALF.x - 17.0) * 2.0, "{}: label too long", f.tag);
+        };
+        pool.cards.iter().map(card_face).for_each(check);
+        Law::ALL.into_iter().map(law_face).for_each(check);
     }
 }
