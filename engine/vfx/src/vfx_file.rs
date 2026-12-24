@@ -239,6 +239,7 @@ impl EffectFile {
             return Err("non-finite value or mag_ref <= 0".into());
         }
         Ok(EffectDef {
+            kick: 0.0,
             emits,
             mag_ref: self.mag_ref,
             mag_clamp: [self.mag_clamp[0].max(0.0), self.mag_clamp[1].clamp(0.0, 20.0)],

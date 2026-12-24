@@ -74,9 +74,25 @@ pub enum Stat {
     ReflectDamage,
     /// Largest single hit you can take, as a fraction of Max HP.
     DamageCap,
+    /// Targets each bullet passes through before it stops (API 1.5).
+    Pierce,
+    /// Bullets gain this fraction of their base size and damage per second of
+    /// flight, up to [`crate::projectile::GROWTH_MAX`] times (API 1.5).
+    BulletGrowth,
+    /// Body scale: hitbox and look, 1 = normal. The movement box stays the same,
+    /// so no size can get a player stuck in a map (API 1.5).
+    PlayerSize,
+    /// HP regenerated per second (API 1.5).
+    Regen,
+    /// Fraction (0..0.9) of each hit that is taken over the next seconds instead of at once (API 1.5).
+    DelayedDamage,
+    /// Extra lives per round (per life in respawn modes): revive instead of dying (API 1.5).
+    Revives,
+    /// > 0: full-auto gun (hold to keep firing). Guns are semi-auto by default (API 1.6).
+    FullAuto,
 }
 
-pub const STAT_COUNT: usize = Stat::DamageCap as usize + 1;
+pub const STAT_COUNT: usize = Stat::FullAuto as usize + 1;
 
 impl Stat {
     /// Human label for card text.
@@ -114,6 +130,13 @@ impl Stat {
             Stat::ReflectSpeed => "Reflect speed",
             Stat::ReflectDamage => "Reflect damage",
             Stat::DamageCap => "Max single hit",
+            Stat::Pierce => "Pierce",
+            Stat::BulletGrowth => "Bullet growth/s",
+            Stat::PlayerSize => "Body size",
+            Stat::Regen => "HP/s regen",
+            Stat::DelayedDamage => "of damage taken slowly",
+            Stat::Revives => "Revive",
+            Stat::FullAuto => "Full auto",
         }
     }
 
@@ -121,7 +144,7 @@ impl Stat {
     pub fn polarity(self) -> i8 {
         match self {
             Stat::ReloadTime | Stat::BlockCooldown | Stat::Drag | Stat::AbilityCooldown | Stat::DamageCap => -1,
-            Stat::Spread | Stat::BulletGravity | Stat::Trail | Stat::Glow => 0,
+            Stat::Spread | Stat::BulletGravity | Stat::Trail | Stat::Glow | Stat::PlayerSize => 0,
             _ => 1,
         }
     }
@@ -131,6 +154,14 @@ impl Stat {
 pub enum Modifier {
     Add(Stat, f32),
     Mul(Stat, f32),
+}
+
+impl Modifier {
+    pub fn stat(self) -> Stat {
+        match self {
+            Modifier::Add(s, _) | Modifier::Mul(s, _) => s,
+        }
+    }
 }
 
 /// Events a trigger can listen to. Same order as `events::EventKind`.
@@ -270,6 +301,14 @@ pub enum Action {
     /// Speed the holder up by `amount` (0.5 = +50% run speed) for `seconds`. The
     /// strongest active haste applies; refreshing extends it.
     Haste { amount: f32, seconds: f32 },
+    /// Freeze every opponent within `radius` metres of the event for `seconds` (API 1.5).
+    FreezeArea { radius: f32, seconds: f32 },
+    /// Teleport the holder up to `distance` metres toward where they aim, stopping
+    /// short of walls (no phasing through them). Capped at [`MAX_BLINK`] (API 1.5).
+    Blink { distance: f32 },
+    /// Turn the holder invisible for `seconds` (capped at [`MAX_CLOAK`]): homing
+    /// bullets, zaps and bots lose track of them. Firing breaks it (API 1.5).
+    Cloak { seconds: f32 },
     /// Run a mod's WASM script: `name` is `"modid:script"`. Batched once per tick per mod.
     Script {
         #[serde(deserialize_with = "de_script")]
@@ -319,6 +358,45 @@ fn de_script<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ScriptRef, D::Err
 }
 
 impl Action {
+    /// A few words for the card face ("explode", "split x3"); `None` = cosmetic.
+    pub fn short(&self) -> Option<String> {
+        Some(match *self {
+            Action::Split { count, .. } => format!("split x{count}"),
+            Action::Ring { count, .. } => format!("{count}-bullet nova"),
+            Action::Explode { .. } => "explode".to_string(),
+            Action::Zap { .. } => "zap a foe".to_string(),
+            Action::Heal { .. } => "heal".to_string(),
+            Action::Slow { .. } => "slow them".to_string(),
+            Action::Burn { .. } => "set ablaze".to_string(),
+            Action::Bolt { .. } => "free bolt".to_string(),
+            Action::Reload { bullets: 0 } => "full reload".to_string(),
+            Action::Reload { bullets } => format!("+{bullets} ammo"),
+            Action::ReduceCooldown { block_frac, .. } if block_frac >= 1.0 => "reset block".to_string(),
+            Action::ReduceCooldown { .. } => "cut cooldowns".to_string(),
+            Action::Fuse { .. } => "leave a bomb".to_string(),
+            Action::Field { field, .. } => match field {
+                CardField::SlowBullets => "slow-time field",
+                CardField::SlowPlayers => "slow zone",
+                CardField::Attract => "gravity well",
+                CardField::Erase => "null field",
+            }
+            .to_string(),
+            Action::Freeze { .. } => "freeze them".to_string(),
+            Action::FreezeArea { .. } => "freeze nearby".to_string(),
+            Action::Blink { .. } => "teleport".to_string(),
+            Action::Cloak { .. } => "go invisible".to_string(),
+            Action::ClearEnemyProjectiles => "wipe enemy shots".to_string(),
+            Action::Laser { .. } => "counter-laser".to_string(),
+            Action::ChargeShot { .. } => "charge next shot".to_string(),
+            Action::AoeImmunity { .. } => "blast immunity".to_string(),
+            Action::Equalize { .. } => "jam the leader".to_string(),
+            Action::Recoil { .. } => "recoil hop".to_string(),
+            Action::Haste { .. } => "speed burst".to_string(),
+            Action::Script { .. } => "special effect".to_string(),
+            Action::Vfx { .. } => return None,
+        })
+    }
+
     pub fn describe(&self) -> String {
         match *self {
             Action::Split { count, .. } => format!("split into {count}"),
@@ -369,7 +447,10 @@ impl Action {
                 };
                 format!("{what} {seconds:.1}s")
             }
-            Action::Freeze { seconds } => format!("freeze shooter {seconds:.1}s"),
+            Action::Freeze { seconds } => format!("freeze {seconds:.1}s"),
+            Action::FreezeArea { radius, seconds } => format!("freeze foes within {radius:.0}m {seconds:.1}s"),
+            Action::Blink { distance } => format!("teleport {distance:.0}m"),
+            Action::Cloak { seconds } => format!("invisible {seconds:.1}s"),
             Action::ClearEnemyProjectiles => "clear all enemy shots".to_string(),
             Action::Laser { damage_frac } => format!("counter-laser {:.0}%", damage_frac * 100.0),
             Action::ChargeShot { damage_mul, .. } => format!("next shot +{:.0}%", (damage_mul - 1.0) * 100.0),
@@ -602,6 +683,172 @@ pub struct CardVisuals {
     /// Mod bullet shader style, `"modid:style"` (a `shaders/style.wgsl` snippet).
     #[serde(default)]
     pub bullet_style: Option<String>,
+    /// Animated card art. Optional: when missing, [`Card::anim`] picks one from
+    /// the card's effects, stats, icon and category, so every card animates.
+    #[serde(default)]
+    pub anim: Option<CardAnim>,
+    /// One-line effect shown on the card face (keep it under ~22 characters).
+    /// Optional: when missing, [`Card::headline`] writes one from the effects.
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+/// Animated card-art motifs, drawn procedurally by the renderer. Display only:
+/// the simulation never reads them. Declaration order is the shader's motif id,
+/// so **append only**.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CardAnim {
+    /// A bullet ricocheting around the frame.
+    Ricochet,
+    /// A fan of bullets fired in waves.
+    Volley,
+    /// A heavy slug slamming in with a shockwave.
+    Impact,
+    /// Missiles curving onto a target.
+    Seeker,
+    /// A bullet forking into children.
+    Split,
+    /// A ring of bullets bursting outward.
+    Nova,
+    /// A pulsing explosion.
+    Blast,
+    /// Crackling lightning arcs.
+    Arc,
+    /// Rising flames and embers.
+    Fire,
+    /// Drifting snow and growing frost.
+    Frost,
+    /// A heartbeat line and rising crosses.
+    Heal,
+    /// A hex shield rippling under hits.
+    Shield,
+    /// Streaking speed lines.
+    Speed,
+    /// Spinning gears and a sweeping hand.
+    Gears,
+    /// A ghost fading in and out.
+    Ghost,
+    /// Little drones orbiting.
+    Drones,
+    /// A swirling gravity vortex.
+    Vortex,
+    /// A sweeping laser beam.
+    Beam,
+    /// Glitchy colour noise.
+    Chaos,
+    /// A swinging chain and hook.
+    Hook,
+    /// A bullet swelling up.
+    Grow,
+    /// Energy gathering into a point.
+    Charge,
+}
+
+impl CardAnim {
+    pub const ALL: [CardAnim; 22] = [
+        CardAnim::Ricochet,
+        CardAnim::Volley,
+        CardAnim::Impact,
+        CardAnim::Seeker,
+        CardAnim::Split,
+        CardAnim::Nova,
+        CardAnim::Blast,
+        CardAnim::Arc,
+        CardAnim::Fire,
+        CardAnim::Frost,
+        CardAnim::Heal,
+        CardAnim::Shield,
+        CardAnim::Speed,
+        CardAnim::Gears,
+        CardAnim::Ghost,
+        CardAnim::Drones,
+        CardAnim::Vortex,
+        CardAnim::Beam,
+        CardAnim::Chaos,
+        CardAnim::Hook,
+        CardAnim::Grow,
+        CardAnim::Charge,
+    ];
+
+    /// The motif an effect action suggests (`None` = no strong look).
+    pub fn for_action(a: &Action) -> Option<CardAnim> {
+        Some(match a {
+            Action::Split { .. } => CardAnim::Split,
+            Action::Ring { .. } => CardAnim::Nova,
+            Action::Explode { .. } | Action::Fuse { .. } => CardAnim::Blast,
+            Action::Zap { .. } | Action::Bolt { .. } => CardAnim::Arc,
+            Action::Heal { .. } => CardAnim::Heal,
+            Action::Slow { .. } | Action::Freeze { .. } | Action::FreezeArea { .. } => CardAnim::Frost,
+            Action::Burn { .. } => CardAnim::Fire,
+            Action::Reload { .. } | Action::ReduceCooldown { .. } => CardAnim::Gears,
+            Action::Field { field: CardField::Attract, .. } => CardAnim::Vortex,
+            Action::Field { field: CardField::SlowBullets | CardField::SlowPlayers, .. } => CardAnim::Frost,
+            Action::Field { field: CardField::Erase, .. } | Action::ClearEnemyProjectiles | Action::AoeImmunity { .. } => CardAnim::Shield,
+            Action::Laser { .. } => CardAnim::Beam,
+            Action::ChargeShot { .. } => CardAnim::Charge,
+            Action::Equalize { .. } | Action::Script { .. } => CardAnim::Chaos,
+            Action::Recoil { .. } | Action::Haste { .. } | Action::Blink { .. } => CardAnim::Speed,
+            Action::Cloak { .. } => CardAnim::Ghost,
+            Action::Vfx { .. } => return None,
+        })
+    }
+
+    /// The motif a stat suggests (`None` = cosmetic / no strong look).
+    pub fn for_stat(s: Stat) -> Option<CardAnim> {
+        Some(match s {
+            Stat::Damage | Stat::Knockback | Stat::DamageCap | Stat::Pierce => CardAnim::Impact,
+            Stat::BulletSize | Stat::BulletGrowth | Stat::PlayerSize => CardAnim::Grow,
+            Stat::Bounces => CardAnim::Ricochet,
+            Stat::BulletsPerShot | Stat::Spread => CardAnim::Volley,
+            Stat::FireRate | Stat::FullAuto | Stat::Ammo | Stat::ReloadTime | Stat::AbilityCooldown | Stat::AbilityCharges => {
+                CardAnim::Gears
+            }
+            Stat::Homing => CardAnim::Seeker,
+            Stat::BulletGravity | Stat::AbilityAoe | Stat::AbilityKnockback => CardAnim::Vortex,
+            Stat::BulletSpeed | Stat::Lifetime | Stat::Drag => CardAnim::Beam,
+            Stat::MaxHp | Stat::Regen | Stat::Revives | Stat::DelayedDamage => CardAnim::Heal,
+            Stat::RunSpeed | Stat::JumpPower | Stat::AirJumps => CardAnim::Speed,
+            Stat::BlockCooldown | Stat::ParryWindow | Stat::ReflectSpeed | Stat::ReflectDamage => CardAnim::Shield,
+            Stat::DeployableHp | Stat::DeployableDuration | Stat::DeployableExplode => CardAnim::Drones,
+            Stat::Trail | Stat::Glow => return None,
+        })
+    }
+
+    /// The motif an icon suggests.
+    pub fn for_icon(i: Icon) -> CardAnim {
+        match i {
+            Icon::Bullets => CardAnim::Volley,
+            Icon::Bounce => CardAnim::Ricochet,
+            Icon::Burst => CardAnim::Blast,
+            Icon::Bolt => CardAnim::Arc,
+            Icon::Heart => CardAnim::Heal,
+            Icon::Snow => CardAnim::Frost,
+            Icon::Flame => CardAnim::Fire,
+            Icon::Shield | Icon::Dome | Icon::Mirror => CardAnim::Shield,
+            Icon::Arrow | Icon::Dash => CardAnim::Speed,
+            Icon::Clock => CardAnim::Gears,
+            Icon::Target => CardAnim::Seeker,
+            Icon::Weight => CardAnim::Impact,
+            Icon::Ring => CardAnim::Nova,
+            Icon::Spray => CardAnim::Volley,
+            Icon::Hook | Icon::Anchor => CardAnim::Hook,
+            Icon::Ghost => CardAnim::Ghost,
+            Icon::Drone => CardAnim::Drones,
+        }
+    }
+
+    /// Fallback motif for a category.
+    pub fn for_category(c: Category) -> CardAnim {
+        match c {
+            Category::Offense => CardAnim::Impact,
+            Category::Defense => CardAnim::Shield,
+            Category::Mobility => CardAnim::Speed,
+            Category::Projectile => CardAnim::Ricochet,
+            Category::Utility => CardAnim::Gears,
+            Category::Chaos => CardAnim::Chaos,
+            Category::Ability => CardAnim::Charge,
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
@@ -670,6 +917,86 @@ impl Card {
         }
     }
 
+    /// The card's animated-art motif (display only). An explicit `visuals.anim`
+    /// wins; otherwise the first trigger action with a strong look, then the
+    /// base ability, then the first upgraded stat with one, then the icon (when
+    /// the card file set one), then the category. Every card gets one.
+    pub fn anim(&self) -> CardAnim {
+        if let Some(a) = self.visuals.anim {
+            return a;
+        }
+        if let Some(a) = self.triggers.iter().flat_map(|t| &t.actions).find_map(CardAnim::for_action) {
+            return a;
+        }
+        if let CardKind::BaseAbility(k) = self.kind {
+            use crate::abilities::AbilityKind as K;
+            return match k {
+                K::PhaseDash => CardAnim::Speed,
+                K::Grapple | K::PhaseAnchor => CardAnim::Hook,
+                K::HoloDecoy => CardAnim::Ghost,
+                K::GravityPulse => CardAnim::Vortex,
+                K::MiniTurret => CardAnim::Drones,
+                K::NullifyPulse => CardAnim::Shield,
+            };
+        }
+        // The first stat the card improves (authors list the headline stat first).
+        let good = self.stats.iter().find(|m| stat_line(**m).1 > 0).or(self.stats.first());
+        if let Some(a) = good.and_then(|m| CardAnim::for_stat(m.stat())) {
+            return a;
+        }
+        if self.visuals.icon != Icon::default() || self.category() == Category::Offense {
+            return CardAnim::for_icon(self.visuals.icon);
+        }
+        CardAnim::for_category(self.category())
+    }
+
+    /// The one-line effect on the card face plus an optional downside, both short.
+    /// `visuals.summary` wins; otherwise the base ability, the first trigger, or
+    /// the first upgraded stat. The downside is the first stat that hurts.
+    pub fn headline(&self) -> (String, Option<String>) {
+        let down = self.stats.iter().map(|m| stat_line(*m)).find(|l| l.1 < 0).map(|l| l.0);
+        if let Some(s) = &self.visuals.summary {
+            return (s.clone(), down);
+        }
+        if let CardKind::BaseAbility(k) = self.kind {
+            let what = match k {
+                AbilityKind::PhaseDash => "Dash through walls",
+                AbilityKind::Grapple => "Hook walls and foes",
+                AbilityKind::HoloDecoy => "Decoy eats a shot",
+                AbilityKind::GravityPulse => "Pull shots, push foes",
+                AbilityKind::MiniTurret => "Drone hunts foes",
+                AbilityKind::NullifyPulse => "Dome erases shots",
+                AbilityKind::PhaseAnchor => "Rewind a lethal hit",
+            };
+            return (what.to_string(), down);
+        }
+        let trig = self.triggers.iter().find_map(|t| {
+            let a = t.actions.iter().find_map(|a| a.short())?;
+            Some(format!("{}: {a}", t.on.label()))
+        });
+        let stat = self.stats.iter().map(|m| stat_line(*m)).find(|l| l.1 > 0).map(|l| l.0);
+        match (trig, stat) {
+            (Some(t), _) => (t, down),
+            (None, Some(s)) => (s, down),
+            (None, None) => match self.stats.first() {
+                Some(m) => (stat_line(*m).0, None),
+                None => (self.lines().into_iter().next().map(|l| l.0).unwrap_or_default(), None),
+            },
+        }
+    }
+
+    /// One line per trigger, with the exact numbers.
+    pub fn trigger_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for t in &self.triggers {
+            let acts: Vec<String> = t.actions.iter().map(|a| a.describe()).filter(|d| !d.is_empty()).collect();
+            if !acts.is_empty() {
+                out.push(format!("{}: {}", t.on.label(), acts.join(", ")));
+            }
+        }
+        out
+    }
+
     /// One line per modifier / trigger, with a polarity for colouring:
     /// +1 good, -1 bad, 0 neutral/info.
     pub fn lines(&self) -> Vec<(String, i8)> {
@@ -692,43 +1019,46 @@ impl Card {
             out.push((txt, 0));
         }
         for m in &self.stats {
-            let (s, v, mul) = match *m {
-                Modifier::Add(s, v) => (s, v, false),
-                Modifier::Mul(s, v) => (s, v, true),
-            };
-            let txt = if s == Stat::DeployableExplode {
-                s.label().to_string()
-            } else if mul {
-                let pct = (v - 1.0) * 100.0;
-                format!("{}{:.0}% {}", if pct >= 0.0 { "+" } else { "" }, pct, s.label())
-            } else if s == Stat::Spread {
-                format!("{}{:.0} deg {}", if v >= 0.0 { "+" } else { "" }, v, s.label())
-            } else if v.fract() == 0.0 {
-                format!("{}{:.0} {}", if v >= 0.0 { "+" } else { "" }, v, s.label())
-            } else {
-                format!("{}{:.2} {}", if v >= 0.0 { "+" } else { "" }, v, s.label())
-            };
-            let up = if mul { v >= 1.0 } else { v >= 0.0 };
-            let pol = match s.polarity() {
-                0 => 0,
-                p => {
-                    if up == (p > 0) {
-                        1
-                    } else {
-                        -1
-                    }
-                }
-            };
-            out.push((txt, pol));
+            out.push(stat_line(*m));
         }
-        for t in &self.triggers {
-            let acts: Vec<String> = t.actions.iter().map(|a| a.describe()).filter(|d| !d.is_empty()).collect();
-            if !acts.is_empty() {
-                out.push((format!("{}: {}", t.on.label(), acts.join(", ")), 0));
-            }
-        }
+        out.extend(self.trigger_lines().into_iter().map(|l| (l, 0)));
         out
     }
+}
+
+/// One modifier as a card line, with polarity (+1 good, -1 bad, 0 neutral).
+pub fn stat_line(m: Modifier) -> (String, i8) {
+    let (s, v, mul) = match m {
+        Modifier::Add(s, v) => (s, v, false),
+        Modifier::Mul(s, v) => (s, v, true),
+    };
+    let frac_add = !mul && matches!(s, Stat::DelayedDamage | Stat::BulletGrowth);
+    let txt = if matches!(s, Stat::DeployableExplode | Stat::FullAuto) {
+        s.label().to_string()
+    } else if frac_add {
+        format!("{}{:.0}% {}", if v >= 0.0 { "+" } else { "" }, v * 100.0, s.label())
+    } else if mul {
+        let pct = (v - 1.0) * 100.0;
+        format!("{}{:.0}% {}", if pct >= 0.0 { "+" } else { "" }, pct, s.label())
+    } else if s == Stat::Spread {
+        format!("{}{:.0} deg {}", if v >= 0.0 { "+" } else { "" }, v, s.label())
+    } else if v.fract() == 0.0 {
+        format!("{}{:.0} {}", if v >= 0.0 { "+" } else { "" }, v, s.label())
+    } else {
+        format!("{}{:.2} {}", if v >= 0.0 { "+" } else { "" }, v, s.label())
+    };
+    let up = if mul { v >= 1.0 } else { v >= 0.0 };
+    let pol = match s.polarity() {
+        0 => 0,
+        p => {
+            if up == (p > 0) {
+                1
+            } else {
+                -1
+            }
+        }
+    };
+    (txt, pol)
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -967,7 +1297,9 @@ fn validate(c: &Card) -> Result<(), CardError> {
                 Action::ReduceCooldown { block_frac, ability_frac, ability_secs } => &[*block_frac, *ability_frac, *ability_secs],
                 Action::Fuse { delay, radius, damage } => &[*delay, *radius, *damage],
                 Action::Field { radius, seconds, strength, .. } => &[*radius, *seconds, *strength],
-                Action::Freeze { seconds } | Action::AoeImmunity { seconds } | Action::Equalize { seconds } => {
+                Action::FreezeArea { radius, seconds } => &[*radius, *seconds],
+                Action::Blink { distance } => std::slice::from_ref(distance),
+                Action::Freeze { seconds } | Action::AoeImmunity { seconds } | Action::Equalize { seconds } | Action::Cloak { seconds } => {
                     std::slice::from_ref(seconds)
                 }
                 Action::Laser { damage_frac } => std::slice::from_ref(damage_frac),
@@ -1010,6 +1342,13 @@ pub const AOE_MAX: f32 = 7.0;
 /// Largest speed (m/s) a [`Action::Recoil`] can leave its holder with.
 pub const MAX_RECOIL_SPEED: f32 = 32.0;
 
+/// Longest [`Action::Blink`] (m).
+pub const MAX_BLINK: f32 = 14.0;
+/// Longest [`Action::Cloak`] (s).
+pub const MAX_CLOAK: f32 = 8.0;
+/// Most [`Stat::Revives`] a stack can reach.
+pub const MAX_REVIVES: f32 = 3.0;
+
 /// Max triggers per player (bounded so trigger dispatch is O(1)-ish per event).
 pub const MAX_TRIGGERS: usize = 64;
 
@@ -1039,6 +1378,14 @@ pub struct Loadout {
     pub damage_cap: f32,
     /// Incoming damage multiplier (Bounty on the Leader).
     pub damage_taken: f32,
+    /// Body scale (hitbox and look).
+    pub size: f32,
+    /// HP per second.
+    pub regen: f32,
+    /// Fraction of each hit taken over time.
+    pub delayed: f32,
+    /// Extra lives per round.
+    pub revives: u8,
 }
 
 pub const BASE_PARRY_WINDOW: f32 = 0.18;
@@ -1107,12 +1454,15 @@ impl Loadout {
         arch.trail = f(Stat::Trail, base_arch.trail, 0.0, 0.5);
         arch.glow = f(Stat::Glow, base_arch.glow, 0.1, 5.0);
         arch.style = style;
+        arch.pierce = f(Stat::Pierce, base_arch.pierce as f32, 0.0, 8.0).round() as u8;
+        arch.growth = f(Stat::BulletGrowth, base_arch.growth, 0.0, 4.0);
 
         let mut gun = *base_gun;
         gun.bullets_per_shot = f(Stat::BulletsPerShot, base_gun.bullets_per_shot as f32, 1.0, 10_000.0).round() as u16;
         gun.spread = f(Stat::Spread, base_gun.spread.to_degrees(), 0.0, 360.0).to_radians();
         let rate = f(Stat::FireRate, 1.0 / base_gun.fire_interval.max(1e-3), 0.1, 60.0);
         gun.fire_interval = 1.0 / rate;
+        gun.auto = base_gun.auto || f(Stat::FullAuto, 0.0, 0.0, 1.0) > 0.0;
         gun.ammo_max = f(Stat::Ammo, base_gun.ammo_max as f32, 1.0, 1000.0).round() as u16;
         gun.reload_time = (f(Stat::ReloadTime, base_gun.reload_time, 0.05, 10.0) * law.reload_time).max(0.05);
 
@@ -1145,6 +1495,10 @@ impl Loadout {
             reflect_damage: f(Stat::ReflectDamage, 1.0, 0.0, 10.0),
             damage_cap: f(Stat::DamageCap, 1.0, 0.2, 1.0),
             damage_taken: law.damage_taken,
+            size: f(Stat::PlayerSize, 1.0, 0.6, 1.8),
+            regen: f(Stat::Regen, 0.0, 0.0, 200.0),
+            delayed: f(Stat::DelayedDamage, 0.0, 0.0, 0.9),
+            revives: f(Stat::Revives, 0.0, 0.0, MAX_REVIVES).round() as u8,
         }
     }
 }

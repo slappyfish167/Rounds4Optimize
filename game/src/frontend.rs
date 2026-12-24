@@ -40,12 +40,21 @@ pub enum Screen {
     Controls,
     Mods,
     Pause,
-    /// Custom match rules: mode + page list.
+    /// Match settings: the common options on one page (mode, map, length, HP,
+    /// draft, laws, card packs), with the rest one level down in [`Screen::Advanced`].
     Rules,
+    /// Every rules page, saved presets and reset.
+    Advanced,
     RulesPage(RulesPage),
     Presets,
     /// Host's draft filter: categories and single cards on/off.
     CardPool,
+    /// Whole card packs (the base game, each card mod) on/off.
+    Packs,
+    /// Offline matches (pause menu): give yourself any card, or take cards back.
+    GiveCards,
+    /// Sandbox match: give / take any card, invincibility, the opponent's behaviour.
+    Sandbox,
 }
 
 impl Screen {
@@ -62,10 +71,14 @@ impl Screen {
             Screen::Controls => "CONTROLS",
             Screen::Mods => "MODS",
             Screen::Pause => "PAUSED",
-            Screen::Rules => "MATCH RULES",
+            Screen::Rules => "MATCH SETTINGS",
+            Screen::Advanced => "ADVANCED RULES",
             Screen::RulesPage(p) => p.title(),
             Screen::Presets => "SAVED PRESETS",
             Screen::CardPool => "CARD POOL",
+            Screen::Packs => "CARD PACKS",
+            Screen::GiveCards => "GIVE CARDS",
+            Screen::Sandbox => "SANDBOX",
         }
     }
 }
@@ -84,6 +97,7 @@ pub struct LocalSetup {
     /// One per player slot. Humans are limited by input devices (one keyboard, one
     /// per pad); every other slot is a bot or off.
     pub slots: [SlotChoice; MAX_PLAYERS],
+    /// Index into `Ctx::maps`; `maps.len()` means a random map (see [`resolve_map`]).
     pub map: usize,
     /// Mode and every custom rule (`rounds_to_win` is the FIRST TO row).
     pub ruleset: Ruleset,
@@ -98,6 +112,34 @@ pub struct CardRow {
     pub group: CardGroup,
     /// Class tier (0 = entry; universal cards 0).
     pub tier: u8,
+    /// Index into `Front::packs` (0 = the base game).
+    pub pack: u8,
+}
+
+/// A card pack in the card-packs screen: the base game, or one card mod.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackRow {
+    /// Card id prefix (`"modid"`); empty for the base game.
+    pub id: String,
+    pub name: String,
+}
+
+/// The map a choice names: `maps[choice]`, or a random one when `choice` is
+/// past the list (the RANDOM entry). `roll` picks the random map.
+pub fn resolve_map(choice: usize, maps: &[String], roll: u64) -> Option<String> {
+    match maps.get(choice) {
+        Some(m) => Some(m.clone()),
+        None if maps.is_empty() => None,
+        None => Some(maps[(roll % maps.len() as u64) as usize].clone()),
+    }
+}
+
+fn map_label(choice: usize, maps: &[String]) -> String {
+    match maps.get(choice) {
+        Some(m) => m.to_uppercase(),
+        None if maps.len() > 1 => format!("RANDOM ({})", maps.len()),
+        None => "FOUNDRY".into(),
+    }
 }
 
 /// What the game must do.
@@ -126,6 +168,54 @@ pub enum Cmd {
     ReloadMods,
     /// The saved rules presets changed: write `rulesets.ron`.
     SavePresets,
+    /// Open the character creator.
+    Characters,
+    /// Give our player a copy of a card (by id; offline matches only).
+    GiveCard(String),
+    /// Take back our newest copy of a card (by id).
+    TakeCard(String),
+    /// Take back every card our player holds.
+    ClearCards,
+    /// Open Steam's invite dialog for the current lobby.
+    Invite,
+    Sandbox(SandboxCmd),
+}
+
+/// Sandbox edits (the game applies them to the match world; card ids, not indices).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SandboxCmd {
+    /// Start a sandbox match (the device that asked plays).
+    Start(Source),
+    Give(String),
+    Take(String),
+    Clear,
+    /// Step which player gets the cards.
+    Target(i32),
+    /// Opponent: fighting bot <-> target dummy.
+    Opponent,
+    /// Invincibility for the target player.
+    Invincible,
+    /// Round-end card drafts on / off.
+    Drafts,
+    /// Heal, respawn and clear the arena (a fresh round; cards stay).
+    ResetRound,
+}
+
+/// What the sandbox screen shows about the match (built by the game each frame).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SandboxView {
+    /// Player receiving cards, and how many players there are.
+    pub target: usize,
+    pub players: usize,
+    /// The local player (labelled YOU).
+    pub me: usize,
+    pub opponent_bot: bool,
+    /// The target is invincible.
+    pub invincible: bool,
+    /// Losers still draft a card when a round ends.
+    pub drafts: bool,
+    /// Card ids the target holds, in pick order.
+    pub held: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +223,7 @@ enum Id {
     Quick,
     Local,
     Online,
+    Characters,
     Settings,
     Mods,
     Quit,
@@ -140,6 +231,8 @@ enum Id {
     Slot(u8),
     /// Total players: turns the first free slot into a bot / the last bot off.
     Players,
+    /// Difficulty of every bot (a saved setting).
+    BotSkill,
     Map,
     Rounds,
     Start,
@@ -159,6 +252,7 @@ enum Id {
     Master,
     Sfx,
     Ui,
+    Music,
     Quality,
     Theme,
     Fullscreen,
@@ -178,6 +272,7 @@ enum Id {
     Rules,
     HostMode,
     HostRules,
+    Advanced,
     RulesPage(RulesPage),
     Rule(Rule),
     ResetRules,
@@ -193,6 +288,31 @@ enum Id {
     Group(u8),
     /// Index into `Front::cards`.
     Card(u16),
+    Packs,
+    /// Index into `Front::packs`.
+    Pack(u8),
+    /// From the packs screen to the per-class / per-card list.
+    PickCards,
+    /// Pause menu: open the give-cards screen.
+    GiveCards,
+    /// Give-cards search text.
+    CardSearch,
+    /// Give-cards: take back every card.
+    ClearCards,
+    /// Give-cards row: index into `Front::cards`.
+    Give(u16),
+    Sandbox,
+    Invite,
+    SbCards,
+    SbTarget,
+    SbOpponent,
+    SbInvincible,
+    SbDrafts,
+    SbReset,
+    SbClear,
+    SbSearch,
+    /// Index into `Front::cards`: Right / Enter gives a copy, Left takes one back.
+    SbCard(u16),
 }
 
 struct Item {
@@ -201,14 +321,21 @@ struct Item {
     value: Option<String>,
     enabled: bool,
     text: bool,
+    /// Opens a screen on Confirm; `value` is a summary of what is behind it.
+    link: bool,
 }
 
 fn item(id: Id, label: &str) -> Item {
-    Item { id, label: label.into(), value: None, enabled: true, text: false }
+    Item { id, label: label.into(), value: None, enabled: true, text: false, link: false }
 }
 
 fn value(id: Id, label: &str, v: String) -> Item {
-    Item { id, label: label.into(), value: Some(v), enabled: true, text: false }
+    Item { id, label: label.into(), value: Some(v), enabled: true, text: false, link: false }
+}
+
+/// A row that opens a screen and shows a summary of it.
+fn link(id: Id, label: &str, summary: String) -> Item {
+    Item { id, label: label.into(), value: Some(summary), enabled: true, text: false, link: true }
 }
 
 /// Read-only facts the menus show.
@@ -223,12 +350,25 @@ pub struct Ctx<'a> {
     pub lobby_lines: &'a [String],
     pub themes: &'a [&'static str],
     pub gamepad_note: Option<&'a str>,
+    /// Card ids our player holds (the give-cards screen), in pick order.
+    pub held_cards: &'a [String],
+    /// In (or joining) a Steam lobby: offer INVITE FRIENDS.
+    pub steam_lobby: bool,
+    /// The match is a sandbox.
+    pub sandbox: Option<&'a SandboxView>,
+    /// A touchscreen is in use (controls help, hints).
+    pub touch: bool,
 }
+
+/// The browser build: no online play, mods, fullscreen / vsync toggles or quit.
+const WEB: bool = cfg!(target_arch = "wasm32");
 
 pub struct Front {
     stack: Vec<(Screen, usize)>,
     pub local: LocalSetup,
     pub host_players: u8,
+    /// Map for matches this player hosts (same encoding as `LocalSetup::map`).
+    pub host_map: usize,
     pub port_text: String,
     pub join_text: String,
     pub steam_id_text: String,
@@ -239,6 +379,8 @@ pub struct Front {
     /// Saved named rulesets (loaded / saved by the game).
     pub presets: Vec<NamedRules>,
     pub preset_name: String,
+    /// Sandbox card search (matches names and ids).
+    pub sandbox_search: String,
     /// The cursor is on a text field: letters type instead of navigating.
     pub text_focus: bool,
     /// Sounds to play (drained by the game).
@@ -247,8 +389,12 @@ pub struct Front {
     pub card_filter: CardFilter,
     /// Every loadable card, grouped by category (see [`Front::set_card_catalog`]).
     cards: Vec<CardRow>,
+    /// Card packs in the catalog (base game first).
+    packs: Vec<PackRow>,
     /// The filter as it was when the card-pool screen opened ("reset").
     filter_on_open: CardFilter,
+    /// Give-cards screen search (name or id, lower case).
+    pub card_search: String,
     /// First item drawn on screens too long to fit (Local with 16 slots, the card pool).
     scroll: usize,
     hover: [f32; MAX_ROWS],
@@ -274,10 +420,12 @@ impl Front {
             stack: Vec::new(),
             local: LocalSetup { slots: default_slots(), map: 0, ruleset: Ruleset::default() },
             host_players: 2,
+            host_map: 0,
             host_rules: Ruleset::default(),
             rules_for: RulesFor::Local,
             presets: Vec::new(),
             preset_name: String::new(),
+            sandbox_search: String::new(),
             port_text: settings.host_port.to_string(),
             join_text: settings.last_join.clone(),
             steam_id_text: String::new(),
@@ -285,7 +433,9 @@ impl Front {
             sfx: Vec::new(),
             card_filter: CardFilter::default(),
             cards: Vec::new(),
+            packs: vec![PackRow { id: String::new(), name: "Base game".into() }],
             filter_on_open: CardFilter::default(),
+            card_search: String::new(),
             scroll: 0,
             hover: [0.0; MAX_ROWS],
             opened_t: 0.0,
@@ -355,26 +505,32 @@ impl Front {
         let on = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
         let pct = |v: u8| format!("{v}%");
         match s {
+            // The browser build has no sockets, mod folders or window to close.
+            Screen::Main if WEB => {
+                vec![item(Id::Quick, "QUICK MATCH VS BOT"), item(Id::Local, "LOCAL MATCH"), item(Id::Settings, "SETTINGS")]
+            }
             Screen::Main => vec![
                 item(Id::Quick, "QUICK MATCH VS BOT"),
                 item(Id::Local, "LOCAL MATCH"),
+                item(Id::Sandbox, "SANDBOX (TRY ANY CARD)"),
                 item(Id::Online, "ONLINE"),
+                item(Id::Characters, "CHARACTERS"),
                 item(Id::Settings, "SETTINGS"),
                 item(Id::Mods, "MODS"),
                 item(Id::Quit, "QUIT"),
             ],
             Screen::Local => {
+                // Only the slots in use are listed: PLAYERS adds / removes bots.
                 let mut v = vec![value(Id::Players, "PLAYERS", self.local_players().to_string())];
-                v.extend((0..MAX_PLAYERS).map(|k| {
-                    let label = format!("PLAYER {}", k + 1);
+                v.extend((0..MAX_PLAYERS).filter(|&k| self.local.slots[k] != SlotChoice::Off).enumerate().map(|(n, k)| {
+                    let label = format!("PLAYER {}", n + 1);
                     value(Id::Slot(k as u8), &label, slot_name(self.local.slots[k], ctx))
                 }));
-                let map = ctx.maps.get(self.local.map).cloned().unwrap_or_else(|| "Foundry".into());
-                v.push(value(Id::Map, "MAP", map.to_uppercase()));
                 v.push(value(Id::Mode, "MODE", mode_name(&self.local.ruleset)));
+                v.push(value(Id::Map, "MAP", map_label(self.local.map, ctx.maps)));
                 v.push(value(Id::Rounds, "FIRST TO", rule_text(Rule::Rounds, &self.local.ruleset)));
-                v.push(item(Id::Rules, "CUSTOM RULES"));
-                v.push(self.card_pool_item());
+                v.push(value(Id::BotSkill, "BOT SKILL", ss_sim::bot::Difficulty::from_index(set.bot_skill).label().into()));
+                v.push(link(Id::Rules, "MATCH SETTINGS", self.settings_summary(&self.local.ruleset)));
                 v.push(item(Id::Start, "START"));
                 v.push(item(Id::Back, "BACK"));
                 v
@@ -383,8 +539,7 @@ impl Front {
                 let mut v = vec![
                     value(Id::HostPlayers, "PLAYERS", self.host_players.to_string()),
                     value(Id::HostMode, "HOST MODE", mode_name(&self.host_rules)),
-                    item(Id::HostRules, "HOST RULES"),
-                    self.card_pool_item(),
+                    link(Id::HostRules, "HOST MATCH SETTINGS", self.settings_summary(&self.host_rules)),
                     Item { text: true, ..value(Id::HostPort, "PORT", self.port_text.clone()) },
                     item(Id::Host, "HOST (LAN / UDP)"),
                     Item { text: true, ..value(Id::JoinAddr, "ADDRESS", self.join_text.clone()) },
@@ -398,7 +553,14 @@ impl Front {
                 v.push(item(Id::Back, "BACK"));
                 v
             }
-            Screen::Lobby => vec![item(Id::CancelLobby, "CANCEL")],
+            Screen::Lobby => {
+                let mut v = Vec::new();
+                if ctx.steam_lobby {
+                    v.push(item(Id::Invite, "INVITE FRIENDS (STEAM)"));
+                }
+                v.push(item(Id::CancelLobby, "CANCEL"));
+                v
+            }
             Screen::Settings => vec![
                 item(Id::Audio, "AUDIO"),
                 item(Id::Video, "VIDEO"),
@@ -409,6 +571,7 @@ impl Front {
             Screen::Audio => vec![
                 value(Id::Master, "MASTER VOLUME", pct(set.master)),
                 value(Id::Sfx, "EFFECTS", pct(set.sfx)),
+                value(Id::Music, "MUSIC", pct(set.music)),
                 value(Id::Ui, "MENUS AND JINGLES", pct(set.ui)),
                 item(Id::Back, "BACK"),
             ],
@@ -418,7 +581,10 @@ impl Front {
                 value(Id::Fullscreen, "FULLSCREEN", on(set.fullscreen)),
                 value(Id::Vsync, "VSYNC", on(set.vsync)),
                 item(Id::Back, "BACK"),
-            ],
+            ]
+            .into_iter()
+            .filter(|i| !(WEB && matches!(i.id, Id::Fullscreen | Id::Vsync)))
+            .collect(),
             Screen::Access => vec![
                 value(Id::Shake, "SCREEN SHAKE", pct(set.shake)),
                 value(Id::Flashes, "FLASHES AND PULSES", pct(set.flashes)),
@@ -432,13 +598,28 @@ impl Front {
             Screen::Controls => vec![item(Id::Back, "BACK")],
             Screen::Mods => vec![item(Id::Reload, "RELOAD MODS"), item(Id::Back, "BACK")],
             Screen::CardPool => self.card_pool_items(),
+            Screen::Packs => self.pack_items(),
+            Screen::GiveCards => self.give_items(ctx),
             Screen::Pause => {
-                let mut v = vec![item(Id::Resume, "RESUME"), item(Id::Settings, "SETTINGS"), item(Id::Controls, "CONTROLS")];
+                let mut v = vec![item(Id::Resume, "RESUME")];
+                if ctx.sandbox.is_some() {
+                    // The sandbox menu gives cards too (to either player).
+                    v.push(item(Id::SbCards, "SANDBOX: CARDS AND CHEATS"));
+                } else if !ctx.online_match {
+                    v.push(link(Id::GiveCards, "GIVE CARDS", format!("{} HELD", ctx.held_cards.len())));
+                }
+                if ctx.steam_lobby {
+                    v.push(item(Id::Invite, "INVITE FRIENDS (STEAM)"));
+                }
+                v.extend([item(Id::Settings, "SETTINGS"), item(Id::Controls, "CONTROLS")]);
                 v.push(item(Id::ToMenu, if ctx.online_match { "LEAVE MATCH" } else { "QUIT TO MENU" }));
-                v.push(item(Id::Quit, "QUIT GAME"));
+                if !WEB {
+                    v.push(item(Id::Quit, "QUIT GAME"));
+                }
                 v
             }
-            Screen::Rules | Screen::RulesPage(_) | Screen::Presets => self.rules_items(s),
+            Screen::Rules | Screen::Advanced | Screen::RulesPage(_) | Screen::Presets => self.rules_items(s, ctx),
+            Screen::Sandbox => self.sandbox_items(ctx),
         }
     }
 
@@ -474,7 +655,7 @@ impl Front {
         self.text_focus = items.get(cur).is_some_and(|i| i.text && i.enabled);
         if self.text_focus && !typed.is_empty() {
             let field = self.field_mut(items[cur].id);
-            let name = items[cur].id == Id::PresetName;
+            let name = matches!(items[cur].id, Id::PresetName | Id::CardSearch | Id::SbSearch);
             let ok = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']') || (name && matches!(c, ' ' | '_'));
             for c in typed.chars().filter(ok) {
                 if field.len() < 64 {
@@ -488,7 +669,19 @@ impl Front {
         }
         for (src, a) in acts {
             let it = &items[cur.min(n - 1)];
+            let give = match it.id {
+                Id::Give(i) => self.cards.get(i as usize).map(|c| c.id.clone()),
+                _ => None,
+            };
             match a {
+                Action::Right | Action::Confirm if give.is_some() => {
+                    out.push(Cmd::GiveCard(give.unwrap_or_default()));
+                    self.sfx.push(SoundId::UiConfirm);
+                }
+                Action::Left | Action::Backspace if give.is_some() => {
+                    out.push(Cmd::TakeCard(give.unwrap_or_default()));
+                    self.sfx.push(SoundId::UiBack);
+                }
                 Action::Up | Action::Down => {
                     let d = if a == Action::Up { n - 1 } else { 1 };
                     let mut k = cur;
@@ -503,15 +696,24 @@ impl Front {
                         self.sfx.push(SoundId::UiMove);
                     }
                 }
-                Action::Left | Action::Right if it.value.is_some() && !it.text && it.enabled => {
+                Action::Left | Action::Right if it.value.is_some() && !it.text && !it.link && it.enabled => {
                     let d = if a == Action::Left { -1 } else { 1 };
-                    if self.adjust(it.id, d, set, ctx) {
+                    if let Some(c) = self.sandbox_step(it.id, d) {
                         self.sfx.push(SoundId::UiMove);
-                        out.push(Cmd::Apply);
+                        out.push(c);
+                    } else if self.adjust(it.id, d, set, ctx) {
+                        self.sfx.push(SoundId::UiMove);
+                        out.push(if it.id == Id::BotSkill { Cmd::Save } else { Cmd::Apply });
                     }
                 }
                 Action::Backspace if self.text_focus => {
                     self.field_mut(it.id).pop();
+                }
+                Action::Backspace if it.enabled && matches!(it.id, Id::SbCard(_)) => {
+                    if let Some(c) = self.sandbox_step(it.id, -1) {
+                        self.sfx.push(SoundId::UiBack);
+                        out.push(c);
+                    }
                 }
                 Action::Backspace if it.enabled => {
                     if let Some(c) = self.rules_erase(it.id) {
@@ -519,10 +721,13 @@ impl Front {
                     }
                 }
                 Action::Confirm if it.enabled => {
-                    if it.value.is_some() && !it.text {
+                    if let Some(c) = self.sandbox_step(it.id, 1) {
+                        self.sfx.push(SoundId::UiConfirm);
+                        out.push(c);
+                    } else if it.value.is_some() && !it.text && !it.link {
                         if self.adjust(it.id, 1, set, ctx) {
                             self.sfx.push(SoundId::UiMove);
-                            out.push(Cmd::Apply);
+                            out.push(if it.id == Id::BotSkill { Cmd::Save } else { Cmd::Apply });
                         }
                     } else {
                         if let Some(c) = self.activate(it.id, src, set) {
@@ -538,12 +743,18 @@ impl Front {
                         self.claim_slot(p);
                     }
                 }
-                Action::Back | Action::Pause => {
+                Action::Back | Action::Pause | Action::Cards => {
                     if self.text_focus && a == Action::Back && src == Source::Keyboard {
                         self.text_focus = false;
                     }
                     match screen {
                         Screen::Main => {}
+                        // Opened over a sandbox match (C / Select, or the pause menu): back resumes it.
+                        Screen::Sandbox if self.stack.len() == 1 => {
+                            self.close();
+                            out.push(Cmd::Resume);
+                            self.sfx.push(SoundId::UiBack);
+                        }
                         Screen::Pause => {
                             self.close();
                             out.push(Cmd::Resume);
@@ -587,6 +798,8 @@ impl Front {
             Id::HostPort => &mut self.port_text,
             Id::SteamLobby => &mut self.steam_id_text,
             Id::PresetName => &mut self.preset_name,
+            Id::CardSearch => &mut self.card_search,
+            Id::SbSearch => &mut self.sandbox_search,
             _ => &mut self.join_text,
         }
     }
@@ -599,6 +812,10 @@ impl Front {
         };
         match id {
             Id::Quick => Some(Cmd::Quick(src)),
+            Id::Characters => Some(Cmd::Characters),
+            Id::Sandbox => Some(Cmd::Sandbox(SandboxCmd::Start(src))),
+            Id::SbCards => go(self, Screen::Sandbox),
+            Id::Invite => Some(Cmd::Invite),
             Id::Local => go(self, Screen::Local),
             Id::Online => go(self, Screen::Online),
             Id::Settings => go(self, Screen::Settings),
@@ -648,20 +865,29 @@ impl Front {
             Id::CancelLobby => Some(Cmd::CancelLobby),
             Id::Rules
             | Id::HostRules
+            | Id::Advanced
             | Id::RulesPage(_)
             | Id::Presets
             | Id::ResetRules
             | Id::ResetPage
             | Id::SavePreset
             | Id::LoadPreset(_) => self.rules_activate(id),
-            Id::CardPool => {
-                self.filter_on_open = self.card_filter.clone();
+            Id::CardPool | Id::PickCards => {
+                if id == Id::CardPool {
+                    self.filter_on_open = self.card_filter.clone();
+                }
                 go(self, Screen::CardPool)
+            }
+            Id::Packs => {
+                self.filter_on_open = self.card_filter.clone();
+                go(self, Screen::Packs)
             }
             Id::CardsAll => {
                 self.card_filter = CardFilter::default();
                 None
             }
+            Id::GiveCards => go(self, Screen::GiveCards),
+            Id::ClearCards => Some(Cmd::ClearCards),
             Id::CardsReset => {
                 self.card_filter = self.filter_on_open.clone();
                 None
@@ -687,10 +913,8 @@ impl Front {
                 let k = k as usize;
                 let mut opts = vec![SlotChoice::Keyboard];
                 opts.extend(ctx.pads.iter().map(|(p, _)| SlotChoice::Pad(*p)));
+                // No OFF here: unused slots are hidden and PLAYERS removes bots.
                 opts.push(SlotChoice::Bot);
-                if k >= 2 {
-                    opts.push(SlotChoice::Off);
-                }
                 // A device drives one player at most.
                 let taken = |c: SlotChoice, slots: &[SlotChoice; MAX_PLAYERS]| {
                     matches!(c, SlotChoice::Keyboard | SlotChoice::Pad(_)) && slots.iter().enumerate().any(|(j, s)| j != k && *s == c)
@@ -708,8 +932,12 @@ impl Front {
                 false
             }
             Id::Map => {
-                let n = ctx.maps.len().max(1) as i32;
-                self.local.map = (self.local.map as i32 + d).rem_euclid(n) as usize;
+                // Every map, then RANDOM (when there is more than one).
+                let n = ctx.maps.len() + usize::from(ctx.maps.len() > 1);
+                let host = self.screen() != Some(Screen::Local) && self.rules_for == RulesFor::Host;
+                let m = if host { &mut self.host_map } else { &mut self.local.map };
+                let cur = (*m).min(n.saturating_sub(1));
+                *m = (cur as i32 + d).rem_euclid(n.max(1) as i32) as usize;
                 n > 1
             }
             Id::Rounds => {
@@ -727,8 +955,9 @@ impl Front {
                         None => return false,
                     }
                 } else {
-                    // Never below 2 players; humans stay (change their slot to remove them).
-                    match slots.iter().enumerate().skip(2).rev().find(|(_, s)| **s == SlotChoice::Bot) {
+                    // Down to 1 player (solo practice); humans stay (change their slot to
+                    // remove them).
+                    match slots.iter().enumerate().skip(1).rev().find(|(_, s)| **s == SlotChoice::Bot) {
                         Some((k, _)) => slots[k] = SlotChoice::Off,
                         None => return false,
                     }
@@ -745,7 +974,12 @@ impl Front {
             Id::Master => step(&mut s.master, d * 10),
             Id::Sfx => step(&mut s.sfx, d * 10),
             Id::Ui => step(&mut s.ui, d * 10),
+            Id::Music => step(&mut s.music, d * 10),
             Id::Shake => step(&mut s.shake, d * 25),
+            Id::BotSkill => {
+                s.bot_skill = (s.bot_skill as i32 + d).rem_euclid(4) as u8;
+                true
+            }
             Id::Flashes => step(&mut s.flashes, d * 25),
             Id::AimAssist => step(&mut s.aim_assist, d * 20),
             Id::Quality => {
@@ -756,7 +990,7 @@ impl Front {
             Id::Theme => {
                 let n = ctx.themes.len().max(1) as i32;
                 let i = ctx.themes.iter().position(|t| *t == s.theme).unwrap_or(0) as i32;
-                s.theme = ctx.themes.get((i + d).rem_euclid(n) as usize).unwrap_or(&"slate-pink").to_string();
+                s.theme = ctx.themes.get((i + d).rem_euclid(n) as usize).unwrap_or(&"shapes").to_string();
                 true
             }
             Id::HudScale => {
@@ -768,7 +1002,7 @@ impl Front {
             Id::Colorblind => flip(&mut s.colorblind),
             Id::Tags => flip(&mut s.player_tags),
             Id::Rumble => flip(&mut s.rumble),
-            Id::Group(_) | Id::Card(_) => self.toggle_pool(id),
+            Id::Group(_) | Id::Card(_) | Id::Pack(_) => self.toggle_pool(id),
             _ => false,
         }
     }
@@ -835,10 +1069,14 @@ impl Front {
         // Footer (wrapped by hint groups), measured first so the rows can fit above it.
         let hint = if self.text_focus {
             "TYPE TO EDIT   BACKSPACE DELETE   UP/DOWN MOVE"
-        } else if matches!(screen, Screen::RulesPage(_) | Screen::Presets) {
+        } else if matches!(screen, Screen::Rules | Screen::RulesPage(_) | Screen::Presets) {
             "UP/DOWN MOVE   LEFT/RIGHT CHANGE   BACKSPACE / X RESET   ESC / B BACK"
-        } else if screen == Screen::CardPool {
+        } else if screen == Screen::GiveCards {
+            "UP/DOWN MOVE   RIGHT / ENTER / A: GIVE   LEFT / BACKSPACE: TAKE BACK   ESC / B BACK"
+        } else if matches!(screen, Screen::CardPool | Screen::Packs) {
             "UP/DOWN MOVE   LEFT/RIGHT OR ENTER / A: TOGGLE   ESC / B BACK"
+        } else if screen == Screen::Sandbox {
+            "UP/DOWN MOVE   RIGHT / ENTER / A: GIVE   LEFT / BACKSPACE / X: TAKE   ESC / B RESUME"
         } else if screen == Screen::Local {
             "UP/DOWN MOVE   LEFT/RIGHT CHANGE   ENTER / A SELECT   START ON A PAD: JOIN   ESC / B BACK"
         } else {
@@ -858,6 +1096,7 @@ impl Front {
         // Rows: shrink the row text if they don't fit above the footer.
         let shown = |i: &Item| match &i.value {
             Some(v) if i.text => format!("{v}_"),
+            Some(v) if i.link => format!("{v}  >"),
             Some(v) => format!("< {v} >"),
             None => String::new(),
         };
@@ -925,6 +1164,8 @@ impl Front {
                 if it.text {
                     let caret = sel && (self.time * 2.0).fract() < 0.5;
                     let _ = write!(line, "{v}{}", if caret { "_" } else { " " });
+                } else if it.link {
+                    let _ = write!(line, "{v}  >");
                 } else {
                     let _ = write!(line, "< {v} >");
                 }
@@ -983,6 +1224,8 @@ impl Front {
                     format!("{}: {}", mode_name(r), mode_blurb(r)),
                     if r.mode == Mode::Survival && self.local_players() > SURVIVAL_MAX_PLAYERS {
                         format!("! SURVIVAL: UP TO {SURVIVAL_MAX_PLAYERS} PLAYERS (THE HORDE NEEDS THE OTHER SLOTS)")
+                    } else if self.local_players() == 1 {
+                        "SOLO PRACTICE: NO OPPONENTS. PAUSE > GIVE CARDS TO TRY ANY BUILD".into()
                     } else {
                         String::new()
                     },
@@ -1014,6 +1257,16 @@ impl Front {
                 v.push("PUT MODS IN ./MODS (SEE MODDING.MD); STEAM WORKSHOP ITEMS LOAD AUTOMATICALLY".into());
                 v
             }
+            Screen::Controls if ctx.touch => vec![
+                "TOUCHSCREEN".to_string(),
+                "LEFT THUMB: DRAG LEFT / RIGHT TO RUN, UP TO JUMP".into(),
+                "RIGHT THUMB: DRAG TO AIM, YOU FIRE WHILE THE STICK IS PUSHED".into(),
+                "BLOCK: TAP TO PARRY, HOLD TO BLOCK    SKILL: YOUR ABILITY    JUMP BUTTON".into(),
+                "TOP RIGHT: PAUSE".into(),
+                String::new(),
+                "CARD PICK / LAW VOTE: TAP A CARD".into(),
+                "MENUS: TAP, OR DRAG TO SCROLL".into(),
+            ],
             Screen::Controls => {
                 let mut v = vec![
                     "KEYBOARD + MOUSE".to_string(),
@@ -1036,9 +1289,15 @@ impl Front {
                 v
             }
             Screen::Access => vec!["CHANGES APPLY IMMEDIATELY AND ARE SAVED WHEN YOU LEAVE".into()],
-            Screen::Rules | Screen::RulesPage(_) | Screen::Presets => self.rules_info(s),
+            Screen::Rules | Screen::Advanced | Screen::RulesPage(_) | Screen::Presets => self.rules_info(s),
             Screen::Pause if ctx.online_match => vec!["ONLINE MATCHES KEEP RUNNING WHILE THIS MENU IS OPEN".into()],
             Screen::CardPool => self.card_pool_info(),
+            Screen::Packs => self.pack_info(),
+            Screen::GiveCards => vec![
+                format!("YOU HOLD {} CARD(S). CARDS STAY UNTIL THE MATCH ENDS", ctx.held_cards.len()),
+                "TYPE IN SEARCH TO FILTER BY NAME OR ID. ACHIEVEMENTS ARE OFF ONCE YOU GIVE CARDS".into(),
+            ],
+            Screen::Sandbox => self.sandbox_info(ctx),
             _ => Vec::new(),
         }
     }
@@ -1087,6 +1346,9 @@ pub enum RulesFor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
     Rounds,
+    WinsPerPoint,
+    MapRotation,
+    Overtime,
     RoundTime,
     Timeout,
     Ending,
@@ -1221,6 +1483,58 @@ pub fn preset_of(r: &Ruleset) -> Ruleset {
     }
 }
 
+/// The rows of the MATCH SETTINGS page (besides mode, map and card packs): the
+/// options most matches change. Everything else is under ADVANCED RULES.
+const QUICK_RULES: &[(Rule, &str)] = &[
+    (Rule::Rounds, "FIRST TO"),
+    (Rule::WinsPerPoint, "FIGHTS PER ROUND POINT"),
+    (Rule::MapRotation, "NEW MAP EVERY FIGHT"),
+    (Rule::RoundTime, "ROUND TIMER"),
+    (Rule::MaxHp, "PLAYER HP"),
+    (Rule::Damage, "DAMAGE"),
+    (Rule::Offers, "CARDS OFFERED"),
+    (Rule::Draft, "WHO PICKS CARDS"),
+    (Rule::LawMode, "ARENA LAWS"),
+];
+
+/// Every rule a host can edit (per-player teams for all slots), each once.
+fn all_rules(r: &Ruleset) -> Vec<Rule> {
+    let mut v: Vec<Rule> = Vec::new();
+    for p in RulesPage::ALL {
+        for k in page_rules(p, r, RULESET_SLOTS) {
+            if !v.contains(&k) {
+                v.push(k);
+            }
+        }
+    }
+    v
+}
+
+/// Rules that differ from the mode's defaults. FIRST TO is left out: it is kept
+/// across mode changes and shown on the setup screens anyway.
+pub fn changed_rules(r: &Ruleset) -> usize {
+    let d = preset_of(r);
+    all_rules(r).into_iter().filter(|&k| differs(k, r, &d)).count()
+}
+
+/// Does `r` change rule `k` from the defaults `d`? (FIRST TO never counts; the
+/// fixed law only counts when both are fixed, else LAWS already does.)
+fn differs(k: Rule, r: &Ruleset, d: &Ruleset) -> bool {
+    match k {
+        Rule::Rounds => false,
+        Rule::FixedLaw if !matches!((r.law_mode, d.law_mode), (LawMode::Fixed(_), LawMode::Fixed(_))) => false,
+        _ => rule_text(k, r) != rule_text(k, d),
+    }
+}
+
+/// [`changed_rules`] among the MATCH SETTINGS rows.
+fn changed_quick(r: &Ruleset) -> usize {
+    let d = preset_of(r);
+    let mut ks: Vec<Rule> = QUICK_RULES.iter().map(|q| q.0).collect();
+    ks.push(Rule::FixedLaw);
+    ks.into_iter().filter(|&k| differs(k, r, &d)).count()
+}
+
 /// Survival needs free slots for the horde.
 pub const SURVIVAL_MAX_PLAYERS: usize = MAX_PLAYERS - 4;
 
@@ -1234,7 +1548,9 @@ pub fn fair_rules(r: &Ruleset) -> bool {
 
 fn page_rules(page: RulesPage, r: &Ruleset, players: usize) -> Vec<Rule> {
     match page {
-        RulesPage::Match => vec![Rule::Rounds, Rule::RoundTime, Rule::Timeout, Rule::Ending],
+        RulesPage::Match => {
+            vec![Rule::Rounds, Rule::WinsPerPoint, Rule::MapRotation, Rule::Overtime, Rule::RoundTime, Rule::Timeout, Rule::Ending]
+        }
         RulesPage::Mode => match r.mode {
             Mode::Hill => vec![Rule::ZoneRadius, Rule::Capture, Rule::ZoneMove, Rule::Contested, Rule::Decay],
             Mode::Potato => vec![Rule::Fuse, Rule::FuseShrink, Rule::Bombs, Rule::CarrierSpeed, Rule::CarrierDamage],
@@ -1275,6 +1591,9 @@ fn page_rules(page: RulesPage, r: &Ruleset, players: usize) -> Vec<Rule> {
 fn rule_label(rule: Rule) -> String {
     match rule {
         Rule::Rounds => "FIRST TO".into(),
+        Rule::WinsPerPoint => "FIGHTS PER ROUND POINT".into(),
+        Rule::MapRotation => "NEW MAP EVERY FIGHT".into(),
+        Rule::Overtime => "KEEP PLAYING AFTER A WIN".into(),
         Rule::RoundTime => "ROUND TIMER".into(),
         Rule::Timeout => "WHEN TIME RUNS OUT".into(),
         Rule::Ending => "PAUSE AFTER A ROUND".into(),
@@ -1324,7 +1643,7 @@ fn rule_label(rule: Rule) -> String {
         Rule::WaveCards => "HORDE CARD EVERY".into(),
         Rule::BossEvery => "BOSS EVERY".into(),
         Rule::Lives => "SHARED LIVES".into(),
-        Rule::Difficulty => "HORDE DAMAGE".into(),
+        Rule::Difficulty => "HORDE SKILL".into(),
         Rule::BossHp => "BOSS HP (AT 3 CHALLENGERS)".into(),
         Rule::BossDamage => "BOSS DAMAGE".into(),
         Rule::BossCards => "BOSS FREE CARDS".into(),
@@ -1343,6 +1662,15 @@ fn rule_text(rule: Rule, r: &Ruleset) -> String {
     let rounds = |n: u8| format!("{n} ROUND{}", if n == 1 { "" } else { "S" });
     match rule {
         Rule::Rounds => rounds(r.rounds_to_win),
+        Rule::WinsPerPoint => match r.wins_per_point {
+            1 => "1 (EVERY FIGHT SCORES)".into(),
+            n => format!("WIN {n}"),
+        },
+        Rule::MapRotation => on_off(r.map_rotation),
+        Rule::Overtime => match r.overtime_rounds {
+            0 => "OFF".into(),
+            n => format!("VOTE: +{}", rounds(n)),
+        },
         Rule::RoundTime => match r.round_time_secs {
             0 => "OFF".into(),
             s if s % 60 == 0 => format!("{} MIN", s / 60),
@@ -1468,7 +1796,9 @@ fn rule_text(rule: Rule, r: &Ruleset) -> String {
             n => format!("{n} WAVES"),
         },
         Rule::Lives => r.survival.lives.to_string(),
-        Rule::Difficulty => ["50%", "75%", "100%", "130%"][r.survival.bot_difficulty.min(3) as usize].into(),
+        Rule::Difficulty => ["EASY, 50% DAMAGE", "NORMAL, 75% DAMAGE", "HARD, 100% DAMAGE", "EXPERT, 130% DAMAGE"]
+            [r.survival.bot_difficulty.min(3) as usize]
+            .into(),
         Rule::BossHp => pc(r.last_stand.boss_hp_pct),
         Rule::BossDamage => pc(r.last_stand.boss_damage_pct),
         Rule::BossCards => r.last_stand.boss_free_cards.to_string(),
@@ -1496,6 +1826,9 @@ fn rule_enabled(rule: Rule, r: &Ruleset) -> bool {
         Rule::FfBullets | Rule::FfExplosions => r.teams(),
         Rule::Respawn => r.teams() || matches!(r.mode, Mode::Hill | Mode::Survival) || r.mod_mode != 0,
         Rule::Timeout => r.round_time_secs > 0,
+        // Other modes score every fight, and have no continue vote.
+        Rule::WinsPerPoint => matches!(r.mode, Mode::Classic | Mode::Teams) && r.mod_mode == 0,
+        Rule::Overtime => !matches!(r.mode, Mode::Survival | Mode::LastStand) && r.mod_mode == 0,
         Rule::UnderdogExtra | Rule::UnderdogHp => r.underdog_gap > 0,
         Rule::FixedLaw => matches!(r.law_mode, LawMode::Fixed(_)),
         Rule::LawInterval | Rule::LawDuration | Rule::AllowLaw(_) => matches!(r.law_mode, LawMode::Vote | LawMode::Random),
@@ -1522,6 +1855,9 @@ fn rule_step(rule: Rule, r: &mut Ruleset, d: i32) -> bool {
     let before = *r;
     match rule {
         Rule::Rounds => step_u8(&mut r.rounds_to_win, d, 1, ROUNDS),
+        Rule::WinsPerPoint => step_u8(&mut r.wins_per_point, d, 1, WINS_PER_POINT),
+        Rule::MapRotation => r.map_rotation = !r.map_rotation,
+        Rule::Overtime => step_u8(&mut r.overtime_rounds, d, 1, OVERTIME),
         Rule::RoundTime => {
             let i = ROUND_TIMES.iter().position(|&t| t >= r.round_time_secs).unwrap_or(0) as i32;
             r.round_time_secs = ROUND_TIMES[(i + d).clamp(0, ROUND_TIMES.len() as i32 - 1) as usize];
@@ -1608,6 +1944,9 @@ fn rule_step(rule: Rule, r: &mut Ruleset, d: i32) -> bool {
 fn rule_copy(rule: Rule, r: &mut Ruleset, src: &Ruleset) {
     match rule {
         Rule::Rounds => r.rounds_to_win = src.rounds_to_win,
+        Rule::WinsPerPoint => r.wins_per_point = src.wins_per_point,
+        Rule::MapRotation => r.map_rotation = src.map_rotation,
+        Rule::Overtime => r.overtime_rounds = src.overtime_rounds,
         Rule::RoundTime => r.round_time_secs = src.round_time_secs,
         Rule::Timeout => r.timeout_rule = src.timeout_rule,
         Rule::Ending => r.ending_ticks = src.ending_ticks,
@@ -1758,20 +2097,67 @@ impl Front {
         }
     }
 
-    fn rules_items(&self, s: Screen) -> Vec<Item> {
+    /// The map choice of the ruleset being edited.
+    fn rules_map(&self) -> usize {
+        match self.rules_for {
+            RulesFor::Local => self.local.map,
+            RulesFor::Host => self.host_map,
+        }
+    }
+
+    /// One-line summary for the MATCH SETTINGS row: what differs from the mode defaults.
+    fn settings_summary(&self, r: &Ruleset) -> String {
+        let mut parts = Vec::new();
+        match changed_rules(r) {
+            0 => {}
+            n => parts.push(format!("{n} CHANGED")),
+        }
+        if !self.card_filter.is_empty() {
+            parts.push(if self.cards.is_empty() {
+                self.card_filter.summary()
+            } else {
+                format!("{}/{} CARDS", self.enabled_cards(), self.cards.len())
+            });
+        }
+        if parts.is_empty() { "DEFAULT".into() } else { parts.join(", ") }
+    }
+
+    fn rules_items(&self, s: Screen, ctx: &Ctx) -> Vec<Item> {
         let r = self.rules();
+        let n = self.rules_players();
+        let preset = preset_of(r);
+        let page_link = |p: RulesPage, label: &str| {
+            let rules = page_rules(p, r, n);
+            let changed = rules.iter().filter(|&&k| differs(k, r, &preset)).count();
+            link(Id::RulesPage(p), label, if changed == 0 { "DEFAULT".into() } else { format!("{changed} CHANGED") })
+        };
         match s {
             Screen::Rules => {
-                let mut v = vec![value(Id::Mode, "MODE", mode_name(r))];
-                let n = self.rules_players();
-                v.extend(
-                    RulesPage::ALL
-                        .iter()
-                        .filter(|&&p| p != RulesPage::Mode || !page_rules(p, r, n).is_empty())
-                        .map(|&p| item(Id::RulesPage(p), p.title())),
-                );
+                let mut v = vec![value(Id::Mode, "MODE", mode_name(r)), value(Id::Map, "MAP", map_label(self.rules_map(), ctx.maps))];
+                for &(k, label) in QUICK_RULES {
+                    v.push(Item { enabled: rule_enabled(k, r), ..value(Id::Rule(k), label, rule_text(k, r)) });
+                    if k == Rule::LawMode && matches!(r.law_mode, LawMode::Fixed(_)) {
+                        v.push(value(Id::Rule(Rule::FixedLaw), "   WHICH LAW", rule_text(Rule::FixedLaw, r)));
+                    }
+                }
+                v.push(link(Id::Packs, "CARD PACKS", self.packs_summary()));
+                if !page_rules(RulesPage::Mode, r, n).is_empty() {
+                    v.push(page_link(RulesPage::Mode, &format!("{} SETTINGS", mode_name(r))));
+                }
+                let more = changed_rules(r) - changed_quick(r);
+                v.push(link(Id::Advanced, "ADVANCED RULES", if more == 0 { "DEFAULT".into() } else { format!("{more} CHANGED") }));
+                v.push(item(Id::ResetRules, "RESET TO MODE DEFAULTS"));
+                v.push(item(Id::Back, "BACK"));
+                v
+            }
+            Screen::Advanced => {
+                let mut v: Vec<Item> = RulesPage::ALL
+                    .iter()
+                    .filter(|&&p| p != RulesPage::Mode || !page_rules(p, r, n).is_empty())
+                    .map(|&p| page_link(p, p.title()))
+                    .collect();
                 v.push(item(Id::Presets, "SAVED PRESETS"));
-                v.push(item(Id::ResetRules, "RESET ALL TO PRESET"));
+                v.push(item(Id::ResetRules, "RESET ALL TO MODE DEFAULTS"));
                 v.push(item(Id::Back, "BACK"));
                 v
             }
@@ -1815,6 +2201,7 @@ impl Front {
                 self.rules_for = RulesFor::Host;
                 self.open(Screen::Rules);
             }
+            Id::Advanced => self.open(Screen::Advanced),
             Id::RulesPage(p) => self.open(Screen::RulesPage(p)),
             Id::Presets => self.open(Screen::Presets),
             Id::ResetRules => {
@@ -1905,8 +2292,9 @@ impl Front {
             RulesFor::Host => "MATCHES YOU HOST (CLIENTS SEE THEM READ-ONLY)",
         };
         match s {
-            Screen::Rules => {
-                let mut v = vec![format!("RULES FOR {whose}"), format!("{}: {}", mode_name(r), mode_blurb(r))];
+            Screen::Rules => vec![format!("{}: {}", mode_name(r), mode_blurb(r)), format!("FOR {whose}")],
+            Screen::Advanced => {
+                let mut v = vec![format!("EVERY RULE FOR {whose}")];
                 v.extend(rules_summary(r));
                 v
             }
@@ -1944,11 +2332,33 @@ fn scroll_for(cur: usize, scroll: usize, visible: usize, n: usize) -> usize {
 
 impl Front {
     /// The cards the card-pool screen lists (call after loading or reloading mods).
-    pub fn set_card_catalog(&mut self, pool: &CardPool) {
+    /// `mods` is every loaded mod as (id, display name): a card whose id starts with
+    /// `"modid:"` belongs to that mod's pack, every other card to the base game.
+    pub fn set_card_catalog(&mut self, pool: &CardPool, mods: &[(String, String)]) {
+        self.packs = vec![PackRow { id: String::new(), name: "Base game".into() }];
+        let mut pack_of = |id: &str| -> u8 {
+            let prefix = id.split_once(':').map_or("", |p| p.0);
+            let Some((mid, name)) = mods.iter().find(|(m, _)| m == prefix) else { return 0 };
+            match self.packs.iter().position(|p| p.id == *mid) {
+                Some(k) => k as u8,
+                None if self.packs.len() < u8::MAX as usize => {
+                    self.packs.push(PackRow { id: mid.clone(), name: name.clone() });
+                    (self.packs.len() - 1) as u8
+                }
+                None => 0,
+            }
+        };
         let mut rows: Vec<CardRow> = pool
             .cards
             .iter()
-            .map(|c| CardRow { id: c.id.clone(), name: c.name.clone(), rarity: c.rarity, group: CardGroup::of(c), tier: c.tier() })
+            .map(|c| CardRow {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                rarity: c.rarity,
+                group: CardGroup::of(c),
+                tier: c.tier(),
+                pack: pack_of(&c.id),
+            })
             .collect();
         // By group, then class tier (entry first), then name.
         rows.sort_by(|a, b| (a.group, a.tier, &a.name, &a.id).cmp(&(b.group, b.tier, &b.name, &b.id)));
@@ -1964,15 +2374,27 @@ impl Front {
         self.card_filter.group_enabled(c.group) && !self.card_filter.card_listed(&c.id)
     }
 
-    fn card_pool_item(&self) -> Item {
-        let summary = if self.card_filter.is_empty() {
-            "ALL CARDS".to_string()
-        } else if self.cards.is_empty() {
-            self.card_filter.summary()
-        } else {
-            format!("{} / {} CARDS", self.enabled_cards(), self.cards.len())
-        };
-        item(Id::CardPool, &format!("CARD POOL: {summary}"))
+    /// Give-cards rows: search, clear, then every card matching the search.
+    fn give_items(&self, ctx: &Ctx) -> Vec<Item> {
+        let q = self.card_search.trim().to_lowercase();
+        let mut v = vec![
+            Item { text: true, ..value(Id::CardSearch, "SEARCH", self.card_search.clone()) },
+            Item { enabled: !ctx.held_cards.is_empty(), ..item(Id::ClearCards, "TAKE BACK ALL MY CARDS") },
+        ];
+        for (i, c) in self.cards.iter().enumerate() {
+            if !q.is_empty() && !c.name.to_lowercase().contains(&q) && !c.id.contains(&q) {
+                continue;
+            }
+            let held = ctx.held_cards.iter().filter(|h| **h == c.id).count();
+            let class = match c.group {
+                CardGroup::Universal => String::new(),
+                CardGroup::Class(cl) => format!(" {}", cl.label().to_uppercase()),
+            };
+            let label = format!("{}  [{}{class}]", c.name.to_uppercase(), rarity_name(c.rarity));
+            v.push(value(Id::Give(i as u16), &label, if held > 0 { format!("HELD x{held}") } else { "+".into() }));
+        }
+        v.push(item(Id::Back, "BACK"));
+        v
     }
 
     fn card_pool_items(&self) -> Vec<Item> {
@@ -2004,6 +2426,145 @@ impl Front {
         v
     }
 
+    /// (cards in the draft, cards) of one pack.
+    fn pack_count(&self, k: usize) -> (usize, usize) {
+        let mut n = (0, 0);
+        for c in self.cards.iter().filter(|c| c.pack as usize == k) {
+            n.1 += 1;
+            n.0 += self.card_enabled(c) as usize;
+        }
+        n
+    }
+
+    /// Summary for the CARD PACKS row.
+    fn packs_summary(&self) -> String {
+        if self.card_filter.is_empty() {
+            return format!("ALL ON ({} CARDS)", self.cards.len());
+        }
+        let on = (0..self.packs.len()).filter(|&k| self.pack_count(k).0 > 0).count();
+        format!("{on}/{} PACKS, {}/{} CARDS", self.packs.len(), self.enabled_cards(), self.cards.len())
+    }
+
+    fn pack_items(&self) -> Vec<Item> {
+        let mut v = Vec::new();
+        for (k, p) in self.packs.iter().enumerate() {
+            let (on, all) = self.pack_count(k);
+            let state = match on {
+                0 => "OFF".to_string(),
+                n if n == all => "ON".into(),
+                n => format!("{n}/{all} ON"),
+            };
+            v.push(value(Id::Pack(k as u8), &format!("{} ({all})", p.name.to_uppercase()), state));
+        }
+        v.push(link(Id::PickCards, "CLASSES AND SINGLE CARDS", self.card_filter.summary()));
+        v.push(item(Id::CardsAll, "ENABLE ALL"));
+        v.push(item(Id::CardsReset, "RESET (UNDO CHANGES)"));
+        v.push(item(Id::Back, "BACK"));
+        v
+    }
+
+    fn pack_info(&self) -> Vec<String> {
+        let mut v = vec![
+            format!("{} OF {} CARDS IN THE DRAFT", self.enabled_cards(), self.cards.len()),
+            "MODS ADD CARD PACKS; TURN A WHOLE PACK ON OR OFF HERE".into(),
+        ];
+        if self.enabled_cards() == 0 && !self.cards.is_empty() {
+            v.push("! NO CARDS LEFT: CARD DRAFTS WILL BE SKIPPED".into());
+        }
+        v
+    }
+
+    fn sandbox_items(&self, ctx: &Ctx) -> Vec<Item> {
+        let Some(sb) = ctx.sandbox else { return vec![item(Id::Resume, "RESUME")] };
+        let on = |b: bool| if b { "ON".to_string() } else { "OFF".to_string() };
+        let who = if sb.target == sb.me {
+            format!("YOU (P{})", sb.target + 1)
+        } else {
+            format!("P{} ({})", sb.target + 1, if sb.opponent_bot { "BOT" } else { "DUMMY" })
+        };
+        let mut v = vec![
+            item(Id::Resume, "RESUME"),
+            Item { enabled: sb.players > 1, ..value(Id::SbTarget, "GIVE CARDS TO", who) },
+            value(Id::SbOpponent, "OPPONENT", if sb.opponent_bot { "FIGHTS BACK".into() } else { "TARGET DUMMY".into() }),
+            value(Id::SbInvincible, "INVINCIBLE", on(sb.invincible)),
+            value(Id::SbDrafts, "ROUND-END DRAFTS", on(sb.drafts)),
+            item(Id::SbReset, "RESET ROUND (HEAL AND RESPAWN)"),
+            Item { enabled: !sb.held.is_empty(), ..item(Id::SbClear, &format!("CLEAR CARDS ({})", sb.held.len())) },
+            Item { text: true, ..value(Id::SbSearch, "SEARCH", self.sandbox_search.clone()) },
+        ];
+        let mut group = None;
+        for (i, c) in self.cards.iter().enumerate().filter(|(_, c)| self.sandbox_match(c)) {
+            if group != Some(c.group) {
+                group = Some(c.group);
+                let title = match c.group {
+                    CardGroup::Universal => "== UNIVERSAL ==".to_string(),
+                    CardGroup::Class(cl) => format!("== CLASS: {} ==", cl.label().to_uppercase()),
+                };
+                v.push(Item { enabled: false, ..item(Id::SbSearch, &title) });
+            }
+            let tier = match (c.group, c.tier) {
+                (CardGroup::Universal, _) => String::new(),
+                (_, 0) => " ENTRY".into(),
+                (_, t) => format!(" T{t}"),
+            };
+            let label = format!("   {}  [{}{tier}]", c.name.to_uppercase(), rarity_name(c.rarity));
+            let n = sb.held.iter().filter(|h| **h == c.id).count();
+            v.push(value(Id::SbCard(i as u16), &label, format!("x{n}")));
+        }
+        if group.is_none() {
+            v.push(Item { enabled: false, ..item(Id::SbSearch, "NO CARD MATCHES THE SEARCH") });
+        }
+        v.push(item(Id::ToMenu, "QUIT TO MENU"));
+        v
+    }
+
+    /// The card matches the sandbox search (name, id or class; empty = everything).
+    fn sandbox_match(&self, c: &CardRow) -> bool {
+        let q = self.sandbox_search.trim();
+        if q.is_empty() {
+            return true;
+        }
+        let class = match c.group {
+            CardGroup::Universal => "universal".to_string(),
+            CardGroup::Class(cl) => cl.label().to_lowercase(),
+        };
+        c.name.to_lowercase().contains(q) || c.id.to_lowercase().contains(q) || class.contains(q)
+    }
+
+    fn sandbox_info(&self, ctx: &Ctx) -> Vec<String> {
+        let Some(sb) = ctx.sandbox else { return vec!["! NOT A SANDBOX MATCH".into()] };
+        let name = |id: &String| self.cards.iter().find(|c| c.id == *id).map_or_else(|| id.to_uppercase(), |c| c.name.to_uppercase());
+        let mut held = format!("P{} HOLDS {} CARD(S)", sb.target + 1, sb.held.len());
+        if !sb.held.is_empty() {
+            let last: Vec<String> = sb.held.iter().rev().take(4).map(name).collect();
+            let _ = write!(held, ": {}{}", last.join(", "), if sb.held.len() > 4 { ", ..." } else { "" });
+        }
+        let mut v = vec![held, "IN THE MATCH, C (SELECT ON A PAD) OPENS THIS MENU. NO ACHIEVEMENTS IN THE SANDBOX.".into()];
+        if !self.sandbox_search.trim().is_empty() {
+            let k = self.cards.iter().filter(|c| self.sandbox_match(c)).count();
+            v.push(format!("{k} CARD(S) MATCH \"{}\"", self.sandbox_search.trim().to_uppercase()));
+        }
+        v
+    }
+
+    /// A sandbox row was stepped (d > 0: right / confirm, d < 0: left / backspace).
+    fn sandbox_step(&self, id: Id, d: i32) -> Option<Cmd> {
+        let c = match id {
+            Id::SbCard(i) => {
+                let card = self.cards.get(i as usize)?.id.clone();
+                if d > 0 { SandboxCmd::Give(card) } else { SandboxCmd::Take(card) }
+            }
+            Id::SbTarget => SandboxCmd::Target(d),
+            Id::SbOpponent => SandboxCmd::Opponent,
+            Id::SbInvincible => SandboxCmd::Invincible,
+            Id::SbDrafts => SandboxCmd::Drafts,
+            Id::SbReset => SandboxCmd::ResetRound,
+            Id::SbClear => SandboxCmd::Clear,
+            _ => return None,
+        };
+        Some(Cmd::Sandbox(c))
+    }
+
     fn card_pool_info(&self) -> Vec<String> {
         let n = self.enabled_cards();
         let mut v = vec![
@@ -2027,6 +2588,19 @@ impl Front {
                 }
                 None => false,
             },
+            Id::Pack(k) => {
+                // Partly or fully on: switch every card of it off; off: back on.
+                let k = k as usize;
+                let turn_on = self.pack_count(k).0 == 0;
+                let ids: Vec<String> = self.cards.iter().filter(|c| c.pack as usize == k).map(|c| c.id.clone()).collect();
+                if !turn_on && self.card_filter.disabled_cards.len() + ids.len() > ss_sim::card_filter::MAX_FILTER_CARDS {
+                    return false; // the per-card list is full (one lobby datagram)
+                }
+                for id in &ids {
+                    self.card_filter.set_card(id, turn_on);
+                }
+                !ids.is_empty()
+            }
             Id::Card(i) => match self.cards.get(i as usize) {
                 Some(c) if self.card_filter.group_enabled(c.group) => {
                     let id = c.id.clone();
@@ -2078,8 +2652,12 @@ mod tests {
             steam_note: "steam off",
             online_match: false,
             lobby_lines: &[],
-            themes: &["slate-pink", "ice", "sand"],
+            themes: &["shapes", "slate-pink", "ice", "sand"],
             gamepad_note: None,
+            held_cards: &[],
+            steam_lobby: false,
+            sandbox: None,
+            touch: false,
         }
     }
 
@@ -2112,14 +2690,16 @@ mod tests {
         // A pad pressing Start can't claim a second slot.
         press(&mut f, &mut set, &c, Source::Pad(7), Action::Pause);
         assert_eq!(f.local.slots.iter().filter(|s| **s == SlotChoice::Pad(7)).count(), 1);
-        // Map and start (past the 14 remaining player slots).
-        for _ in 0..MAX_PLAYERS - 1 {
-            press(&mut f, &mut set, &c, k, Action::Down);
-        }
+        // Unused slots are hidden: after player 2 come mode, map, first to, settings, start.
+        press(&mut f, &mut set, &c, k, Action::Down);
+        press(&mut f, &mut set, &c, k, Action::Down);
         press(&mut f, &mut set, &c, k, Action::Right);
         assert_eq!(f.local.map, 1);
-        for _ in 0..5 {
-            press(&mut f, &mut set, &c, k, Action::Down); // mode, first to, custom rules, card pool, start
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.local.map, 2, "past the last map: RANDOM");
+        assert_eq!(row_value(&f, &set, &c, "MAP"), "RANDOM (2)");
+        for _ in 0..4 {
+            press(&mut f, &mut set, &c, k, Action::Down); // first to, bot skill, match settings, start
         }
         assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::StartLocal]);
         // Back returns to main.
@@ -2150,15 +2730,34 @@ mod tests {
         }
         assert_eq!(f.local_players(), 3);
         assert!(f.local.slots[..3].iter().all(|s| matches!(s, SlotChoice::Keyboard | SlotChoice::Pad(_))));
-        // Player 16 is reachable (Up wraps: BACK, START, CARD POOL, CUSTOM RULES, FIRST TO, MODE, MAP,
-        // PLAYER 16) and can be a bot, but no third pad exists for it.
-        for _ in 0..8 {
-            press(&mut f, &mut set, &c, k, Action::Up);
+        // Only the slots in use are listed (unused ones are hidden, not shown as OFF).
+        assert_eq!(f.items(Screen::Local, &set, &c).iter().filter(|i| matches!(i.id, Id::Slot(_))).count(), 3);
+        // Back up to 16: the last row before MODE is player 16, a bot that can't become
+        // a human (keyboard and pads are taken) or OFF (PLAYERS removes bots).
+        for _ in 0..20 {
+            press(&mut f, &mut set, &c, k, Action::Right);
         }
+        go_to(&mut f, &mut set, &c, "PLAYER 16");
         press(&mut f, &mut set, &c, k, Action::Right);
-        assert_eq!(f.local.slots[MAX_PLAYERS - 1], SlotChoice::Bot);
+        assert_eq!(f.local.slots[MAX_PLAYERS - 1], SlotChoice::Bot, "keyboard and pads are taken");
+    }
+
+    #[test]
+    fn bot_skill_cycles_and_saves() {
+        let c = ctx(&[], &[]);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        f.reset_to(Screen::Main);
+        let k = Source::Keyboard;
+        press(&mut f, &mut set, &c, k, Action::Down);
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        go_to(&mut f, &mut set, &c, "BOT SKILL");
+        assert_eq!(set.bot_skill, 1, "normal by default");
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Right), vec![Cmd::Save]);
+        assert_eq!(set.bot_skill, 2);
         press(&mut f, &mut set, &c, k, Action::Right);
-        assert_eq!(f.local.slots[MAX_PLAYERS - 1], SlotChoice::Off, "keyboard and pads are taken");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(set.bot_skill, 0, "wraps from expert to easy");
     }
 
     #[test]
@@ -2204,8 +2803,8 @@ mod tests {
         let mut f = Front::new(&set);
         f.reset_to(Screen::Online);
         let k = Source::Keyboard;
-        // PLAYERS, HOST MODE, HOST RULES, CARD POOL, PORT, HOST, ADDRESS
-        for _ in 0..6 {
+        // PLAYERS, HOST MODE, HOST MATCH SETTINGS, PORT, HOST, ADDRESS
+        for _ in 0..5 {
             press(&mut f, &mut set, &c, k, Action::Down);
         }
         assert!(f.text_focus, "address field");
@@ -2257,11 +2856,14 @@ mod tests {
         assert_eq!(f.local.ruleset.mode, Mode::Teams);
         assert_eq!(f.local.ruleset.team_count, 2);
         assert_eq!(f.local.ruleset.rounds_to_win, 7);
-        // Custom rules -> Players & Teams page.
-        go_to(&mut f, &mut set, &c, "CUSTOM RULES");
+        // Match settings -> advanced rules -> Players & Teams page.
+        go_to(&mut f, &mut set, &c, "MATCH SETTINGS");
         press(&mut f, &mut set, &c, k, Action::Confirm);
         assert_eq!(f.screen(), Some(Screen::Rules));
         assert_eq!(f.rules_for, RulesFor::Local);
+        go_to(&mut f, &mut set, &c, "ADVANCED RULES");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.screen(), Some(Screen::Advanced));
         go_to(&mut f, &mut set, &c, "PLAYERS & TEAMS");
         press(&mut f, &mut set, &c, k, Action::Confirm);
         assert_eq!(f.screen(), Some(Screen::RulesPage(RulesPage::Teams)));
@@ -2293,9 +2895,9 @@ mod tests {
         go_to(&mut f, &mut set, &c, "RESET PAGE TO PRESET");
         press(&mut f, &mut set, &c, k, Action::Confirm);
         assert_eq!(f.local.ruleset, mode_preset(Mode::Teams, &f.local.ruleset));
-        // Back out to the rules list and on to the Match page: timer + sudden death.
+        // Back out to the page list and on to the Match page: timer + sudden death.
         press(&mut f, &mut set, &c, k, Action::Back);
-        assert_eq!(f.screen(), Some(Screen::Rules));
+        assert_eq!(f.screen(), Some(Screen::Advanced));
         go_to(&mut f, &mut set, &c, "MATCH");
         press(&mut f, &mut set, &c, k, Action::Confirm);
         let disabled = |f: &Front, set: &Settings, label: &str| {
@@ -2313,7 +2915,7 @@ mod tests {
         assert_eq!(f.local.ruleset.timeout_rule, TimeoutRule::ForceRing);
         // Reset everything to the mode preset from the rules list.
         press(&mut f, &mut set, &c, k, Action::Back);
-        go_to(&mut f, &mut set, &c, "RESET ALL TO PRESET");
+        go_to(&mut f, &mut set, &c, "RESET ALL TO MODE DEFAULTS");
         press(&mut f, &mut set, &c, k, Action::Confirm);
         assert_eq!(f.local.ruleset.round_time_secs, 0);
         assert_eq!(f.local.ruleset.mode, Mode::Teams);
@@ -2383,9 +2985,11 @@ mod tests {
         press(&mut f, &mut set, &c, k, Action::Right);
         assert_eq!(f.host_rules.mode, Mode::Teams);
         assert_eq!(f.local.ruleset.mode, Mode::Classic, "local rules untouched");
-        go_to(&mut f, &mut set, &c, "HOST RULES");
+        go_to(&mut f, &mut set, &c, "HOST MATCH SETTINGS");
         press(&mut f, &mut set, &c, k, Action::Confirm);
         assert_eq!(f.rules_for, RulesFor::Host);
+        go_to(&mut f, &mut set, &c, "ADVANCED RULES");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
         go_to(&mut f, &mut set, &c, "TUNING");
         press(&mut f, &mut set, &c, k, Action::Confirm);
         go_to(&mut f, &mut set, &c, "DAMAGE");
@@ -2408,7 +3012,7 @@ mod tests {
         go_to(&mut f, &mut set, &c, "LOAD BIG HITS (TEAMS)");
         press(&mut f, &mut set, &c, k, Action::Confirm);
         assert_eq!(f.host_rules.damage_pct, 110);
-        assert_eq!(f.screen(), Some(Screen::Rules), "loading returns to the rules list");
+        assert_eq!(f.screen(), Some(Screen::Advanced), "loading returns to the rules list");
         // Delete it.
         go_to(&mut f, &mut set, &c, "SAVED PRESETS");
         press(&mut f, &mut set, &c, k, Action::Confirm);
@@ -2433,15 +3037,11 @@ mod tests {
         let mut set = Settings::default();
         let mut f = Front::new(&set);
         let pool = CardPool::builtin();
-        f.set_card_catalog(&pool);
+        f.set_card_catalog(&pool, &[]);
         let total = pool.len();
         f.reset_to(Screen::Local);
         let k = Source::Keyboard;
-        // Up wraps from the top: BACK, START, CARD POOL.
-        for _ in 0..3 {
-            press(&mut f, &mut set, &c, k, Action::Up);
-        }
-        press(&mut f, &mut set, &c, k, Action::Confirm);
+        f.activate(Id::CardPool, k, &mut set);
         assert_eq!(f.screen(), Some(Screen::CardPool));
         assert_eq!(f.enabled_cards(), total);
         // Rows: ENABLE ALL, RESET, then "== UNIVERSAL ==".
@@ -2466,7 +3066,7 @@ mod tests {
         }
         // Reset undoes everything changed since the screen opened; enable-all clears.
         let mut f2 = Front::new(&set);
-        f2.set_card_catalog(&pool);
+        f2.set_card_catalog(&pool, &[]);
         f2.card_filter = f.card_filter.clone();
         f2.reset_to(Screen::Local);
         f2.activate(Id::CardPool, k, &mut set);
@@ -2478,7 +3078,129 @@ mod tests {
         // The setup row shows the count.
         press(&mut f, &mut set, &c, k, Action::Back);
         assert_eq!(f.screen(), Some(Screen::Local));
-        assert_eq!(f.card_pool_item().label, format!("CARD POOL: {} / {total} CARDS", total - offense - 1));
+        assert_eq!(f.settings_summary(&f.local.ruleset.clone()), format!("{}/{total} CARDS", total - offense - 1));
+    }
+
+    #[test]
+    fn match_settings_page_is_short_and_counts_changes() {
+        let maps = ["Foundry".to_string(), "Twin Towers".to_string()];
+        let c = ctx(&[], &maps);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        f.reset_to(Screen::Local);
+        let k = Source::Keyboard;
+        assert_eq!(row_value(&f, &set, &c, "MATCH SETTINGS"), "DEFAULT");
+        go_to(&mut f, &mut set, &c, "MATCH SETTINGS");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.screen(), Some(Screen::Rules));
+        let labels: Vec<String> = f.items(Screen::Rules, &set, &c).into_iter().map(|i| i.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "MODE",
+                "MAP",
+                "FIRST TO",
+                "FIGHTS PER ROUND POINT",
+                "NEW MAP EVERY FIGHT",
+                "ROUND TIMER",
+                "PLAYER HP",
+                "DAMAGE",
+                "CARDS OFFERED",
+                "WHO PICKS CARDS",
+                "ARENA LAWS",
+                "CARD PACKS",
+                "ADVANCED RULES",
+                "RESET TO MODE DEFAULTS",
+                "BACK"
+            ]
+        );
+        // Common rules change right here; the setup row counts them.
+        go_to(&mut f, &mut set, &c, "PLAYER HP");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.local.ruleset.max_hp_pct, 110);
+        go_to(&mut f, &mut set, &c, "ARENA LAWS");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert!(matches!(f.local.ruleset.law_mode, LawMode::Fixed(_)));
+        // A fixed law adds its own row under ARENA LAWS; it counts once with LAWS.
+        go_to(&mut f, &mut set, &c, "   WHICH LAW");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(changed_rules(&f.local.ruleset), 2);
+        assert_eq!(row_value(&f, &set, &c, "ADVANCED RULES"), "DEFAULT", "both are on this page");
+        // Backspace resets one row, like on the advanced pages.
+        go_to(&mut f, &mut set, &c, "PLAYER HP");
+        press(&mut f, &mut set, &c, k, Action::Backspace);
+        assert_eq!(f.local.ruleset.max_hp_pct, 100);
+        // A rule from an advanced page shows on the ADVANCED RULES row.
+        f.local.ruleset.gravity_pct = 150;
+        assert_eq!(row_value(&f, &set, &c, "ADVANCED RULES"), "1 CHANGED");
+        // Modes with their own settings get a row for them.
+        go_to(&mut f, &mut set, &c, "MODE");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(f.local.ruleset.mode, Mode::Hill);
+        go_to(&mut f, &mut set, &c, "KING OF THE HILL SETTINGS");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.screen(), Some(Screen::RulesPage(RulesPage::Mode)));
+        press(&mut f, &mut set, &c, k, Action::Back);
+        // MAP here is the local map for local rules, the host's map for host rules.
+        go_to(&mut f, &mut set, &c, "MAP");
+        press(&mut f, &mut set, &c, k, Action::Left);
+        assert_eq!((f.local.map, f.host_map), (2, 0), "wraps to RANDOM");
+        press(&mut f, &mut set, &c, k, Action::Back);
+        press(&mut f, &mut set, &c, k, Action::Back);
+        f.reset_to(Screen::Online);
+        go_to(&mut f, &mut set, &c, "HOST MATCH SETTINGS");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        go_to(&mut f, &mut set, &c, "MAP");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!((f.local.map, f.host_map), (2, 1));
+        assert_eq!(f.local.ruleset.mode, Mode::Hill, "host rules are separate");
+    }
+
+    #[test]
+    fn random_map_resolves_to_a_real_map() {
+        let maps = ["Foundry".to_string(), "Twin Towers".to_string()];
+        assert_eq!(resolve_map(1, &maps, 0).as_deref(), Some("Twin Towers"));
+        assert_eq!(resolve_map(2, &maps, 5).as_deref(), Some("Twin Towers"));
+        assert_eq!(resolve_map(2, &maps, 4).as_deref(), Some("Foundry"));
+        assert_eq!(resolve_map(0, &[], 4), None);
+        assert_eq!(map_label(2, &maps), "RANDOM (2)");
+        assert_eq!(map_label(0, &[]), "FOUNDRY");
+    }
+
+    #[test]
+    fn card_packs_switch_a_whole_mod_on_and_off() {
+        let c = ctx(&[], &[]);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        let mut pool = CardPool::builtin();
+        let base = pool.len();
+        let extra = ss_sim::cards::parse_cards(
+            r#"(cards: [(id: "pack_a:one", name: "One"), (id: "pack_a:two", name: "Two"), (id: "pack_b:three", name: "Three")])"#,
+        )
+        .unwrap();
+        pool.cards.extend(extra);
+        f.set_card_catalog(&pool, &[("pack_a".into(), "Pack A".into()), ("pack_b".into(), "Pack B".into())]);
+        f.reset_to(Screen::Packs);
+        let k = Source::Keyboard;
+        assert_eq!(row_value(&f, &set, &c, &format!("BASE GAME ({base})")), "ON");
+        go_to(&mut f, &mut set, &c, "PACK A (2)");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert!(f.card_filter.card_listed("pack_a:one") && f.card_filter.card_listed("pack_a:two"));
+        assert_eq!(f.enabled_cards(), base + 1);
+        assert_eq!(f.packs_summary(), format!("2/3 PACKS, {}/{} CARDS", base + 1, base + 3));
+        // One card back on: the pack is partly on; the next toggle switches it all off.
+        f.card_filter.set_card("pack_a:two", true);
+        assert_eq!(row_value(&f, &set, &c, "PACK A (2)"), "1/2 ON");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(row_value(&f, &set, &c, "PACK A (2)"), "OFF");
+        press(&mut f, &mut set, &c, k, Action::Right);
+        assert!(f.card_filter.is_empty(), "back on");
+        // The class / single-card list is one level down.
+        go_to(&mut f, &mut set, &c, "CLASSES AND SINGLE CARDS");
+        press(&mut f, &mut set, &c, k, Action::Confirm);
+        assert_eq!(f.screen(), Some(Screen::CardPool));
     }
 
     #[test]
@@ -2492,6 +3214,91 @@ mod tests {
             let s = scroll_for(cur, 0, 10, 50);
             assert!(s <= cur && cur < s + 10);
         }
+    }
+
+    fn sandbox_ctx<'a>(sb: &'a SandboxView) -> Ctx<'a> {
+        Ctx { sandbox: Some(sb), ..ctx(&[], &[]) }
+    }
+
+    #[test]
+    fn sandbox_menu_gives_takes_and_searches_cards() {
+        let sb = SandboxView { target: 0, players: 2, me: 0, invincible: true, ..Default::default() };
+        let c = sandbox_ctx(&sb);
+        let mut set = Settings::default();
+        let mut f = Front::new(&set);
+        f.set_card_catalog(&CardPool::builtin(), &[]);
+        // Main menu: SANDBOX is the third row and starts with the device that chose it.
+        f.reset_to(Screen::Main);
+        press(&mut f, &mut set, &c, Source::Pad(3), Action::Down);
+        press(&mut f, &mut set, &c, Source::Pad(3), Action::Down);
+        assert_eq!(press(&mut f, &mut set, &c, Source::Pad(3), Action::Confirm), vec![Cmd::Sandbox(SandboxCmd::Start(Source::Pad(3)))]);
+        // The game opens the sandbox screen over the match.
+        f.close();
+        f.open(Screen::Sandbox);
+        let k = Source::Keyboard;
+        let down = |f: &mut Front, set: &mut Settings, n: usize| {
+            for _ in 0..n {
+                press(f, set, &c, k, Action::Down);
+            }
+        };
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Right), vec![Cmd::Sandbox(SandboxCmd::Target(1))]);
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::Sandbox(SandboxCmd::Opponent)]);
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Left), vec![Cmd::Sandbox(SandboxCmd::Invincible)]);
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Right), vec![Cmd::Sandbox(SandboxCmd::Drafts)]);
+        down(&mut f, &mut set, 1);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), vec![Cmd::Sandbox(SandboxCmd::ResetRound)]);
+        // CLEAR is disabled with no cards held: Down skips to SEARCH.
+        down(&mut f, &mut set, 1);
+        assert!(f.text_focus, "on the search field");
+        f.update(&[], "thick", None, &mut set, &c, 0.016);
+        assert_eq!(f.sandbox_search, "thick");
+        // Header row is skipped; the first match is Thick Skin.
+        down(&mut f, &mut set, 1);
+        let give = press(&mut f, &mut set, &c, k, Action::Right);
+        assert_eq!(give, vec![Cmd::Sandbox(SandboxCmd::Give("core:thick_skin".into()))]);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Confirm), give);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Left), vec![Cmd::Sandbox(SandboxCmd::Take("core:thick_skin".into()))]);
+        assert_eq!(press(&mut f, &mut set, &c, k, Action::Backspace), vec![Cmd::Sandbox(SandboxCmd::Take("core:thick_skin".into()))]);
+        // A search matching nothing still leaves a usable menu.
+        f.sandbox_search = "zzzz".into();
+        let items = f.items(Screen::Sandbox, &set, &c);
+        assert!(items.iter().any(|i| i.label.contains("NO CARD MATCHES")));
+        assert!(!items.iter().any(|i| matches!(i.id, Id::SbCard(_))));
+        // Every card is listed with an empty search.
+        f.sandbox_search.clear();
+        let n = f.items(Screen::Sandbox, &set, &c).iter().filter(|i| matches!(i.id, Id::SbCard(_))).count();
+        assert_eq!(n, CardPool::builtin().len());
+        // Back resumes the match; so does Select (which opened it) on a pad.
+        assert_eq!(press(&mut f, &mut set, &c, Source::Pad(3), Action::Back), vec![Cmd::Resume]);
+        assert!(!f.active());
+        f.open(Screen::Sandbox);
+        assert_eq!(press(&mut f, &mut set, &c, Source::Pad(3), Action::Cards), vec![Cmd::Resume]);
+        assert!(!f.active());
+        // Opened from the pause menu, Back returns to it.
+        f.open(Screen::Pause);
+        f.open(Screen::Sandbox);
+        assert!(press(&mut f, &mut set, &c, k, Action::Back).is_empty());
+        assert_eq!(f.screen(), Some(Screen::Pause));
+    }
+
+    #[test]
+    fn sandbox_and_invite_rows_only_when_they_apply() {
+        let set = Settings::default();
+        let f = Front::new(&set);
+        let plain = ctx(&[], &[]);
+        let ids = |c: &Ctx, s: Screen| f.items(s, &set, c).iter().map(|i| i.id).collect::<Vec<_>>();
+        assert!(!ids(&plain, Screen::Pause).contains(&Id::SbCards));
+        assert!(!ids(&plain, Screen::Pause).contains(&Id::Invite));
+        assert!(!ids(&plain, Screen::Lobby).contains(&Id::Invite));
+        let sb = SandboxView::default();
+        let c = Ctx { steam_lobby: true, ..sandbox_ctx(&sb) };
+        assert!(ids(&c, Screen::Pause).contains(&Id::SbCards));
+        assert!(ids(&c, Screen::Pause).contains(&Id::Invite));
+        assert_eq!(ids(&c, Screen::Lobby), vec![Id::Invite, Id::CancelLobby]);
     }
 
     #[test]

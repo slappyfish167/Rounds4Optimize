@@ -7,6 +7,7 @@ edition.workspace = true
 ss_sim.workspace = true
 ss_core.workspace = true
 bytemuck.workspace = true
+web-time.workspace = true
 
 [dev-dependencies]
 rayon.workspace = true

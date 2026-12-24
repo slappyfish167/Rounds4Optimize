@@ -68,11 +68,142 @@ fn dust_motes(w: vec2<f32>, t: f32) -> f32 {
     return m;
 }
 
+// ---- Layered shapes (theme `shapes`, P.info.w = 1).
+//
+// The map blocks are windows onto a field of bright shapes (circles, rounded
+// squares, triangles) that drift, turn and keep sliding between the map's block
+// shades. The backdrop uses the same idea in near-black shades with soft edges,
+// lit by one slow point light whose rays the blocks cut into long shadows.
+
+// Signed distance to an equilateral triangle with half-side `r` (Quilez).
+fn sd_tri(p_in: vec2<f32>, r: f32) -> f32 {
+    let k = 1.7320508;
+    var p = vec2<f32>(abs(p_in.x) - r, p_in.y + r / k);
+    if (p.x + k * p.y > 0.0) {
+        p = vec2<f32>(p.x - k * p.y, -k * p.x - p.y) * 0.5;
+    }
+    p.x -= clamp(p.x, -2.0 * r, 0.0);
+    return -length(p) * sign(p.y);
+}
+
+// Three-stop ramp: a -> b -> c (s in 0..1).
+fn ramp3(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, s: f32) -> vec3<f32> {
+    return mix(mix(a, b, clamp(s * 2.0, 0.0, 1.0)), c, clamp(s * 2.0 - 1.0, 0.0, 1.0));
+}
+
+// One layer of drifting shapes. `state.x` is the shade (0..1) painted so far;
+// returns the shade with this layer on top. `blur` softens edges (cell units).
+fn shape_layer(w: vec2<f32>, t: f32, seed: f32, cell_size: f32, speed: f32, blur: f32, strength: f32, shade_in: f32) -> f32 {
+    var shade = shade_in;
+    let drift = vec2<f32>(t * speed, sin(t * 0.11 + seed * 2.0) * speed * 4.0);
+    let q = (w + drift) / cell_size + vec2<f32>(seed * 13.7, seed * 5.3);
+    let base = floor(q);
+    let aa = blur + 1.2 / (G.t.z * cell_size);
+    for (var j = -1; j <= 1; j = j + 1) {
+        for (var k = -1; k <= 1; k = k + 1) {
+            let cell = base + vec2<f32>(f32(k), f32(j));
+            let h = hash21(cell + vec2<f32>(seed * 37.1, seed * 11.7));
+            if (h < 0.25) {
+                continue;
+            }
+            let h2 = hash21(cell * 1.31 + vec2<f32>(7.0 + seed, 3.0));
+            let h3 = hash21(cell * 0.73 + vec2<f32>(19.0, 5.0 + seed));
+            let c = cell + vec2<f32>(0.5) + (vec2<f32>(h2, h3) - 0.5) * 0.7;
+            let size = 0.30 + 0.38 * h2;
+            let p = rot2(q - c, t * (h3 - 0.5) * 0.9 + h * 6.2832);
+            let kind = u32(h3 * 3.0);
+            var d: f32;
+            if (kind == 0u) {
+                d = length(p) - size;
+            } else if (kind == 1u) {
+                d = sd_box(p, vec2<f32>(size * 0.8), size * 0.2);
+            } else {
+                d = sd_tri(p, size * 1.1);
+            }
+            let a = 1.0 - smoothstep(-aa, aa, d);
+            if (a <= 0.0) {
+                continue;
+            }
+            // Every shape breathes through the shades on its own clock, and is
+            // itself a gradient, so no area is ever one flat colour.
+            let phase = 0.5 + 0.5 * sin(t * (0.6 + 0.9 * h) + h2 * 6.2832);
+            let own = clamp(phase * 0.85 + 0.15 * h3 + p.y * 0.45, 0.0, 1.0);
+            shade = mix(shade, own, a * strength);
+        }
+    }
+    return shade;
+}
+
+// The bright field seen through the blocks.
+fn block_field(w: vec2<f32>, t: f32) -> vec3<f32> {
+    // Wide washes of colour that wander across the whole map...
+    let wash = value_noise(w * 0.10 + vec2<f32>(t * 0.05, -t * 0.03));
+    let drift = value_noise(w * 0.23 + vec2<f32>(9.0 - t * 0.08, t * 0.06));
+    var sh = smoothstep(0.1, 0.9, wash * 0.65 + drift * 0.35);
+    // ...with drifting shapes glazed over them...
+    sh = shape_layer(w, t, 1.0, 5.2, 0.35, 0.02, 0.58, sh);
+    sh = shape_layer(w, t, 2.0, 2.7, -0.5, 0.0, 0.44, sh);
+    // ...and dry brush strokes along one diagonal.
+    let b = vec2<f32>(dot(w, vec2<f32>(0.82, 0.57)), dot(w, vec2<f32>(-0.57, 0.82)));
+    let stroke = value_noise(vec2<f32>(b.x * 0.55 + t * 0.05, b.y * 5.0)) * value_noise(b * vec2<f32>(1.3, 1.1) + 31.0);
+    let col = ramp3(P.map_fx.rgb, P.map_fill.rgb, P.map_rim.rgb, clamp(sh + (stroke - 0.22) * 0.55, 0.0, 1.0));
+    return col * (0.92 + 0.16 * value_noise(w * 6.0));
+}
+
+fn key_light(t: f32) -> vec2<f32> {
+    return vec2<f32>(P.info.x * (0.5 + 0.28 * sin(t * 0.13)), P.info.y + 3.5);
+}
+
+// Shadow of the blocks from a point light: 0 = lit, 1 = dark. The edge softens
+// with distance from the block.
+fn point_shadow(w: vec2<f32>, l: vec2<f32>) -> f32 {
+    let n = u32(P.style.w);
+    let dv = l - w;
+    let len = length(dv);
+    let inv = 1.0 / (dv + vec2<f32>(1e-5));
+    var s = 0.0;
+    for (var k = 0u; k < n; k = k + 1u) {
+        let r = P.rects[k];
+        if (r.w < w.y) {
+            continue; // the light is above everything: only higher blocks matter
+        }
+        let t0 = (r.xy - w) * inv;
+        let t1 = (r.zw - w) * inv;
+        let tmin = max(min(t0.x, t1.x), min(t0.y, t1.y));
+        let tmax = min(max(t0.x, t1.x), max(t0.y, t1.y));
+        let near = max(tmin, 0.0) * len;
+        let ov = tmax * len - near;
+        let fall = exp(-near * 0.09);
+        s = max(s, smoothstep(0.0, 0.12 + near * 0.12, ov) * fall);
+    }
+    return s;
+}
+
+fn shapes_background(w: vec2<f32>, t: f32) -> vec3<f32> {
+    var sh = 0.25 + 0.2 * sin(w.x * 0.09 - w.y * 0.13 + t * 0.2);
+    sh = shape_layer(w, t, 3.0, 10.0, 0.25, 0.08, 0.45, sh);
+    sh = shape_layer(w, t, 4.0, 6.0, -0.4, 0.03, 0.35, sh);
+    let col = ramp3(P.bg_b.rgb, P.bg_a.rgb, P.bg_shaft.rgb, sh);
+    let l = key_light(t);
+    let d = length((w - l) / vec2<f32>(P.info.x, P.info.y));
+    let pool = exp(-d * d * 1.5);
+    let lit = 1.0 - P.style.x * point_shadow(w, l);
+    return col * (0.45 + 1.5 * pool) * lit;
+}
+
 @fragment
 fn fs_background(i: FullscreenOut) -> @location(0) vec4<f32> {
     let clip = vec2<f32>(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
     let w = (clip - G.view.zw) / G.view.xy;
     let tt = G.t.x;
+    if (P.info.w > 0.5) {
+        var col = shapes_background(w, tt);
+        // Outside the arena (narrow maps) the shapes sink into shadow.
+        if (w.x < 0.0 || w.y < 0.0 || w.x > P.info.x || w.y > P.info.y) {
+            col *= 0.45;
+        }
+        return vec4<f32>(col, 1.0);
+    }
     let centre = vec2<f32>(20.0, 11.25);
     let d = length((w - centre) / vec2<f32>(26.0, 15.0));
     var col = mix(P.bg_b.rgb, P.bg_a.rgb, smoothstep(1.25, 0.0, d));
@@ -145,7 +276,10 @@ fn vs_rect(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> RectOut
     let tr = vec2<f32>(r.z, r.w);
     let free_l = !(solid_at(tl + vec2<f32>(-e, -e)) || solid_at(tl + vec2<f32>(e, e)) || solid_at(tl + vec2<f32>(-e, e)));
     let free_r = !(solid_at(tr + vec2<f32>(e, -e)) || solid_at(tr + vec2<f32>(-e, e)) || solid_at(tr + vec2<f32>(e, e)));
-    let shell = r.x <= 0.01 || r.y <= 0.01 || r.z >= P.info.x - 0.01 || r.w >= P.info.y - 0.01;
+    var shell = r.x <= 0.01 || r.y <= 0.01 || r.z >= P.info.x - 0.01 || r.w >= P.info.y - 0.01;
+    if (P.info.w > 0.5 && r.y <= 0.01 && r.z - r.x > r.w - r.y) {
+        shell = false; // the floor is ground like any platform, not frame
+    }
     o.chamfer = vec3<f32>(select(0.0, 1.0, free_l), select(0.0, 1.0, free_r), select(0.0, 1.0, shell));
     return o;
 }
@@ -175,6 +309,15 @@ fn fs_rect(i: RectOut) -> @location(0) vec4<f32> {
 
     let w = i.world;
     let top = h.y - p.y;
+    if (P.info.w > 0.5) {
+        var f = block_field(w, G.t.x);
+        // The outer shell sits back so the play area stands out.
+        f *= 1.0 - 0.88 * i.chamfer.z;
+        // Lit from above: a bright lip on top, falling off into the block.
+        f *= 0.70 + 0.30 * exp(-top * 0.9);
+        f += P.map_rim.rgb * 0.25 * smoothstep(0.10, 0.02, top) * (1.0 - i.chamfer.z);
+        return vec4<f32>(f * alpha, alpha);
+    }
     // Flat colour, a touch darker toward the bottom (soft inner shading).
     var fill = P.map_fill.rgb * (1.0 - 0.5 * i.chamfer.z);
     fill *= 1.0 - 0.20 * smoothstep(0.1, 2.2, top);
@@ -242,8 +385,8 @@ fn vs_projectile(@builtin(vertex_index) vi: u32, inst: ProjIn) -> ProjOut {
     let rpx = r * G.t.z;
     // How "rocket-like" this bullet may be: big on screen and not in a crowd.
     let rich = clamp((rpx - 2.5) / 3.5, 0.0, 1.0) * smoothstep(0.3, 0.8, G.t.w);
-    let e = 1.0 + 0.85 * rich;
-    let fl = 2.4 * rich;
+    let e = 1.0 + 0.3 * rich;
+    let fl = 1.8 * rich;
     let ext = halo_extent();
     let speed = length(inst.vel);
     var dir = vec2<f32>(1.0, 0.0);
@@ -267,6 +410,10 @@ fn vs_projectile(@builtin(vertex_index) vi: u32, inst: ProjIn) -> ProjOut {
 
 @fragment
 fn fs_projectile(i: ProjOut) -> @location(0) vec4<f32> {
+    // Screen-space derivatives must be taken in uniform control flow (WebGPU enforces it), so
+    // measure the capsule edge before any style branch, discard or early return below.
+    let hx0 = max(i.shape.x - 1.0, 0.0);
+    let edge_aa = fwidth(length(vec2<f32>(i.uv.x - clamp(i.uv.x, -hx0, hx0), i.uv.y)) - 1.0);
     if (i.style > 0u) {
         // Mod bullet style (validated snippet, see mod_shaders.rs).
         if (length(i.uv) > halo_extent() + 2.0) {
@@ -303,7 +450,7 @@ fn fs_projectile(i: ProjOut) -> @location(0) vec4<f32> {
 
     // Capsule body: crisp edge, white-hot nose and centre stripe.
     let bd = dd - 1.0;
-    let aa = max(fwidth(bd), 0.02);
+    let aa = max(edge_aa, 0.02);
     let body = 1.0 - smoothstep(-aa, aa, bd);
     let nose = smoothstep(hx - 0.1, hx + 0.9, i.uv.x) * smoothstep(0.0, 0.3, hx);
     let stripe = smoothstep(0.55, 0.0, abs(i.uv.y)) * 0.4;
@@ -344,8 +491,8 @@ fn vs_trail(@builtin(vertex_index) vi: u32, inst: ProjIn) -> TrailOut {
     let arch = inst.pmeta & 63u;
     let speed = length(inst.vel);
     var o: TrailOut;
-    o.color = P.owner[owner].rgb * P.arch[arch].y * mix(0.22, 0.8, G.t.w);
-    let len = min(speed * P.arch[arch].x, distance(head, inst.anchor));
+    o.color = P.owner[owner].rgb * P.arch[arch].y * mix(0.22, 1.15, G.t.w);
+    let len = min(speed * P.arch[arch].x * 1.8, distance(head, inst.anchor));
     let r = max(inst.radius, 1.5 / G.t.z);
     if (len < r || speed < 0.01) {
         o.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0); // degenerate, culled
@@ -357,7 +504,7 @@ fn vs_trail(@builtin(vertex_index) vi: u32, inst: ProjIn) -> TrailOut {
     let tail = head - dir * len;
     let c = quad_corner(vi);
     let along = c.x * 0.5 + 0.5;
-    let width = r * 0.7;
+    let width = r * 0.95;
     o.clip = world_to_clip(mix(tail, head, along) + perp * c.y * width);
     o.uv = vec2<f32>(along, c.y);
     return o;
@@ -545,6 +692,12 @@ struct PlayerIn {
     @location(2) c: vec4<f32>,
     // hp fraction, shield, blink, block cooldown fraction
     @location(3) d: vec4<f32>,
+    // spawn scale, spawn glow, recent-damage hp fraction, creator look: HP bar height (0 = stock face)
+    @location(4) e: vec4<f32>,
+    // left foot.xy, right foot.xy (from the player position)
+    @location(5) f: vec4<f32>,
+    // free hand.xy, zw unused
+    @location(6) g: vec4<f32>,
 };
 
 struct PlayerOut {
@@ -554,20 +707,33 @@ struct PlayerOut {
     @location(2) b: vec4<f32>,
     @location(3) c: vec4<f32>,
     @location(4) d: vec4<f32>,
+    @location(5) e: vec4<f32>,
+    @location(6) f: vec4<f32>,
+    @location(7) g: vec4<f32>,
 };
 
 const PLAYER_QUAD: f32 = 1.7;
+// Mirrored in avatar.rs: the body is a ball riding above the feet on two legs.
+const BODY_RADIUS: f32 = 0.40;
+const BODY_LIFT: f32 = 0.22;
+// Distance from the body centre to the gun's receiver (the body radius is 0.57).
+const GUN_REACH: f32 = 0.80;
 
 @vertex
 fn vs_player(@builtin(vertex_index) vi: u32, inst: PlayerIn) -> PlayerOut {
     let q = quad_corner(vi);
     var o: PlayerOut;
     o.local = q * PLAYER_QUAD;
-    o.clip = world_to_clip(inst.a.xy + o.local);
+    // Spawn pop: the whole sprite scales about the body centre (local stays
+    // unscaled, so the shading is identical, just smaller/larger).
+    o.clip = world_to_clip(inst.a.xy + o.local * max(inst.e.x, 0.001));
     o.a = inst.a;
     o.b = inst.b;
     o.c = inst.c;
     o.d = inst.d;
+    o.e = inst.e;
+    o.f = inst.f;
+    o.g = inst.g;
     return o;
 }
 
@@ -576,6 +742,20 @@ fn sd_capsule(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     let ba = b - a;
     let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
     return length(pa - ba * h) - r;
+}
+
+// A bendy limb: a quadratic curve from `a` to `b` pulled sideways by `bend`.
+fn sd_noodle(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, bend: vec2<f32>, r: f32) -> f32 {
+    let c = (a + b) * 0.5 + bend;
+    var prev = a;
+    var d = 1e3;
+    for (var k = 1; k <= 6; k = k + 1) {
+        let t = f32(k) / 6.0;
+        let q = mix(mix(a, c, t), mix(c, b, t), t);
+        d = min(d, sd_capsule(p, prev, q, r));
+        prev = q;
+    }
+    return d;
 }
 
 fn over(dst: vec4<f32>, src_rgb: vec3<f32>, a: f32) -> vec4<f32> {
@@ -598,7 +778,9 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     let lean = i.b.z;
     let recoil = i.b.w;
     let color = i.c.rgb;
-    let flash = i.c.w;
+    // c.w < 0: cloaked, |c.w| = visibility; otherwise the hit flash.
+    let flash = max(i.c.w, 0.0);
+    let vis = select(1.0, -i.c.w, i.c.w < 0.0);
     let hp = i.d.x;
     let shield = i.d.y;
     let blink = i.d.z;
@@ -614,24 +796,24 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     let fire = smoothstep(0.15, 0.6, recoil) * (1.0 - hurt);
     let weak = smoothstep(0.38, 0.2, hp) * (1.0 - hurt);
 
-    // ---- Body: dome-ish blob with a gentle wobble, anchored near the feet.
+    // ---- Body: a ball with a gentle wobble.
     let sc = i.a.zw;
     let breath = 1.0 + 0.018 * sin(tt * 3.2 + seed * 6.28);
-    let rxy = vec2<f32>(0.57, 0.57) * sc * breath;
-    let body_c = vec2<f32>(0.0, (sc.y - 1.0) * 0.5);
+    let rxy = vec2<f32>(BODY_RADIUS) * sc * breath;
+    let body_c = vec2<f32>(0.0, BODY_LIFT + (sc.y - 1.0) * 0.5);
     let bp = rot2(p, -lean);
     let q = bp - body_c;
-    var qn = q / rxy;
-    qn.y *= 1.0 + 0.14 * smoothstep(0.1, -0.8, qn.y);
+    let qn = q / rxy;
     let ang = atan2(q.y, q.x);
-    let amp = 0.016 + 0.03 * min(abs(lean) * 3.0 + hurt * 0.4, 0.6);
+    let amp = 0.006 + 0.015 * min(abs(lean) * 3.0 + hurt * 0.4, 0.6);
     let wob = amp * sin(ang * 3.0 + tt * 2.6 + seed * 6.28) + amp * 0.7 * sin(ang * 5.0 - tt * 3.3 + seed * 3.0);
     let d_body = (length(qn) - 1.0 - wob) * min(rxy.x, rxy.y);
 
-    // ---- Gun (simple blocky pistol) and hand, with a stubby arm from the body.
+    // ---- Gun (simple blocky pistol) held out on a little arm, clear of the body.
+    // GUN_REACH is mirrored in hud.rs (ammo pips) and visuals.rs (muzzle flash).
     let flip = select(1.0, -1.0, aim.x < 0.0);
     let perp = vec2<f32>(-aim.y, aim.x) * flip;
-    let g_c = aim * (0.50 - recoil * 0.07);
+    let g_c = aim * (GUN_REACH - recoil * 0.07);
     let gp = vec2<f32>(dot(p - g_c, aim), dot(p - g_c, perp));
     let d_recv = sd_box(gp - vec2<f32>(0.10, 0.0), vec2<f32>(0.17, 0.075), 0.035);
     let d_barrel = sd_box(gp - vec2<f32>(0.38, 0.015), vec2<f32>(0.13, 0.04), 0.02);
@@ -640,10 +822,29 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     let d_gun = min(min(d_recv, d_barrel), d_grip);
     let hand_c = g_c + aim * 0.03 - perp * 0.06;
     let d_hand = length(p - hand_c) - 0.095;
-    let shoulder = vec2<f32>(0.0, body_c.y - 0.08);
-    let d_arm_raw = sd_capsule(p, shoulder, hand_c, 0.07);
+    // Noodle arm: sags below the line to the gun, and buckles with the recoil.
+    let d_arm_raw = sd_noodle(p, body_c, hand_c, -perp * (0.16 + 0.22 * recoil), 0.055);
     // The arm only shows where it leaves the body.
     let d_arm = max(d_arm_raw, -d_body - 0.015);
+
+    // ---- Legs and the free arm (behind the body). Feet and hand are animated on
+    // the CPU (visuals.rs); the knees bend toward the side the player faces.
+    var d_legs = 1e3;
+    var d_feet = 1e3;
+    for (var k = 0; k < 2; k = k + 1) {
+        let side = select(-1.0, 1.0, k == 1);
+        let hip = rot2(body_c + vec2<f32>(side * 0.17, -0.30) * sc, lean);
+        let foot = select(i.f.xy, i.f.zw, k == 1);
+        let slack = max(0.40 - length(foot - hip), 0.0);
+        let knee = vec2<f32>(flip * (0.05 + slack * 0.6), slack * 0.25);
+        d_legs = min(d_legs, sd_noodle(p, hip, foot, knee, 0.042));
+        let fp = (p - foot - vec2<f32>(flip * 0.035, 0.0)) / vec2<f32>(0.115, 0.075);
+        d_feet = min(d_feet, (length(fp) - 1.0) * 0.075);
+    }
+    let free_hand = i.g.xy;
+    let d_free = sd_noodle(p, body_c, free_hand, vec2<f32>(-flip * 0.10, -0.12), 0.05);
+    let d_fhand = length(p - free_hand) - 0.09;
+    let d_limbs = min(min(d_legs, d_feet), min(d_free, d_fhand));
 
     var col = vec4<f32>(0.0);
 
@@ -656,8 +857,11 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     }
 
     // Thin ink outline around the whole silhouette.
-    let d_union = min(min(d_body, d_gun), min(d_hand, d_arm));
+    let d_union = min(min(min(d_body, d_gun), min(d_hand, d_arm)), d_limbs);
     col = over(col, ink, 1.0 - smoothstep(outline_w - aa, outline_w + aa, d_union));
+    col = over(col, mix(color * 0.72, vec3<f32>(2.0), pow(flash, 6.0)), cov(d_limbs, aa));
+    // Ink line between the limbs and the ball in front of them.
+    col = over(col, ink, 1.0 - smoothstep(outline_w * 0.7 - aa, outline_w * 0.7 + aa, d_body));
 
     // ---- Body fill: flat colour, soft shading and faceted translucent shards.
     let body_a = cov(d_body, aa);
@@ -695,8 +899,12 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     col = over(col, color * (1.04 - 0.1 * hurt), cov(d_hand + 0.015, aa));
 
     // ---- Face: big oval eyes follow the aim; a tiny mouth shows the state.
-    let shift = aim * vec2<f32>(0.11, 0.075) * sc;
-    let fq = q - shift;
+    // e.w = 1: the player wears a creator look, drawn on top by avatar.wgsl instead.
+    let stock_face = i.e.w < 0.5;
+    let shift = aim * vec2<f32>(0.12, 0.085) * sc;
+    // The face is authored for a 0.57 ball; scale it to this one.
+    let fk = BODY_RADIUS / 0.57;
+    let fq = (q - shift) / fk;
     let eye_open = 1.0 - max(blink, 0.0);
     var ery = 0.15 * (1.0 - 0.3 * fire - 0.4 * guard - 0.55 * hurt - 0.15 * weak);
     ery = max(ery * eye_open, 0.012);
@@ -708,7 +916,7 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
         let ep = rot2(fq - vec2<f32>(side * 0.215, 0.085), -tilt);
         let eq = ep / vec2<f32>(erx, ery);
         let d_eye = (length(eq) - 1.0) * min(erx, ery);
-        let eye_a = cov(d_eye, aa) * body_a;
+        let eye_a = cov(d_eye, aa) * body_a * select(0.0, 1.0, stock_face);
         col = over(col, ink, eye_a);
         let d_glint = length(ep - vec2<f32>(-0.026, 0.06 * (ery / 0.15))) - 0.024;
         col = over(col, vec3<f32>(1.0), cov(d_glint, aa) * eye_a * glint_k * 0.9);
@@ -731,20 +939,31 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
     mp.y -= curve * (1.0 - mx * mx) - curve * 0.5;
     mp.y -= wave * sin(mp.x * 55.0);
     let d_mouth = sd_capsule(mp, vec2<f32>(-hl, 0.0), vec2<f32>(hl, 0.0), mr);
-    col = over(col, ink, cov(d_mouth, aa) * body_a);
+    col = over(col, ink, cov(d_mouth, aa) * body_a * select(0.0, 1.0, stock_face));
 
     // ---- HP bar (unrotated, above the head): a small rounded pill.
-    let bp2 = p - vec2<f32>(0.0, 0.95);
+    // e.w > 0.5: a creator look; it carries the bar height (raised over tall hats).
+    let bp2 = p - vec2<f32>(0.0, select(0.95, i.e.w, i.e.w > 0.5));
     let bar_half = vec2<f32>(0.5, 0.055);
     let d_bar = sd_box(bp2, bar_half, 0.05);
     let bar_a = cov(d_bar - 0.025, aa);
     if (bar_a > 0.0) {
         let inner = cov(d_bar, aa);
         let filled = select(0.0, 1.0, bp2.x < (hp * 2.0 - 1.0) * bar_half.x);
-        let bar_col = mix(ink, mix(color * 0.35, color * 1.3, filled), inner);
+        // Recent damage: a bright chip between the new HP and where it was.
+        let lag = select(0.0, 1.0, bp2.x < (max(i.e.z, hp) * 2.0 - 1.0) * bar_half.x) * (1.0 - filled);
+        var fill_col = mix(color * 0.35, color * 1.3, filled);
+        fill_col = mix(fill_col, vec3<f32>(1.0, 0.95, 0.85), lag);
+        let bar_col = mix(ink, fill_col, inner);
         col = over(col, bar_col, bar_a * 0.95);
     }
-    return col;
+    // Spawn glow: the blob arrives white-hot and cools to its own colour.
+    let glow = i.e.y;
+    if (glow > 0.0 && col.a > 0.0) {
+        col = vec4<f32>(mix(col.rgb, mix(color, vec3<f32>(1.0), 0.6) * col.a * 1.6, glow), col.a);
+    }
+    // Premultiplied: scaling everything fades the whole player.
+    return col * vis;
 }
 
 // Drawn into HDR: contributes the rim/shield glow to bloom.

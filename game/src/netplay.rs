@@ -2,7 +2,7 @@
 //! world, VFX dedupe for re-simulated ticks, an optional in-process opponent over
 //! a simulated lossy network (`--net-sim`), and the overlay lines.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use ss_net::lobby::Setup;
 use ss_net::transport::Link;

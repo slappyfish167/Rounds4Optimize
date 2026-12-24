@@ -19,6 +19,7 @@ use ss_vfx::{FrameParams, Quality, Vfx, VfxGpu};
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const BLOOM_MIPS: usize = 6;
 const MAX_ARCH: usize = 64;
+const GLYPH_STRIDE: u64 = std::mem::size_of::<crate::text::GlyphInst>() as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -47,7 +48,7 @@ struct Palette {
     bg_shaft: [f32; 4],
     // x = shadow strength, y = shadow length (m), z = dust mote strength, w = shadow caster count
     style: [f32; 4],
-    // x, y = map size (m), z = total rect count in `rects`
+    // x, y = map size (m), z = total rect count in `rects`, w = 1 for the layered-shapes backdrop
     info: [f32; 4],
     // Map rects (min.xy, max.xy): shadow casters first (those not touching the
     // arena edge), then the shell. Used for backdrop shadows and corner chamfers.
@@ -64,7 +65,15 @@ struct PlayerInst {
     b: [f32; 4],
     c: [f32; 4],
     d: [f32; 4],
+    /// spawn scale, spawn glow, recent-damage HP fraction, unused
+    e: [f32; 4],
+    /// left foot.xy, right foot.xy, relative to the player position
+    f: [f32; 4],
+    /// free hand.xy, unused
+    g: [f32; 4],
 }
+
+const PLAYER_STRIDE: u64 = std::mem::size_of::<PlayerInst>() as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -89,11 +98,11 @@ pub struct PostSettings {
 impl Default for PostSettings {
     fn default() -> Self {
         Self {
-            chromatic_aberration: 0.0012,
-            bloom_intensity: 0.5,
+            chromatic_aberration: 0.0024,
+            bloom_intensity: 0.8,
             exposure: 1.0,
             grain: 0.008,
-            vignette: 0.38,
+            vignette: 0.5,
             bloom_threshold: 1.0,
             bloom_knee: 0.5,
         }
@@ -179,6 +188,8 @@ pub struct Renderer {
     pub vfx: Vfx,
     /// World entities + screen UI (cards, votes, panels).
     pub extras: crate::ui::Extras,
+    /// Player looks from the character creator (and the creator's own preview).
+    pub avatar: crate::avatar::AvatarDraw,
     scene_layout: wgpu::PipelineLayout,
     /// Accepted mod bullet styles (`name_hash`), slot = index + 1.
     style_hashes: Vec<u32>,
@@ -360,9 +371,9 @@ impl Renderer {
             Some(instance_layout(4, &meta_attr)),
         ];
         let rect_attr = wgpu::vertex_attr_array![0 => Float32x4];
-        let player_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
+        let player_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
         let flash_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
-        let text_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+        let text_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2];
 
         let premul = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let p_background =
@@ -409,7 +420,7 @@ impl Renderer {
             &scene,
             "vs_player",
             "fs_player",
-            &[Some(instance_layout(64, &player_attr))],
+            &[Some(instance_layout(PLAYER_STRIDE, &player_attr))],
             HDR_FORMAT,
             premul,
         );
@@ -420,7 +431,7 @@ impl Renderer {
             &scene,
             "vs_player",
             "fs_player_ldr",
-            &[Some(instance_layout(64, &player_attr))],
+            &[Some(instance_layout(PLAYER_STRIDE, &player_attr))],
             output_format,
             premul,
         );
@@ -437,7 +448,7 @@ impl Renderer {
             &post,
             "vs_text",
             "fs_text",
-            &[Some(instance_layout(32, &text_attr))],
+            &[Some(instance_layout(GLYPH_STRIDE, &text_attr))],
             output_format,
             premul,
         );
@@ -450,7 +461,6 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("nearest"), ..Default::default() });
 
         // Font atlas.
         let atlas = crate::text::build_atlas();
@@ -475,39 +485,16 @@ impl Renderer {
             layout: &tex_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&font_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&nearest_sampler) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&linear_sampler) },
             ],
         });
 
         // Static map geometry.
-        let rects: Vec<[f32; 4]> = world.map.rects.iter().map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]).collect();
-        let rect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("rects"),
-            contents: bytemuck::cast_slice(&rects),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let cap = world.projectiles.capacity();
-        let col = |label: &str, stride: u64| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: stride * cap as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let cols = ColumnBuffers {
-            pos: col("p.pos", 8),
-            prev: col("p.prev", 8),
-            vel: col("p.vel", 8),
-            anchor: col("p.anchor", 8),
-            radius: col("p.radius", 4),
-            meta: col("p.meta", 4),
-            capacity: cap,
-        };
+        let (rects, rect_buf) = Self::map_geometry(device, world);
+        let cols = Self::column_buffers(device, world.projectiles.capacity());
         let player_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("players"),
-            size: (64 * MAX_PLAYERS) as u64,
+            size: PLAYER_STRIDE * MAX_PLAYERS as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -521,38 +508,19 @@ impl Renderer {
         let text_cap = 8192;
         let text_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("text"),
-            size: 32 * text_cap as u64,
+            size: GLYPH_STRIDE * text_cap as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         // VFX: particle pool, decals, lights, distortion.
-        let mut vfx = Vfx::new(quality);
-        let owner_rgb: Vec<[f32; 3]> = Style::owners()
-            .iter()
-            .map(|c| {
-                let l = hex(*c);
-                [l[0], l[1], l[2]]
-            })
-            .collect();
-        vfx.set_owner_colors(&owner_rgb);
-        vfx.set_arena(world.map.size);
-        let vfx_gpu = VfxGpu::new(
-            device,
-            queue,
-            HDR_FORMAT,
-            world.map.size,
-            &rects,
-            width,
-            height,
-            vfx.params.particle_capacity,
-            &vfx.emitter_table(),
-        );
+        let (vfx, vfx_gpu) = Self::new_vfx(device, queue, world, &rects, width, height, quality);
         let bloom_levels = vfx.params.bloom_levels.min(BLOOM_MIPS);
         let bloom_div = vfx.params.bloom_div;
         let targets =
             Self::create_targets(device, &tex_bgl, &composite_bgl, &linear_sampler, vfx_gpu.distortion_view(), width, height, bloom_div);
         let extras = crate::ui::Extras::new(device, &scene_layout, HDR_FORMAT, output_format);
+        let avatar = crate::avatar::AvatarDraw::new(device, &scene_layout, output_format);
         Self {
             output_format,
             post: PostSettings::default(),
@@ -594,6 +562,7 @@ impl Renderer {
             uploaded_tick: None,
             vfx,
             extras,
+            avatar,
             scene_layout,
             style_hashes: Vec::new(),
             vfx_gpu,
@@ -605,6 +574,113 @@ impl Renderer {
             last_ending: false,
             last_players: 0,
         }
+    }
+
+    fn map_geometry(device: &wgpu::Device, world: &World) -> (Vec<[f32; 4]>, wgpu::Buffer) {
+        let rects: Vec<[f32; 4]> = world.map.rects.iter().map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]).collect();
+        let rect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rects"),
+            contents: bytemuck::cast_slice(&rects),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        (rects, rect_buf)
+    }
+
+    fn column_buffers(device: &wgpu::Device, cap: usize) -> ColumnBuffers {
+        let col = |label: &str, stride: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: stride * cap as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        ColumnBuffers {
+            pos: col("p.pos", 8),
+            prev: col("p.prev", 8),
+            vel: col("p.vel", 8),
+            anchor: col("p.anchor", 8),
+            radius: col("p.radius", 4),
+            meta: col("p.meta", 4),
+            capacity: cap,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_vfx(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &World,
+        rects: &[[f32; 4]],
+        width: u32,
+        height: u32,
+        quality: Quality,
+    ) -> (Vfx, VfxGpu) {
+        let mut vfx = Vfx::new(quality);
+        let owner_rgb: Vec<[f32; 3]> = Style::owners()
+            .iter()
+            .map(|c| {
+                let l = hex(*c);
+                [l[0], l[1], l[2]]
+            })
+            .collect();
+        vfx.set_owner_colors(&owner_rgb);
+        vfx.set_arena(world.map.size);
+        let vfx_gpu = VfxGpu::new(
+            device,
+            queue,
+            HDR_FORMAT,
+            world.map.size,
+            rects,
+            width,
+            height,
+            vfx.params.particle_capacity,
+            &vfx.emitter_table(),
+        );
+        (vfx, vfx_gpu)
+    }
+
+    /// Point this renderer at a new world (new match or map) without recompiling
+    /// shaders: leaves it in the state [`Renderer::new_with_quality`] would build for
+    /// `world`, except that the compiled pipelines, mod bullet styles, theme and GPU
+    /// timer are kept. Rebuilding the whole renderer compiled every pipeline again,
+    /// which was most of the hitch between matches.
+    ///
+    /// Map geometry, projectile column buffers, the VFX state and particle pool,
+    /// and the render targets are rebuilt; mod VFX definitions must be loaded again
+    /// ([`Renderer::load_vfx`]), exactly as after `new_with_quality`.
+    pub fn reset_for_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &World,
+        width: u32,
+        height: u32,
+        quality: Quality,
+    ) {
+        let (rects, rect_buf) = Self::map_geometry(device, world);
+        self.rect_buf = rect_buf;
+        self.rect_count = rects.len() as u32;
+        if world.projectiles.capacity() != self.cols.capacity {
+            self.cols = Self::column_buffers(device, world.projectiles.capacity());
+        }
+        let (vfx, vfx_gpu) = Self::new_vfx(device, queue, world, &rects, width, height, quality);
+        self.bloom_levels = vfx.params.bloom_levels.min(BLOOM_MIPS);
+        self.vfx = vfx;
+        self.vfx_gpu = vfx_gpu;
+        // Also clears `have_frame` and takes `bloom_div` from the new VFX params.
+        self.rebuild_targets(device, width, height);
+        self.post = PostSettings::default();
+        self.flash_scale = 1.0;
+        self.stats = RenderStats::default();
+        self.trail_scale = 1.0;
+        self.uploaded_tick = None;
+        self.last_round = world.round;
+        self.last_ending = false;
+        self.last_players = 0;
+        self.text.clear();
+        self.extras.ui.clear();
+        self.refresh_palette(queue, world);
     }
 
     /// Compile validated mod bullet styles into the projectile shader. Returns
@@ -681,6 +757,17 @@ impl Renderer {
         self.style_hashes.len()
     }
 
+    /// The world switched maps mid-match (map rotation, or a rollback across a
+    /// fight): rebuild the map geometry and the arena mapping, keep everything else.
+    pub fn set_map(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, world: &World) {
+        let (rects, rect_buf) = Self::map_geometry(device, world);
+        self.rect_buf = rect_buf;
+        self.rect_count = rects.len() as u32;
+        self.vfx.set_arena(world.map.size);
+        self.vfx_gpu.set_map(world.map.size, &rects);
+        self.refresh_palette(queue, world);
+    }
+
     fn build_palette(world: &World, theme: &Theme, trail_scale: f32, styles: &[u32]) -> Palette {
         let owner = Style::owners().map(hex);
         let mut arch = [[0.0; 4]; MAX_ARCH];
@@ -707,18 +794,22 @@ impl Renderer {
             }
         }
         let with_a = |c: [f32; 4], a: f32| [c[0], c[1], c[2], a];
+        // [backdrop dark, mid, light, block dark, mid, light]: per map for the shapes theme.
+        let fam = theme.colors_for(world.map_index);
         Palette {
             owner,
             arch,
-            map_fill: hex(theme.block),
-            map_rim: hex(theme.block_top),
+            map_fill: hex(fam[4]),
+            map_rim: hex(fam[5]),
             outline: hex(Style::INK),
-            bg_a: hex(theme.bg_center),
-            bg_b: hex(theme.bg_edge),
-            map_fx: with_a(hex(theme.block_streak), theme.streaks),
-            bg_shaft: with_a(hex(theme.shaft), theme.shaft_strength),
-            style: [theme.shadow_strength, 7.0, 1.0, casters as f32],
-            info: [size.x, size.y, n as f32, 0.0],
+            bg_a: hex(fam[1]),
+            bg_b: hex(fam[0]),
+            // Classic: streak colour + amount. Shapes: the dark block shade.
+            map_fx: with_a(hex(fam[3]), theme.streaks),
+            // Classic: light shaft colour + strength. Shapes: the light shade.
+            bg_shaft: with_a(hex(fam[2]), theme.shaft_strength),
+            style: [theme.shadow_strength, 7.0, 1.0 - theme.shapes, casters as f32],
+            info: [size.x, size.y, n as f32, theme.shapes],
             rects,
         }
     }
@@ -901,6 +992,7 @@ impl Renderer {
     /// pass), so the picture freezes while the sim keeps ticking untouched.
     fn render_frozen(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
         self.extras.upload(queue);
+        self.avatar.upload(queue);
         let nt = self.text.len().min(self.text_cap);
         if nt > 0 {
             queue.write_buffer(&self.text_buf, 0, bytemuck::cast_slice(&self.text.instances()[..nt]));
@@ -930,14 +1022,16 @@ impl Renderer {
         rp.draw(0..3, 0..1);
         if np > 0 {
             rp.set_pipeline(&self.p_player_ldr);
-            rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
+            rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * PLAYER_STRIDE));
             rp.draw(0..6, 0..np as u32);
+            self.avatar.draw_world(&mut rp);
         }
         self.extras.draw_ui(&mut rp);
+        self.avatar.draw_ui(&mut rp);
         if nt > 0 {
             rp.set_pipeline(&self.p_text);
             rp.set_bind_group(1, &self.font_group, &[]);
-            rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * 32));
+            rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * GLYPH_STRIDE));
             rp.draw(0..6, 0..nt as u32);
         }
         drop(rp);
@@ -972,7 +1066,7 @@ impl Renderer {
         let dens = Self::density(world.projectiles.len());
         self.vfx.set_density(dens);
         let bloom_k = self.vfx.params.bloom_mult * self.vfx.budget.bloom_factor();
-        let ca = p.chromatic_aberration + self.vfx.juice.pulse() * 0.006;
+        let ca = p.chromatic_aberration + self.vfx.juice.pulse() * 0.005;
         let globals = Globals {
             view,
             screen: [w, h, 1.0 / w, 1.0 / h],
@@ -1005,26 +1099,45 @@ impl Renderer {
         // Players.
         let mut players = [PlayerInst::zeroed(); MAX_PLAYERS];
         let mut np = 0;
+        self.avatar.clear_world();
         for pl in world.players.iter().take(MAX_PLAYERS) {
             if !pl.alive {
                 continue;
             }
             let a = &vis.players[pl.index as usize % MAX_PLAYERS];
             let pos = pl.prev.lerp(pl.pos, alpha);
-            let sc = a.scale();
+            let sc = a.scale() * pl.size;
             let col = hex(Style::owner(pl.index as usize));
             let block_cd = (pl.block_cooldown / pl.tuning.block_cooldown.max(0.01)).clamp(0.0, 1.0);
+            // Cloaked: a negative `c.w` is the visibility (a faint shimmer that fades back
+            // in over the last 0.3 s); the shader drops the hit flash meanwhile.
+            let flash = if pl.cloak > 0.0 { -(0.1 + 0.9 * (1.0 - pl.cloak / 0.3).clamp(0.0, 1.0)) } else { a.hit_flash * self.flash_scale };
+            // A creator look replaces the stock face (the shader skips its eyes and mouth).
+            let custom = self.avatar.has_look(pl.index as usize);
+            if custom {
+                let vis = if flash < 0.0 { -flash } else { 1.0 };
+                let pose = crate::avatar::Pose::new(pos, sc, pl.aim, a, vis, col);
+                self.avatar.push_player(pl.index as usize, &pose, a.lean, a.blink.max(0.0), 0.0);
+            }
             players[np] = PlayerInst {
                 a: [pos.x, pos.y, sc.x, sc.y],
                 b: [pl.aim.x, pl.aim.y, a.lean, a.recoil],
-                c: [col[0], col[1], col[2], a.hit_flash * self.flash_scale],
+                c: [col[0], col[1], col[2], flash],
                 d: [(pl.hp / pl.max_hp).clamp(0.0, 1.0), a.shield, a.blink, block_cd],
+                e: [
+                    a.spawn_scale(),
+                    a.spawn_glow() * self.flash_scale,
+                    a.hp_lag,
+                    if custom { self.avatar.bar_height(pl.index as usize, sc.y) } else { 0.0 },
+                ],
+                f: a.feet(),
+                g: [a.hand.x, a.hand.y, 0.0, 0.0],
             };
             np += 1;
         }
         if np > 0 {
             queue.write_buffer(&self.player_buf, 0, bytemuck::cast_slice(&players[..np]));
-            upload += np as u64 * 64;
+            upload += np as u64 * PLAYER_STRIDE;
         }
 
         // Flashes.
@@ -1046,12 +1159,13 @@ impl Renderer {
         let nt = self.text.len().min(self.text_cap);
         if nt > 0 {
             queue.write_buffer(&self.text_buf, 0, bytemuck::cast_slice(&self.text.instances()[..nt]));
-            upload += nt as u64 * 32;
+            upload += nt as u64 * GLYPH_STRIDE;
         }
 
         let mut draws = 0u32;
         self.extras.build_world(world, alpha);
         self.extras.upload(queue);
+        self.avatar.upload(queue);
         // ---- VFX compute (spawn/update/compact), decal stamps, light + shockwave lists.
         // Particles fade/shrink/desaturate with the bullet density *and* with how many
         // particles are alive (CPU estimate; the GPU never reports back).
@@ -1119,7 +1233,7 @@ impl Renderer {
             draws += self.extras.draw_world(&mut rp);
             if np > 0 {
                 rp.set_pipeline(&self.p_player);
-                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
+                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * PLAYER_STRIDE));
                 rp.draw(0..6, 0..np as u32);
                 draws += 1;
             }
@@ -1193,15 +1307,17 @@ impl Renderer {
             draws += 1;
             if np > 0 {
                 rp.set_pipeline(&self.p_player_ldr);
-                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * 64));
+                rp.set_vertex_buffer(0, self.player_buf.slice(..np as u64 * PLAYER_STRIDE));
                 rp.draw(0..6, 0..np as u32);
                 draws += 1;
+                draws += self.avatar.draw_world(&mut rp);
             }
             draws += self.extras.draw_ui(&mut rp);
+            draws += self.avatar.draw_ui(&mut rp);
             if nt > 0 {
                 rp.set_pipeline(&self.p_text);
                 rp.set_bind_group(1, &self.font_group, &[]);
-                rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * 32));
+                rp.set_vertex_buffer(0, self.text_buf.slice(..nt as u64 * GLYPH_STRIDE));
                 rp.draw(0..6, 0..nt as u32);
                 draws += 1;
             }

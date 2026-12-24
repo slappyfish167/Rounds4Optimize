@@ -38,3 +38,7 @@ name = "profile_variants"
 
 [[example]]
 name = "cg"
+
+[[example]]
+name = "storm_spike"
+required-features = ["profile"]

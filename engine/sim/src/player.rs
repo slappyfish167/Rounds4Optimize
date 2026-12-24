@@ -99,13 +99,48 @@ pub struct Gun {
     pub spread: f32,
     /// Random angular jitter per bullet (radians).
     pub jitter: f32,
+    /// Full auto: holding fire keeps shooting. Off by default (semi-auto: one shot
+    /// per press); the `FullAuto` card stat turns it on.
+    pub auto: bool,
 }
 
 impl Default for Gun {
     fn default() -> Self {
-        Self { archetype: 0, fire_interval: 0.28, ammo_max: 3, reload_time: 1.6, bullets_per_shot: 1, spread: 0.0, jitter: 0.01 }
+        Self {
+            archetype: 0,
+            fire_interval: 0.5,
+            ammo_max: 3,
+            reload_time: 1.6,
+            bullets_per_shot: 1,
+            spread: 0.0,
+            jitter: 0.01,
+            auto: false,
+        }
     }
 }
+
+impl Gun {
+    /// Backward speed the shooter gets per shot. Slow guns kick hardest; rapid fire
+    /// adds up to about the same push per second without launching the shooter.
+    pub fn recoil_speed(&self) -> f32 {
+        (BASE_RECOIL * self.fire_interval / 0.5).clamp(0.2, MAX_BASE_RECOIL)
+    }
+}
+
+/// Recoil of the starting gun (m/s) and the most any gun has without recoil cards.
+pub const BASE_RECOIL: f32 = 3.5;
+const MAX_BASE_RECOIL: f32 = 6.0;
+
+/// Slowing down from faster than you can run (knockback, recoil, wall jumps, dashes),
+/// or letting go of the stick in the air: momentum carries instead of stopping dead.
+const GROUND_SLIDE: f32 = 50.0;
+const AIR_DRAG: f32 = 24.0;
+/// Holding jump near the top of the arc floats: gravity factor below this rise/fall speed.
+const APEX_SPEED: f32 = 2.5;
+const APEX_GRAVITY: f32 = 0.75;
+
+/// How long a semi-auto press waits for the gun to come off cooldown (s).
+pub const FIRE_BUFFER: f32 = 0.15;
 
 pub const PLAYER_HALF: Vec2 = Vec2::new(0.45, 0.45);
 pub const PLAYER_HIT_RADIUS: f32 = crate::projectile::HIT_RADIUS;
@@ -117,6 +152,8 @@ pub const PARRY_CD_WHIFF: f32 = 4.5;
 /// A full shield meter sustains a held block for this long.
 pub const SHIELD_SECONDS: f32 = 1.6;
 pub const SHIELD_REGEN: f32 = 0.6;
+/// Cloaked players are visible to anyone this close (m).
+pub const CLOAK_REVEAL: f32 = 3.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Player {
@@ -148,6 +185,9 @@ pub struct Player {
     pub block_cooldown: f32,
     // --- weapon ---
     pub fire_cooldown: f32,
+    /// Semi-auto press buffer: a press that lands while the gun is still cooling
+    /// down fires as soon as it can, within [`FIRE_BUFFER`] seconds.
+    pub fire_buffer: f32,
     pub ammo: u16,
     pub reload_timer: f32,
     /// Next-shot empowerment (Kinetic Battery).
@@ -198,6 +238,16 @@ pub struct Player {
     pub last_hit_by: u8,
     /// Seconds until a ghost ping is available (eliminated, 3+ players).
     pub ghost_cooldown: f32,
+    /// Body scale from cards (hitbox and look; the movement box never changes).
+    pub size: f32,
+    /// Invisible while > 0 (seconds). Firing ends it.
+    pub cloak: f32,
+    /// Delayed damage still to be taken, and who dealt it (kill credit).
+    pub pending_dmg: f32,
+    pub pending_by: u8,
+    /// Revives per life from cards, and how many are left this life.
+    pub revives: u8,
+    pub revives_left: u8,
     pub tuning: MoveTuning,
     pub gun: Gun,
 }
@@ -255,6 +305,7 @@ impl Player {
             shield: 1.0,
             block_cooldown: 0.0,
             fire_cooldown: 0.0,
+            fire_buffer: 0.0,
             ammo: gun.ammo_max,
             reload_timer: 0.0,
             charge_damage: 1.0,
@@ -287,6 +338,12 @@ impl Player {
             aoe_immune: 0.0,
             last_hit_by: u8::MAX,
             ghost_cooldown: 0.0,
+            size: 1.0,
+            cloak: 0.0,
+            pending_dmg: 0.0,
+            pending_by: u8::MAX,
+            revives: 0,
+            revives_left: 0,
             tuning: MoveTuning::default(),
             gun,
         }
@@ -305,6 +362,7 @@ impl Player {
         self.shield = 1.0;
         self.block_cooldown = 0.0;
         self.fire_cooldown = 0.0;
+        self.fire_buffer = 0.0;
         self.ammo = self.gun.ammo_max;
         self.reload_timer = 0.0;
         self.charge_damage = 1.0;
@@ -328,6 +386,10 @@ impl Player {
         self.freeze_timer = 0.0;
         self.aoe_immune = 0.0;
         self.last_hit_by = u8::MAX;
+        self.cloak = 0.0;
+        self.pending_dmg = 0.0;
+        self.pending_by = u8::MAX;
+        self.revives_left = self.revives;
         self.jump_buffer = 0.0;
         self.coyote = 0.0;
     }
@@ -336,6 +398,19 @@ impl Player {
     #[inline]
     pub fn blocking(&self) -> bool {
         self.parry_timer > 0.0 || self.guarding
+    }
+
+    /// Body hit radius (bullets, blasts, lasers), scaled by [`Player::size`].
+    #[inline]
+    pub fn hit_radius(&self) -> f32 {
+        PLAYER_HIT_RADIUS * self.size
+    }
+
+    /// Cloaked: can an opponent `dist2` (squared metres) away see this player?
+    /// Within [`CLOAK_REVEAL`] they always can.
+    #[inline]
+    pub fn visible_at(&self, dist2: f32) -> bool {
+        self.cloak <= 0.0 || dist2 < CLOAK_REVEAL * CLOAK_REVEAL
     }
 
     #[inline]
@@ -376,6 +451,9 @@ impl Player {
         self.aoe_immune = (self.aoe_immune - dt).max(0.0);
         self.intangible = (self.intangible - dt).max(0.0);
         self.ghost_cooldown = (self.ghost_cooldown - dt).max(0.0);
+        if self.cloak > 0.0 {
+            self.cloak = (self.cloak - dt).max(0.0);
+        }
         if self.anchor_timer > 0.0 {
             self.anchor_timer -= dt;
             if self.anchor_timer <= 0.0 {
@@ -453,8 +531,17 @@ impl Player {
         }
 
         // Fire request (world spawns the bullets).
-        if input.held(button::FIRE) && self.fire_cooldown <= 0.0 && self.ammo > 0 && self.reload_timer <= 0.0 {
+        // Semi-auto (default) fires once per press; a press during the cooldown is
+        // buffered briefly. Full auto fires while the button is held.
+        if pressed & button::FIRE != 0 {
+            self.fire_buffer = FIRE_BUFFER;
+        } else {
+            self.fire_buffer = (self.fire_buffer - dt).max(0.0);
+        }
+        let want_fire = if self.gun.auto { input.held(button::FIRE) } else { self.fire_buffer > 0.0 };
+        if want_fire && self.fire_cooldown <= 0.0 && self.ammo > 0 && self.reload_timer <= 0.0 {
             out.fire = true;
+            self.fire_buffer = 0.0;
             self.fire_cooldown = self.gun.fire_interval;
             self.ammo -= 1;
             if self.ammo == 0 {
@@ -483,11 +570,19 @@ impl Player {
         if self.haste > 0.0 {
             target *= 1.0 + self.haste;
         }
-        let accel = if self.grounded { t.ground_accel } else { t.air_accel };
+        // `carried`: moving with (or without) the stick, faster than it asks for.
+        let carried = self.vel.x.abs() > target.abs() && self.vel.x * target >= 0.0;
+        let accel = match (self.grounded, carried) {
+            (true, true) if self.vel.x.abs() > t.run_speed => t.ground_accel.min(GROUND_SLIDE),
+            (true, _) => t.ground_accel,
+            (false, true) => t.air_accel.min(AIR_DRAG),
+            (false, false) => t.air_accel,
+        };
         self.vel.x = approach(self.vel.x, target, accel * dt);
 
         // Gravity + wall slide.
-        self.vel.y -= gravity * dt;
+        let floating = !self.grounded && input.held(button::JUMP) && self.vel.y.abs() < APEX_SPEED;
+        self.vel.y -= gravity * dt * if floating { APEX_GRAVITY } else { 1.0 };
         if self.wall != 0 && !self.grounded && mx == self.wall as f32 && self.vel.y < -t.wall_slide {
             self.vel.y = -t.wall_slide;
         }
@@ -664,6 +759,36 @@ mod tests {
         }
         let h = peak - y0;
         assert!(h > 2.5 && h < 3.6, "jump height {h}");
+    }
+
+    #[test]
+    fn knockback_carries_in_the_air_and_slides_on_the_ground() {
+        let map = Map::foundry();
+        // Launched sideways in mid-air with no input: still moving after a quarter second.
+        let mut p = Player::new(0, Vec2::new(10.0, 16.0));
+        p.vel = Vec2::new(12.0, 8.0);
+        run(&mut p, &map, PlayerInput::default(), 30);
+        assert!(p.vel.x > 4.0, "momentum should carry: {:?}", p.vel);
+        // Steering against it still brakes at full air control.
+        let mut q = Player::new(0, Vec2::new(10.0, 16.0));
+        q.vel = Vec2::new(12.0, 8.0);
+        run(&mut q, &map, PlayerInput { move_x: -1, ..Default::default() }, 30);
+        assert!(q.vel.x < 0.0, "the stick wins over knockback: {:?}", q.vel);
+        // Letting go of the stick at running speed on the ground stops quickly.
+        let mut g = Player::new(0, Vec2::new(14.0, 1.45));
+        run(&mut g, &map, PlayerInput::default(), 10);
+        g.vel.x = g.tuning.run_speed;
+        run(&mut g, &map, PlayerInput::default(), 15);
+        assert_eq!(g.vel.x, 0.0);
+    }
+
+    #[test]
+    fn slow_guns_kick_harder_than_fast_ones() {
+        let slow = Gun::default();
+        let fast = Gun { fire_interval: 0.05, ..slow };
+        assert_eq!(slow.recoil_speed(), BASE_RECOIL);
+        assert!(fast.recoil_speed() < 1.0);
+        assert!(Gun { fire_interval: 5.0, ..slow }.recoil_speed() <= MAX_BASE_RECOIL);
     }
 
     #[test]

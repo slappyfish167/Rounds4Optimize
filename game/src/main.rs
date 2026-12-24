@@ -3,10 +3,12 @@
 //! Usage:
 //!   stackshot                       play (keyboard + mouse vs bot)
 //!   stackshot --bots [--players N]  watch N bots (2..16, default 2)
+//!   stackshot --bot-skill easy|normal|hard|expert   bot difficulty (also LOCAL MATCH > BOT SKILL; saved)
 //!   stackshot --stress 50000        stress scene (chaos projectiles, invulnerable players)
 //!   stackshot --novsync             uncapped frame rate
-//!   stackshot --theme ice           map skin: slate-pink (default), ice, sand   [T cycles]
+//!   stackshot --theme ice           map skin: shapes (default), slate-pink, ice, sand   [T cycles]
 //!   stackshot --shot out.png [--ticks 600] [--size 1920x1080] [--shot-frames 24]   headless screenshot
+//!   stackshot --shot 'f{n}.png' --shot-frames 180   save every live frame (60 fps), for clips
 //!   stackshot --quality low|medium|high|insane      VFX quality preset (F4 cycles at runtime)
 //!   stackshot --particles 1000000                   particle soak test (keeps ~N particles alive)
 //!   stackshot --vfx-off lights,decals,distortion,particles,shake   disable effect categories (A/B costs)
@@ -24,25 +26,55 @@
 //!   stackshot --adapter low-power|high-performance|NAME   pick the GPU (NAME = part of the adapter name, e.g. radeon)
 //!
 //!   stackshot --play / --menu                       skip the menu (match vs bot) / force the menu
+//!   stackshot --sandbox                             sandbox: give yourself any card (C / Select), invincibility, target dummy
 //!   stackshot --mute                                no audio; --audio-dump out.wav mixes a headless run to a WAV
-//!   stackshot --shot m.png --screen main            headless: render a menu screen (main, local, online, settings, ...)
+//!   stackshot --shot m.png --screen main            headless: render a menu screen (main, local, online, settings, creator, ...)
+//!   stackshot --shot g.png --card-gallery 0          headless: page 0 of a grid of every loaded card (faces + animated art)
+//!   stackshot --shot h.png --card-hand 12[:taken]    headless: a pick-screen hand from card 12 (middle highlighted, or being taken)
+//!   stackshot --shot m.png --looks                  headless: players wear built-in character looks
+//!   stackshot --touch / --render-scale 0.6          headless: draw the touch controls / render at a fraction of the window size
+//!   stackshot --trace-input / --offscreen           log touches and their inputs / draw into a texture (browser test rigs)
+//!   Browser build (tools/web): the same options come from the page URL, e.g. ?play&players=4&quality=low.
 //!
 //! Without match options the game opens on the main menu. Controls: A/D move, W/Space jump, mouse aim, LMB fire,
 //! RMB/S tap = parry / hold = block, Shift/E ability, Esc pause; gamepads: see input.rs. F3 overlay, T theme,
 //! F4 quality preset, F5 reduced shake/flash mode, F6-F9 toggle decals/lights/distortion/particles.
 
+/// `println!` / `eprintln!` that also work in the browser (they go to the developer console there).
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! log {
+    ($($t:tt)*) => { println!($($t)*) };
+}
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! warn {
+    ($($t:tt)*) => { eprintln!($($t)*) };
+}
+#[cfg(target_arch = "wasm32")]
+macro_rules! log {
+    ($($t:tt)*) => { $crate::web::log(&format!($($t)*)) };
+}
+#[cfg(target_arch = "wasm32")]
+macro_rules! warn {
+    ($($t:tt)*) => { $crate::web::warn(&format!($($t)*)) };
+}
+
 mod app;
+mod creator;
 mod editor;
 mod frontend;
 mod hud;
 mod input;
+mod looks;
 mod mods;
 mod netplay;
 mod platform_glue;
 mod settings;
 mod sound;
+mod touch;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
-use std::time::Instant;
+use web_time::Instant;
 
 use ss_render::capture::Capture;
 use ss_render::color::{Style, Theme};
@@ -56,6 +88,8 @@ use winit::event_loop::EventLoop;
 #[derive(Clone, Debug)]
 pub(crate) struct Args {
     bots: bool,
+    /// `--bot-skill`: bot difficulty 0..=3 (overrides the saved setting).
+    bot_skill: Option<u8>,
     stress: Option<usize>,
     vsync: bool,
     shot: Option<String>,
@@ -105,8 +139,16 @@ pub(crate) struct Args {
     /// Skip the menu (match vs bot) / force the menu.
     play: bool,
     menu: bool,
+    /// Start in a sandbox match.
+    sandbox: bool,
     /// Headless: draw this front-end screen over the frame.
     screen: Option<String>,
+    /// Headless: draw page N of a grid of every loaded card instead of the HUD.
+    card_gallery: Option<usize>,
+    /// Headless: a pick-screen hand starting at this card (`N` or `N:taken`).
+    card_hand: Option<(usize, bool)>,
+    /// Headless: every player wears a built-in character look.
+    looks: bool,
     quality_set: bool,
     theme_set: bool,
     vsync_set: bool,
@@ -116,11 +158,32 @@ pub(crate) struct Args {
     hud_scale: u8,
     /// Match rules from `--mode` and friends (the host's rules in netplay).
     ruleset: ss_sim::Ruleset,
+    /// Render at this fraction of the window's resolution (browser builds pick one for phones).
+    render_scale: Option<f32>,
+    /// Headless: draw the touchscreen controls over the frame.
+    touch: bool,
+    /// Log touches and the inputs they produce (also `STACKSHOT_TRACE_INPUT`).
+    trace_input: bool,
+    /// Draw into an offscreen texture instead of the window (test rigs that can't present).
+    offscreen: bool,
+}
+
+/// Command-line options; in the browser they come from the page URL (`?play&players=4`).
+fn raw_args() -> Vec<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::args()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::args().skip(1).collect()
+    }
 }
 
 fn parse_args() -> Args {
     let mut a = Args {
         bots: false,
+        bot_skill: None,
         stress: None,
         vsync: true,
         shot: None,
@@ -158,8 +221,12 @@ fn parse_args() -> Args {
         mute: false,
         audio_dump: None,
         play: false,
+        sandbox: false,
         menu: false,
         screen: None,
+        card_gallery: None,
+        card_hand: None,
+        looks: false,
         quality_set: false,
         theme_set: false,
         vsync_set: false,
@@ -167,18 +234,37 @@ fn parse_args() -> Args {
         tags: false,
         hud_scale: 0,
         ruleset: ss_sim::Ruleset::default(),
+        render_scale: None,
+        touch: false,
+        trace_input: false,
+        offscreen: false,
     };
-    let mut it = std::env::args().skip(1).peekable();
+    let mut it = raw_args().into_iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--bots" => a.bots = true,
+            "--bot-skill" => {
+                a.bot_skill = it.next().and_then(|v| match v.to_ascii_lowercase().as_str() {
+                    "easy" | "0" => Some(0),
+                    "normal" | "1" => Some(1),
+                    "hard" | "2" => Some(2),
+                    "expert" | "3" => Some(3),
+                    _ => None,
+                })
+            }
             "--novsync" => {
                 a.vsync = false;
                 a.vsync_set = true;
             }
             "--play" => a.play = true,
+            "--sandbox" => a.sandbox = true,
             "--menu" => a.menu = true,
             "--screen" => a.screen = it.next(),
+            "--looks" => a.looks = true,
+            "--touch" => a.touch = true,
+            "--trace-input" => a.trace_input = true,
+            "--offscreen" => a.offscreen = true,
+            "--render-scale" => a.render_scale = it.next().and_then(|v| v.parse().ok()),
             "--colorblind" => a.colorblind = true,
             "--tags" => a.tags = true,
             "--hud-scale" => a.hud_scale = it.next().and_then(|v| v.parse().ok()).unwrap_or(1u8).min(2),
@@ -191,7 +277,7 @@ fn parse_args() -> Args {
                         a.theme = t;
                         a.theme_set = true;
                     }
-                    None => eprintln!("unknown theme {name:?}; try slate-pink, ice or sand"),
+                    None => eprintln!("unknown theme {name:?}; try shapes, slate-pink, ice or sand"),
                 }
             }
             "--ticks" => a.ticks = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
@@ -204,6 +290,13 @@ fn parse_args() -> Args {
                 None => eprintln!("--quality expects low|medium|high|insane"),
             },
             "--until" => a.until = it.next(),
+            "--card-gallery" => a.card_gallery = it.next().and_then(|v| v.parse().ok()),
+            "--card-hand" => {
+                a.card_hand = it.next().and_then(|v| {
+                    let (n, taken) = v.split_once(':').map_or((v.as_str(), false), |(n, t)| (n, t == "taken"));
+                    n.parse().ok().map(|n| (n, taken))
+                })
+            }
             "--mods" => a.mods.extend(it.next().map(std::path::PathBuf::from)),
             "--no-mods" => a.no_mods = true,
             "--map" => a.map = it.next(),
@@ -301,7 +394,7 @@ fn parse_args() -> Args {
             "--ff" => a.ruleset.friendly_fire_bullets = true,
             "--respawn" => a.ruleset.respawn_secs = it.next().and_then(|v| v.parse().ok()).unwrap_or(5),
             "-h" | "--help" => {
-                println!("{}", include_str!("main.rs").lines().take(32).collect::<Vec<_>>().join("\n"));
+                println!("{}", include_str!("main.rs").lines().take(39).collect::<Vec<_>>().join("\n"));
                 std::process::exit(0);
             }
             other => eprintln!("unknown argument: {other}"),
@@ -318,7 +411,7 @@ fn parse_args() -> Args {
         a.law = None;
         a.cards = [Vec::new(), Vec::new()];
         if !a.seed_set && matches!(a.net, Some(netplay::NetMode::Host { .. })) {
-            a.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64);
+            a.seed = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64);
         }
     }
     a
@@ -352,6 +445,9 @@ fn merge_settings(a: &mut Args, s: &mut settings::Settings) {
     }
     if a.hud_scale > 0 {
         s.hud_scale = a.hud_scale;
+    }
+    if let Some(b) = a.bot_skill {
+        s.bot_skill = b;
     }
     Style::set_colorblind(s.colorblind);
 }
@@ -470,6 +566,7 @@ pub(crate) fn make_world_filtered(
         ruleset: *ruleset,
         card_filter: card_filter.clone(),
         mod_mode: mods.set.mode_for(ruleset.mod_mode).map(|m| m.def.clone()),
+        map_pool: if ruleset.map_rotation { mods.map_pool(players as usize) } else { Vec::new() },
         ..Default::default()
     });
     mods.attach(&mut w);
@@ -601,9 +698,11 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     // `--screen NAME`: draw a front-end screen over the frame (the match behind is the demo, or paused for `pause`).
     let set = settings::Settings { colorblind: args.colorblind, player_tags: args.tags, hud_scale: args.hud_scale, ..Default::default() };
     let mut front = frontend::Front::new(&set).with_rules(args.ruleset);
-    front.set_card_catalog(&mods.set.cards);
+    front.set_card_catalog(&mods.set.cards, &mods.packs());
     let screen = args.screen.as_deref().map(|n| match n {
         "rules" => frontend::Screen::Rules,
+        "rules-advanced" | "advanced" => frontend::Screen::Advanced,
+        "packs" | "card-packs" => frontend::Screen::Packs,
         "rules-mode" => frontend::Screen::RulesPage(frontend::RulesPage::Mode),
         "rules-match" => frontend::Screen::RulesPage(frontend::RulesPage::Match),
         "rules-teams" => frontend::Screen::RulesPage(frontend::RulesPage::Teams),
@@ -623,17 +722,32 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         "controls" => frontend::Screen::Controls,
         "mods" => frontend::Screen::Mods,
         "pause" => frontend::Screen::Pause,
+        "sandbox" => frontend::Screen::Sandbox,
         _ => frontend::Screen::Main,
     });
-    if let Some(s) = screen {
+    let mut creator = (args.screen.as_deref() == Some("creator")).then(|| {
+        let mut c = creator::Creator::new(looks::Wardrobe::default());
+        c.load_template(3);
+        c.select(Some(2));
+        c
+    });
+    if let Some(s) = screen
+        && creator.is_none()
+    {
         front.open(s);
+    }
+    if args.looks || creator.is_some() {
+        for (i, look) in renderer.avatar.looks.iter_mut().enumerate().take(ss_sim::MAX_PLAYERS) {
+            *look = Some(looks::bot_look(args.seed, i));
+        }
     }
     let fake_pads: [(usize, String); 0] = [];
     let maps = mods.map_names();
     let mut lobby_lines = vec!["HOSTING FOR 2 PLAYERS ON PORT 7777".to_string(), "1 / 2 JOINED".into()];
     lobby_lines.extend(frontend::rules_summary(&args.ruleset));
     let demo = screen.is_some_and(|s| s != frontend::Screen::Pause);
-    let hud_opts = hud::HudOpts { scale: set.hud_mult(), tags: args.tags, hidden: demo, mod_problems: mods.problems.len() };
+    let hud_opts =
+        hud::HudOpts { scale: set.hud_mult(), tags: args.tags, hidden: demo, mod_problems: mods.problems.len(), touch: args.touch };
     let net_lines: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let capture = Capture::new(&gpu, w, h, format);
     let mut perf = hud::PerfStats::default();
@@ -671,14 +785,18 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         }
         *sim_s += ts.elapsed().as_secs_f64();
         if audio.offline_rate().is_some() {
-            cues.observe(world, &mut audio);
+            cues.observe(world, &mut audio, false);
             audio.update(ss_core::time::DT);
             audio.render_offline(&mut tick_buf);
             pcm.extend_from_slice(&tick_buf);
         }
         visuals.update(ss_core::time::DT, world);
+        for &(pos, owner) in &visuals.spawned {
+            renderer.vfx.on_spawn(pos, owner);
+        }
     };
 
+    let seen_map = std::cell::Cell::new(ss_sim::world::NO_MAP);
     let mut frame = |renderer: &mut Renderer,
                      world: &World,
                      visuals: &Visuals,
@@ -686,23 +804,42 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
                      alpha: f32,
                      copy: bool|
      -> Result<f32, Box<dyn std::error::Error>> {
+        if world.map_index != seen_map.replace(world.map_index) {
+            renderer.set_map(&gpu.device, &gpu.queue, world);
+        }
         renderer.refresh_palette(&gpu.queue, world);
         let mut all = mod_lines.clone();
         all.extend(net_lines.borrow().iter().cloned());
-        hud::build(
-            renderer,
-            world,
-            perf,
-            &mut menu,
-            1.0 / 60.0,
-            alpha,
-            args.stress.is_some() || args.net.is_some(),
-            &adapter,
-            &all,
-            &mut line,
-            hud_opts,
-        );
+        if let Some(page) = args.card_gallery {
+            hud::card_gallery(renderer, world, page);
+        } else if let Some((first, taken)) = args.card_hand {
+            hud::card_hand(renderer, world, first, taken);
+        } else {
+            hud::build(
+                renderer,
+                world,
+                perf,
+                &mut menu,
+                1.0 / 60.0,
+                alpha,
+                args.stress.is_some() || args.net.is_some(),
+                &adapter,
+                &all,
+                &mut line,
+                hud_opts,
+            );
+        }
         if front.active() {
+            // `--screen sandbox`: player 0's cards (`--cards0`) as the sandbox target.
+            let sb_view = frontend::SandboxView {
+                target: 0,
+                players: world.players.len(),
+                me: 0,
+                opponent_bot: false,
+                invincible: true,
+                drafts: false,
+                held: world.players[0].cards.iter().filter_map(|&c| world.cards.get(c).map(|c| c.id.clone())).collect(),
+            };
             let ctx = frontend::Ctx {
                 pads: &fake_pads,
                 maps: &maps,
@@ -713,10 +850,36 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
                 lobby_lines: &lobby_lines,
                 themes: &Theme::NAMES,
                 gamepad_note: None,
+                held_cards: &[],
+                steam_lobby: false,
+                sandbox: (screen == Some(frontend::Screen::Sandbox)).then_some(&sb_view),
+                touch: args.touch,
             };
             let mut set = set.clone();
             front.update(&[], "", None, &mut set, &ctx, 1.0 / 60.0);
             front.draw(renderer, &set, &ctx, !demo, &mut line);
+        }
+        if let Some(c) = creator.as_mut() {
+            let (w, h) = renderer.size();
+            let f = creator::Frame {
+                pointer: creator::Pointer { pos: glam::Vec2::new(w as f32 * 0.42, h as f32 * 0.3), ..Default::default() },
+                actions: &[],
+                typed: "",
+                dt: 1.0 / 60.0,
+                text_mult: set.hud_mult(),
+            };
+            c.frame(renderer, &f);
+        }
+        if args.touch && !front.active() {
+            // A sample of the touchscreen controls: a thumb on each stick.
+            let lay = touch::Layout::new((w, h));
+            let mut t = touch::Touch::default();
+            let u = lay.h;
+            t.start(1, glam::Vec2::new(0.3 * u, 0.75 * u), &lay);
+            t.moved(1, glam::Vec2::new(0.3 * u + 0.1 * u, 0.75 * u - 0.03 * u));
+            t.start(2, glam::Vec2::new(lay.w - 0.3 * u, 0.75 * u), &lay);
+            t.moved(2, glam::Vec2::new(lay.w - 0.3 * u - 0.08 * u, 0.75 * u - 0.08 * u));
+            t.draw(renderer, &lay);
         }
         let tr = Instant::now();
         let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -757,6 +920,15 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     // Live frames at 60 fps (2 ticks each); with `--shot-frames 0` just two final frames.
     let frames = args.shot_frames.max(2);
     let mut gpu_ms = 0.0;
+    let save = |path: &str| -> Result<(), Box<dyn std::error::Error>> {
+        let px = capture.read_rgba(&gpu);
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&px)?;
+        Ok(())
+    };
+    let sequence = path.contains("{n}");
     for f in 0..frames {
         if args.shot_frames > 0 {
             for _ in 0..2 {
@@ -766,7 +938,10 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
             renderer.vfx.update(1.0 / 60.0, 0.0);
         }
         perf.sim_ms = (sim_s * 1e3 / ticks_done.max(1) as f64) as f32;
-        gpu_ms = frame(&mut renderer, &world, &visuals, &mut perf, 1.0, f + 1 == frames)?;
+        gpu_ms = frame(&mut renderer, &world, &visuals, &mut perf, 1.0, sequence || f + 1 == frames)?;
+        if sequence {
+            save(&path.replace("{n}", &format!("{f:04}")))?;
+        }
     }
     if let Some(path) = &args.audio_dump {
         ss_audio::write_wav(std::path::Path::new(path), 48_000, &pcm)?;
@@ -775,12 +950,9 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         println!("wrote {path}: {:.1} s, peak {peak:.3}, rms {rms:.4}", pcm.len() as f32 / 96_000.0);
         println!("{}", audio.line());
     }
-    let px = capture.read_rgba(&gpu);
-    let file = std::fs::File::create(path)?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?.write_image_data(&px)?;
+    if !sequence {
+        save(path)?;
+    }
     let v = &renderer.vfx;
     println!(
         "wrote {path}: {w}x{h}, adapter {adapter}, {} ticks in {:.2}s (sim {:.3} ms/tick avg), {} projectiles, last frame (submit+wait) {:.1} ms, {} draws",
@@ -804,7 +976,7 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
 }
 
 pub(crate) fn random_seed() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64)
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0x5eed, |d| d.as_nanos() as u64)
 }
 
 /// `--workshop-upload DIR`: validate the mod, then create / update its Workshop item.
@@ -863,7 +1035,35 @@ fn workshop_upload(platform: &mut dyn ss_platform::Platform, dir: &std::path::Pa
     }
 }
 
+/// The window's event loop. On Linux under Steam the window is X11 (XWayland on a
+/// Wayland desktop): the Steam overlay (Shift+Tab: invites, "Join Game", chat) only
+/// draws over X11 windows, so a native Wayland window would silently lose it.
+/// `STACKSHOT_WAYLAND=1` keeps native Wayland; without a `DISPLAY` there is no choice.
+fn event_loop(steam: bool) -> EventLoop<app::UserEvent> {
+    #[cfg(target_os = "linux")]
+    if force_x11(steam, std::env::var_os("DISPLAY").is_some(), std::env::var_os("STACKSHOT_WAYLAND").is_some()) {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        match EventLoop::<app::UserEvent>::with_user_event().with_x11().build() {
+            Ok(el) => {
+                println!("window: X11 (for the Steam overlay)");
+                return el;
+            }
+            Err(e) => eprintln!("window: X11 unavailable ({e}); the Steam overlay may not show"),
+        }
+    }
+    let _ = steam;
+    EventLoop::<app::UserEvent>::with_user_event().build().expect("event loop")
+}
+
+/// Use X11 instead of native Wayland: running with Steam, an X server (or XWayland) is there, not overridden.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn force_x11(steam: bool, display: bool, wayland_override: bool) -> bool {
+    steam && display && !wayland_override
+}
+
 fn main() {
+    #[cfg(target_arch = "wasm32")]
+    web::init();
     let args = parse_args();
     if let Some(path) = args.shot.clone() {
         if let Err(e) = headless_shot(&args, &path) {
@@ -882,12 +1082,30 @@ fn main() {
     if let Some(dir) = args.workshop_upload.clone() {
         std::process::exit(workshop_upload(&mut *platform, &dir, &args.change_note));
     }
+    let first_run = !settings::has_saved(settings::Settings::FILE);
     let mut settings = settings::Settings::load();
+    if first_run && app::is_touch_device() {
+        // A phone: bigger text and a lighter VFX preset until the player chooses.
+        settings.hud_scale = 1;
+        settings.quality = "medium".into();
+    }
     let mut args = args;
     merge_settings(&mut args, &mut settings);
     ss_core::profile::start();
-    let event_loop = EventLoop::new().expect("event loop");
+    let event_loop = event_loop(platform.online_services());
     // `--host` / `--join` run the lobby inside the window (the menu's lobby screen), like the menu does.
-    let mut app = app::App { args, game: None, net_boot: None, platform: Some(platform), settings };
+    let app = app::App::new(args, platform, settings, event_loop.create_proxy());
+    run(event_loop, app);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run(event_loop: EventLoop<app::UserEvent>, mut app: app::App) {
     event_loop.run_app(&mut app).expect("run app");
+}
+
+/// The browser drives the loop: `spawn_app` returns at once and the page keeps the game alive.
+#[cfg(target_arch = "wasm32")]
+fn run(event_loop: EventLoop<app::UserEvent>, app: app::App) {
+    use winit::platform::web::EventLoopExtWebSys;
+    event_loop.spawn_app(app);
 }

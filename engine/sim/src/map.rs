@@ -6,6 +6,7 @@
 //! a small projectile only ever checks the single cell containing its centre.
 
 use glam::Vec2;
+use ss_core::time::TICK_HZ;
 
 use crate::MAX_PLAYERS;
 use crate::player::PLAYER_HALF;
@@ -57,6 +58,10 @@ pub struct Map {
     /// Objective spots (King of the Hill zones, mod-mode spots), most central first.
     /// Derived from the platforms unless the map declares its own ([`Map::with_zones`]).
     pub zones: Vec<Vec2>,
+    /// Physics boxes placed at every round start (see [`Map::with_features`]).
+    pub boxes: Vec<MapBox>,
+    /// Sawblade hazards (see [`Saw`]).
+    pub saws: Vec<Saw>,
     grid_w: u32,
     grid_h: u32,
     cell_start: Vec<u32>,
@@ -136,7 +141,20 @@ impl Map {
             spawns.push(spread_spawn(spawns[i % given], i / given, free));
         }
         let zones = derive_zones(size, &rects);
-        Ok(Self { name, size, rects, spawns, declared_spawns: given, zones, grid_w, grid_h, cell_start: counts, cell_items: items })
+        Ok(Self {
+            name,
+            size,
+            rects,
+            spawns,
+            declared_spawns: given,
+            zones,
+            boxes: Vec::new(),
+            saws: Vec::new(),
+            grid_w,
+            grid_h,
+            cell_start: counts,
+            cell_items: items,
+        })
     }
 
     /// Replace the derived objective spots with declared ones (at most [`MAX_ZONES`],
@@ -155,6 +173,56 @@ impl Map {
             }
         }
         self.zones = zones;
+        Ok(self)
+    }
+
+    /// Add interactive features: physics boxes (respawned at every round start) and
+    /// sawblades. Boxes must sit inside the map, clear of solids, spawns and each
+    /// other; saws must stay inside the map along their whole track.
+    pub fn with_features(mut self, boxes: Vec<MapBox>, saws: Vec<Saw>) -> Result<Self, MapError> {
+        if boxes.len() > MAX_MAP_BOXES {
+            return Err(MapError(format!("map declares {} boxes, at most {MAX_MAP_BOXES}", boxes.len())));
+        }
+        if saws.len() > MAX_SAWS {
+            return Err(MapError(format!("map declares {} saws, at most {MAX_SAWS}", saws.len())));
+        }
+        for (i, b) in boxes.iter().enumerate() {
+            let s = b.size;
+            if !(BOX_MIN..=BOX_MAX).contains(&s.x) || !(BOX_MIN..=BOX_MAX).contains(&s.y) {
+                return Err(MapError(format!("box {i} size {s:?} out of range ({BOX_MIN}..{BOX_MAX} m)")));
+            }
+            let r = b.rect();
+            let inside = r.min.x > 0.0 && r.min.y > 0.0 && r.max.x < self.size.x && r.max.y < self.size.y;
+            // Touching (a box resting on a platform or on another box) is fine.
+            let (c, h) = (r.center(), s * 0.5 - Vec2::splat(BOX_TOUCH));
+            if !inside || self.aabb_hits(c, h) {
+                return Err(MapError(format!("box {i} at {:?} is outside the map or inside a solid", b.pos)));
+            }
+            if self.spawns[..self.declared_spawns].iter().any(|sp| r.overlaps_aabb(*sp, PLAYER_HALF)) {
+                return Err(MapError(format!("box {i} at {:?} overlaps a spawn", b.pos)));
+            }
+            if boxes[..i].iter().any(|o| o.rect().overlaps_aabb(c, h)) {
+                return Err(MapError(format!("box {i} at {:?} overlaps another box", b.pos)));
+            }
+        }
+        for (i, sw) in saws.iter().enumerate() {
+            if !(SAW_MIN_RADIUS..=SAW_MAX_RADIUS).contains(&sw.radius) {
+                return Err(MapError(format!("saw {i} radius {} out of range ({SAW_MIN_RADIUS}..{SAW_MAX_RADIUS} m)", sw.radius)));
+            }
+            if !(0.0..1.0).contains(&sw.phase) {
+                return Err(MapError(format!("saw {i} phase {} must be in 0..1", sw.phase)));
+            }
+            if sw.period_ticks != 0 && sw.period_ticks < SAW_MIN_PERIOD {
+                return Err(MapError(format!("saw {i} period too short (at least {} s)", SAW_MIN_PERIOD as f32 / TICK_HZ as f32)));
+            }
+            for p in [sw.a, sw.b] {
+                if p.x < 0.0 || p.y < 0.0 || p.x > self.size.x || p.y > self.size.y {
+                    return Err(MapError(format!("saw {i} track point {p:?} is outside the map")));
+                }
+            }
+        }
+        self.boxes = boxes;
+        self.saws = saws;
         Ok(self)
     }
 
@@ -267,6 +335,193 @@ impl Map {
     }
 }
 
+/// Most physics boxes a map may declare (the rest of `MAX_PROPS` is for Volatile Map).
+pub const MAX_MAP_BOXES: usize = 16;
+/// Most sawblades a map may declare.
+pub const MAX_SAWS: usize = 8;
+pub const BOX_MIN: f32 = 0.5;
+pub const BOX_MAX: f32 = 4.0;
+pub const SAW_MIN_RADIUS: f32 = 0.3;
+pub const SAW_MAX_RADIUS: f32 = 3.0;
+/// Overlap allowed between a declared box and what it rests on (rounding).
+pub const BOX_TOUCH: f32 = 0.02;
+/// Shortest saw round trip, in ticks (1 s).
+pub const SAW_MIN_PERIOD: u32 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxKind {
+    /// Light wooden crate: pushable, knocked around by shots, breaks.
+    Crate,
+    /// Heavy steel block: pushable but slow, barely moved by shots, never breaks.
+    Steel,
+    /// Explosive barrel: light, explodes when broken.
+    Barrel,
+}
+
+/// A physics box as the map declares it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MapBox {
+    pub kind: BoxKind,
+    /// Bottom-left corner at round start.
+    pub pos: Vec2,
+    pub size: Vec2,
+}
+
+impl MapBox {
+    pub fn rect(&self) -> Rect {
+        Rect { min: self.pos, max: self.pos + self.size }
+    }
+}
+
+/// A sawblade: a spinning disc that hurts players and shreds boxes. It glides
+/// back and forth between `a` and `b` (eased at the ends) once every
+/// `period_ticks`, or sits still at `a` when the period is 0 or `a == b`.
+/// Its position is a pure function of the round tick, so it needs no state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Saw {
+    pub a: Vec2,
+    pub b: Vec2,
+    pub radius: f32,
+    pub period_ticks: u32,
+    /// Start offset along the cycle, 0..1.
+    pub phase: f32,
+}
+
+impl Saw {
+    /// Centre at `t` ticks into the round (fractional for rendering).
+    /// Basic IEEE operations only, so the sim gets the same result everywhere.
+    pub fn pos(&self, t: f32) -> Vec2 {
+        if self.period_ticks == 0 || self.a == self.b {
+            return self.a;
+        }
+        let period = self.period_ticks as f32;
+        let u = (t.max(0.0) + self.phase * period) % period / period;
+        let tri = 1.0 - (2.0 * u - 1.0).abs();
+        let s = tri * tri * (3.0 - 2.0 * tri);
+        self.a + (self.b - self.a) * s
+    }
+}
+
+/// Map file format (built-in maps in `assets/maps/` and mods' `maps/*.ron`).
+#[derive(serde::Deserialize, Debug)]
+struct MapFile {
+    name: String,
+    size: (f32, f32),
+    rects: Vec<(f32, f32, f32, f32)>,
+    spawns: Vec<(f32, f32)>,
+    /// Optional objective spots (King of the Hill zones, mod modes); derived when absent.
+    #[serde(default)]
+    zones: Vec<(f32, f32)>,
+    /// Wooden crates, bottom-left corner + size: `(x, y, w, h)`.
+    #[serde(default)]
+    crates: Vec<(f32, f32, f32, f32)>,
+    /// Steel blocks, `(x, y, w, h)`.
+    #[serde(default)]
+    steel: Vec<(f32, f32, f32, f32)>,
+    /// Explosive barrels, bottom-centre: `(x, y)` (0.7 x 0.9 m).
+    #[serde(default)]
+    barrels: Vec<(f32, f32)>,
+    #[serde(default)]
+    saws: Vec<SawFile>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct SawFile {
+    /// Start of the track (or the fixed spot).
+    at: (f32, f32),
+    /// Other end of the track; absent = the saw stays put.
+    #[serde(default)]
+    to: Option<(f32, f32)>,
+    #[serde(default = "default_saw_radius")]
+    radius: f32,
+    /// Seconds for a full round trip.
+    #[serde(default = "default_saw_secs")]
+    secs: f32,
+    /// Start offset along the round trip, 0..1.
+    #[serde(default)]
+    phase: f32,
+}
+
+fn default_saw_radius() -> f32 {
+    0.9
+}
+fn default_saw_secs() -> f32 {
+    4.0
+}
+
+/// Most rects a map file may declare.
+pub const MAX_FILE_RECTS: usize = 256;
+
+/// Parse a map file (RON). Used for the built-in maps and for mod maps.
+pub fn parse_map(src: &str) -> Result<Map, String> {
+    let opts = ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
+    let f: MapFile = opts.from_str(src).map_err(|e| format!("map RON: {e}"))?;
+    if f.rects.len() > MAX_FILE_RECTS {
+        return Err(format!("too many rects (max {MAX_FILE_RECTS})"));
+    }
+    let rects = f.rects.iter().map(|&(a, b, c, d)| Rect::new(a.min(c), b.min(d), a.max(c), b.max(d))).collect();
+    let spawns = f.spawns.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let zones = f.zones.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    let block = |kind| move |&(x, y, w, h): &(f32, f32, f32, f32)| MapBox { kind, pos: Vec2::new(x, y), size: Vec2::new(w, h) };
+    let mut boxes: Vec<MapBox> = f.crates.iter().map(block(BoxKind::Crate)).collect();
+    boxes.extend(f.steel.iter().map(block(BoxKind::Steel)));
+    boxes.extend(f.barrels.iter().map(|&(x, y)| MapBox { kind: BoxKind::Barrel, pos: Vec2::new(x - 0.35, y), size: Vec2::new(0.7, 0.9) }));
+    let mut saws = Vec::with_capacity(f.saws.len());
+    for (i, s) in f.saws.iter().enumerate() {
+        if !(s.secs == 0.0 || (1.0..=60.0).contains(&s.secs)) {
+            return Err(format!("saw {i}: secs must be 0 (still) or 1..60"));
+        }
+        let a = Vec2::new(s.at.0, s.at.1);
+        saws.push(Saw {
+            a,
+            b: s.to.map_or(a, |(x, y)| Vec2::new(x, y)),
+            radius: s.radius,
+            period_ticks: (s.secs * TICK_HZ as f32).round() as u32,
+            phase: s.phase,
+        });
+    }
+    Map::new(f.name, Vec2::new(f.size.0, f.size.1), rects, spawns)
+        .and_then(|m| m.with_zones(zones))
+        .and_then(|m| m.with_features(boxes, saws))
+        .map_err(|e| e.0)
+}
+
+/// The built-in map files (besides Foundry, which is defined in code).
+pub const BUILTIN_MAP_FILES: &[&str] = &[
+    include_str!("../../../assets/maps/sawmill.ron"),
+    include_str!("../../../assets/maps/crate_yard.ron"),
+    include_str!("../../../assets/maps/grinder.ron"),
+    include_str!("../../../assets/maps/pendulum.ron"),
+    include_str!("../../../assets/maps/stacks.ron"),
+    include_str!("../../../assets/maps/piston_hall.ron"),
+    include_str!("../../../assets/maps/steel_garden.ron"),
+    include_str!("../../../assets/maps/powder_keg.ron"),
+    include_str!("../../../assets/maps/twin_blades.ron"),
+    include_str!("../../../assets/maps/staircase.ron"),
+    include_str!("../../../assets/maps/pillars.ron"),
+    include_str!("../../../assets/maps/the_pit.ron"),
+    include_str!("../../../assets/maps/overpass.ron"),
+    include_str!("../../../assets/maps/ziggurat.ron"),
+    include_str!("../../../assets/maps/shaft.ron"),
+    include_str!("../../../assets/maps/longhall.ron"),
+    include_str!("../../../assets/maps/box_fort.ron"),
+    include_str!("../../../assets/maps/buzzsaw_run.ron"),
+    include_str!("../../../assets/maps/crossfire.ron"),
+    include_str!("../../../assets/maps/scaffold.ron"),
+    include_str!("../../../assets/maps/avalanche.ron"),
+    include_str!("../../../assets/maps/hourglass.ron"),
+    include_str!("../../../assets/maps/sawtooth.ron"),
+    include_str!("../../../assets/maps/junkyard.ron"),
+];
+
+/// Every built-in map: Foundry first, then the map files in order.
+pub fn builtin_maps() -> Vec<Map> {
+    let mut v = vec![Map::foundry()];
+    v.extend(BUILTIN_MAP_FILES.iter().map(|src| parse_map(src).unwrap_or_else(|e| panic!("built-in map is invalid: {e}"))));
+    v
+}
+
 /// Most objective spots a map has.
 pub const MAX_ZONES: usize = 8;
 
@@ -347,6 +602,73 @@ pub fn push_circle_out(rect: &Rect, p: &mut Vec2, r: f32) -> Option<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_maps_are_valid() {
+        let mut bad = Vec::new();
+        for src in BUILTIN_MAP_FILES {
+            if let Err(e) = parse_map(src) {
+                bad.push(format!("{}: {e}", src.lines().nth(2).unwrap_or("?").trim()));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "invalid built-in maps:
+{}",
+            bad.join(
+                "
+"
+            )
+        );
+        let maps = builtin_maps();
+        assert!(maps.len() > 20);
+        for (i, m) in maps.iter().enumerate() {
+            assert!(maps[..i].iter().all(|o| o.name != m.name), "duplicate map name {}", m.name);
+            // Small enough for the renderer's shadow casters / VFX collision lists.
+            assert!(m.rects.len() <= 48, "{} has {} rects", m.name, m.rects.len());
+            // Every map in the list has at least 4 real spawns, well apart.
+            assert!(m.declared_spawns >= 4, "{} declares {} spawns", m.name, m.declared_spawns);
+            for (k, a) in m.spawns[..m.declared_spawns].iter().enumerate() {
+                for b in &m.spawns[k + 1..m.declared_spawns] {
+                    assert!(a.distance(*b) > 2.0, "{}: spawns {a:?} and {b:?} too close", m.name);
+                }
+                // Not standing in a blade's path at round start.
+                for s in &m.saws {
+                    assert!(s.pos(0.0).distance(*a) > s.radius + 2.0, "{}: spawn {a:?} next to a saw", m.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saw_moves_back_and_forth() {
+        let s = Saw { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0), radius: 1.0, period_ticks: 240, phase: 0.0 };
+        assert_eq!(s.pos(0.0), s.a);
+        assert_eq!(s.pos(120.0), s.b);
+        assert_eq!(s.pos(240.0), s.a);
+        assert!((s.pos(60.0).x - 5.0).abs() < 1e-4);
+        let still = Saw { period_ticks: 0, ..s };
+        assert_eq!(still.pos(77.0), s.a);
+        let late = Saw { phase: 0.5, ..s };
+        assert_eq!(late.pos(0.0), s.b);
+    }
+
+    #[test]
+    fn map_file_features_parse() {
+        let src = r#"(name: "T", size: (30.0, 18.0), rects: [(0.0, 0.0, 30.0, 1.0)], spawns: [(5.0, 2.0), (25.0, 2.0)],
+            crates: [(10.0, 1.0, 1.0, 1.0)], steel: [(12.0, 1.0, 1.5, 1.5)], barrels: [(15.0, 1.0)],
+            saws: [(at: (20.0, 4.0), to: (20.0, 8.0), radius: 1.0, secs: 2.0, phase: 0.25), (at: (8.0, 10.0))])"#;
+        let m = parse_map(src).unwrap();
+        assert_eq!(m.boxes.len(), 3);
+        assert_eq!(m.boxes[2].kind, BoxKind::Barrel);
+        assert_eq!(m.saws.len(), 2);
+        assert_eq!(m.saws[0].period_ticks, 240);
+        assert_eq!(m.saws[1].b, m.saws[1].a);
+        // A box inside the floor, or on a spawn, is refused.
+        assert!(parse_map(&src.replace("crates: [(10.0, 1.0,", "crates: [(10.0, 0.5,")).is_err());
+        assert!(parse_map(&src.replace("crates: [(10.0, 1.0,", "crates: [(4.8, 1.5,")).is_err());
+        assert!(parse_map(&src.replace("radius: 1.0, secs: 2.0", "radius: 9.0, secs: 2.0")).is_err());
+    }
 
     #[test]
     fn rejects_thin_rects() {

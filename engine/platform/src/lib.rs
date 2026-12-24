@@ -96,6 +96,11 @@ pub trait Platform {
     fn clear_presence(&mut self);
     /// Open the invite-friends overlay for the current lobby.
     fn invite_overlay(&mut self);
+    /// Whether the Steam overlay (Shift+Tab) hooked our window. Steam only knows
+    /// after a few presented frames, so ask some seconds after start. None = no overlay here.
+    fn overlay_enabled(&self) -> Option<bool> {
+        None
+    }
 
     // --- Workshop
     /// Install folders of subscribed, installed Workshop items (each may hold mods).

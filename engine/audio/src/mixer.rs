@@ -8,6 +8,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::ambient::SawHum;
+use crate::music::{Mood, Music};
 use crate::synth::{Bank, SR, SoundId};
 
 /// Audible voices. A stolen voice fades out over a few ms in one of the
@@ -59,6 +61,12 @@ pub enum Bus {
     Ui,
 }
 
+/// Bus volume slots in [`Command::Volumes`].
+pub const VOL_MASTER: usize = 0;
+pub const VOL_SFX: usize = 1;
+pub const VOL_UI: usize = 2;
+pub const VOL_MUSIC: usize = 3;
+
 /// One voice request.
 #[derive(Clone, Copy, Debug)]
 pub struct Play {
@@ -78,9 +86,21 @@ pub struct Play {
 #[derive(Clone, Copy, Debug)]
 pub enum Command {
     Play(Play),
-    /// Master, SFX, UI (linear 0..1).
-    Volumes([f32; 3]),
+    /// Master, SFX, UI, music (linear 0..1; see `VOL_*`).
+    Volumes([f32; 4]),
+    /// Fades out every sound effect and the saw hum (music keeps playing).
     StopAll,
+    /// Change the music; it fades out and back in on the new mood.
+    Music(Mood),
+    /// Fight intensity 0..1 (layers fade in as it rises).
+    MusicIntensity(f32),
+    /// Pick this match's tune.
+    MusicSeed(u32),
+    /// Sawblade ambience: gain 0..1, pan -1..1.
+    Hum {
+        gain: f32,
+        pan: f32,
+    },
 }
 
 /// Counters shared with the game thread (relaxed atomics; for the overlay and tests).
@@ -137,8 +157,10 @@ pub struct Mixer {
     out_rate: f32,
     voices: [Voice; SLOTS],
     cat_count: [u8; Category::COUNT],
-    vol_target: [f32; 3],
-    vol: [f32; 3],
+    vol_target: [f32; 4],
+    vol: [f32; 4],
+    music: Music,
+    hum: SawHum,
     duck: f32,
     duck_release: f32,
     limiter: f32,
@@ -154,8 +176,10 @@ impl Mixer {
             out_rate: r,
             voices: [Voice::OFF; SLOTS],
             cat_count: [0; Category::COUNT],
-            vol_target: [1.0; 3],
-            vol: [1.0; 3],
+            vol_target: [1.0; 4],
+            vol: [1.0; 4],
+            music: Music::new(out_rate),
+            hum: SawHum::new(out_rate),
             duck: 0.0,
             duck_release: (-1.0 / (0.22 * r)).exp(),
             limiter: 1.0,
@@ -190,7 +214,12 @@ impl Mixer {
                     v.fade = 0.999; // fade out, no click
                 }
                 self.cat_count = [0; Category::COUNT];
+                self.hum.stop();
             }
+            Command::Music(m) => self.music.set_mood(m),
+            Command::MusicIntensity(i) => self.music.set_intensity(i),
+            Command::MusicSeed(s) => self.music.set_seed(s),
+            Command::Hum { gain, pan } => self.hum.set(gain, pan),
         }
     }
 
@@ -289,10 +318,10 @@ impl Mixer {
         let frames = out.len() / ch;
         out.fill(0.0);
         // Bus volumes ramp once per block (blocks are a few ms: no zipper noise).
-        for k in 0..3 {
+        for k in 0..4 {
             self.vol[k] += (self.vol_target[k] - self.vol[k]) * 0.5;
         }
-        let bus_gain = [self.vol[0] * self.vol[1], self.vol[0] * self.vol[2]];
+        let bus_gain = [self.vol[VOL_MASTER] * self.vol[VOL_SFX], self.vol[VOL_MASTER] * self.vol[VOL_UI]];
         let fade_step = 1.0 / FADE_SAMPLES;
         let bank = &self.bank;
         // Per-frame sidechain duck value for this block (computed once; cheap and smooth enough).
@@ -328,6 +357,21 @@ impl Mixer {
                     out[f] += s * (v.gl + v.gr) * std::f32::consts::FRAC_1_SQRT_2;
                 }
                 v.pos += v.step;
+            }
+        }
+        // Music and ambience: streamed synths, not voices (never stolen, never capped).
+        // Music sits under the duck like the SFX bus, so kills punch through it.
+        let music_gain = self.vol[VOL_MASTER] * self.vol[VOL_MUSIC] * duck_gain;
+        let hum_gain = bus_gain[Bus::Sfx as usize] * duck_gain;
+        for f in 0..frames {
+            let (ml, mr) = self.music.next_frame();
+            let (hl, hr) = self.hum.next_frame();
+            let (l, r) = (ml * music_gain + hl * hum_gain, mr * music_gain + hr * hum_gain);
+            if ch >= 2 {
+                out[f * ch] += l;
+                out[f * ch + 1] += r;
+            } else {
+                out[f] += (l + r) * std::f32::consts::FRAC_1_SQRT_2;
             }
         }
         // Duck release and the peak limiter (instant attack, ~150 ms release), then a hard clamp.
@@ -452,6 +496,33 @@ mod tests {
                 assert!(buf.chunks(ch).all(|f| f[2..].iter().all(|s| *s == 0.0)));
             }
         }
+    }
+
+    #[test]
+    fn music_and_hum_follow_their_volumes() {
+        let mut m = mixer();
+        m.handle(Command::Music(Mood::Fight));
+        m.handle(Command::MusicIntensity(1.0));
+        m.handle(Command::Hum { gain: 1.0, pan: 0.0 });
+        let mut buf = vec![0.0; 2 * 4800];
+        let mut loud = 0.0f32;
+        for _ in 0..20 {
+            m.render(&mut buf, 2);
+            loud = buf.iter().fold(loud, |p, s| p.max(s.abs()));
+        }
+        assert!(loud > 0.02, "music + hum audible ({loud})");
+        m.handle(Command::Volumes([1.0, 0.0, 1.0, 0.0]));
+        for _ in 0..10 {
+            m.render(&mut buf, 2);
+        }
+        assert!(buf.iter().all(|s| s.abs() < 1e-3), "muted music and SFX bus are silent");
+        m.handle(Command::Volumes([1.0, 1.0, 1.0, 1.0]));
+        m.handle(Command::StopAll);
+        m.handle(Command::Music(Mood::Off));
+        for _ in 0..40 {
+            m.render(&mut buf, 2);
+        }
+        assert!(buf.iter().all(|s| s.abs() < 1e-3), "music off and hum stopped");
     }
 
     #[test]

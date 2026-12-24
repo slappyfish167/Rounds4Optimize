@@ -20,10 +20,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use glam::Vec2;
 use serde::Deserialize;
 use ss_sim::cards::{Card, CardPool, parse_cards};
-use ss_sim::map::{Map, Rect};
+use ss_sim::map::Map;
 use ss_sim::ruleset::{Mode, RuleOverrides, Ruleset, mod_mode_key};
 use ss_sim::world::{MODE_VARS, ModModeDef};
 
@@ -218,27 +217,9 @@ pub fn parse_mode(src: &str, mod_id: &str, has_script: bool) -> Result<ModMode, 
     Ok(ModMode { def, rules })
 }
 
-/// Map file format.
-#[derive(Deserialize, Debug)]
-struct MapFile {
-    name: String,
-    size: (f32, f32),
-    rects: Vec<(f32, f32, f32, f32)>,
-    spawns: Vec<(f32, f32)>,
-    /// Optional objective spots (King of the Hill zones, mod modes); derived when absent.
-    #[serde(default)]
-    zones: Vec<(f32, f32)>,
-}
-
+/// Map file format: see [`ss_sim::map::parse_map`] (shared with the built-in maps).
 pub fn parse_map(src: &str) -> Result<Map, String> {
-    let f: MapFile = ron::from_str(src).map_err(|e| format!("map RON: {e}"))?;
-    if f.rects.len() > 256 {
-        return Err("too many rects (max 256)".into());
-    }
-    let rects = f.rects.iter().map(|&(a, b, c, d)| Rect::new(a.min(c), b.min(d), a.max(c), b.max(d))).collect();
-    let spawns = f.spawns.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
-    let zones = f.zones.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
-    Map::new(f.name, Vec2::new(f.size.0, f.size.1), rects, spawns).and_then(|m| m.with_zones(zones)).map_err(|e| e.0)
+    ss_sim::map::parse_map(src)
 }
 
 fn valid_id(id: &str) -> bool {

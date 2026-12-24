@@ -15,7 +15,9 @@ fn press(b: u8) -> PlayerInput {
 }
 
 fn world() -> World {
-    let mut w = World::new(SimConfig::default());
+    // Every fight scores (ROUNDS-style points have their own tests in `scoring.rs`).
+    let ruleset = ss_sim::Ruleset { wins_per_point: 1, ..Default::default() };
+    let mut w = World::new(SimConfig { ruleset, ..Default::default() });
     w.players[0].pos = Vec2::new(6.0, 1.45);
     w.players[1].pos = Vec2::new(14.0, 1.45);
     w.players[0].prev = w.players[0].pos;
@@ -175,8 +177,9 @@ fn trigger_chains_stop_at_the_depth_limit() {
     let fire_down = PlayerInput { buttons: button::FIRE, aim: 49152, ..IDLE }; // straight down
     let mut capped = 0;
     let mut worst = 0;
-    for _ in 0..600 {
-        w.step(&[fire_down, IDLE]);
+    for t in 0..600 {
+        // Guns are semi-auto: tap the trigger.
+        w.step(&[if t % 2 == 0 { fire_down } else { IDLE }, IDLE]);
         w.visuals.clear();
         capped += w.stats.depth_capped;
         worst = worst.max(w.projectiles.len());
@@ -311,4 +314,48 @@ fn vote_ties_go_to_the_trailing_player() {
     let RoundPhase::Voting(vs) = w.phase else { panic!("still voting") };
     assert_eq!(vs.result, Some(1), "trailing player's choice wins the tie");
     assert_eq!(w.law, Some(Law::ALL[vs.options[1] as usize]));
+}
+
+#[test]
+fn sandbox_invincible_player_survives_lethal_hits() {
+    let volley = |w: &mut World| {
+        for _ in 0..5 {
+            shoot(w, 1, Vec2::new(8.0, 1.45), Vec2::new(-42.0, 0.0), 500.0);
+            steps(w, [IDLE, IDLE], 20);
+        }
+    };
+    // Control: the same volley kills a normal player.
+    let mut normal = world();
+    volley(&mut normal);
+    assert!(!normal.players[0].alive, "the volley is lethal");
+    let mut w = world();
+    w.invincible = 1 << 0;
+    volley(&mut w);
+    assert!(w.players[0].alive, "invincible player must not die");
+    assert_eq!(w.players[0].hp, w.players[0].max_hp);
+    assert_eq!(w.phase, RoundPhase::Fighting);
+    // The bit is per player: player 1 still takes damage.
+    shoot(&mut w, 0, Vec2::new(12.0, 1.45), Vec2::new(42.0, 0.0), 10.0);
+    steps(&mut w, [IDLE, IDLE], 20);
+    assert!(w.players[1].hp < w.players[1].max_hp);
+}
+
+#[test]
+fn sandbox_take_and_clear_cards_recompile() {
+    let mut w = world();
+    let skin = card(&w, "core:thick_skin");
+    let rubber = card(&w, "core:rubber_rounds");
+    let base = w.loadouts[0].clone();
+    w.give_card(0, skin);
+    w.give_card(0, rubber);
+    w.give_card(0, skin);
+    assert_eq!(w.players[0].cards, vec![skin, rubber, skin]);
+    assert!(w.take_card(0, skin));
+    assert_eq!(w.players[0].cards, vec![skin, rubber], "the newest copy goes first");
+    assert!(!w.take_card(0, card(&w, "core:overclock")), "not held");
+    assert!(!w.take_card(7, skin), "no such player");
+    w.clear_cards(0);
+    assert!(w.players[0].cards.is_empty());
+    assert_eq!(w.loadouts[0].damage_cap, base.damage_cap, "loadout back to base");
+    steps(&mut w, [IDLE, IDLE], 10);
 }

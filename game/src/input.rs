@@ -19,7 +19,8 @@
 //! Everything here only *produces* inputs; the sim sees `PlayerInput`s, which
 //! are recorded and sent over the network like keyboard input.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
 use glam::Vec2;
@@ -48,6 +49,9 @@ pub enum Action {
     Pause,
     /// Text fields.
     Backspace,
+    /// Select on a pad, C on the keyboard in a match: the sandbox card menu in a
+    /// sandbox match; menus treat it as Back.
+    Cards,
 }
 
 /// Keyboard + mouse held state.
@@ -111,6 +115,8 @@ pub struct Input {
     gilrs: Option<Gilrs>,
     pub pads: Vec<Pad>,
     pub keys: Keys,
+    /// On-screen twin sticks and buttons.
+    pub touch: crate::touch::Touch,
     actions: Vec<(Source, Action)>,
     /// Text typed this frame (menus with a text field).
     pub typed: String,
@@ -119,6 +125,10 @@ pub struct Input {
     /// The mouse moved this frame (menus switch to pointer hover).
     pub mouse_moved: bool,
     pub clicked: bool,
+    /// Left button held (menus: dragging in the character creator).
+    pub mouse_down: bool,
+    /// Wheel notches this frame (up = positive).
+    pub wheel: f32,
 }
 
 const STICK_DEAD: f32 = 0.35;
@@ -135,12 +145,15 @@ impl Input {
             gilrs,
             pads: Vec::new(),
             keys: Keys::default(),
+            touch: Default::default(),
             actions: Vec::with_capacity(32),
             typed: String::new(),
             rumbles: Vec::new(),
             gilrs_error: err,
             mouse_moved: false,
             clicked: false,
+            mouse_down: false,
+            wheel: 0.0,
         };
         if let Some(g) = &s.gilrs {
             let found: Vec<(GamepadId, String)> = g.gamepads().map(|(id, gp)| (id, gp.name().to_string())).collect();
@@ -186,7 +199,8 @@ impl Input {
                         Button::South => Some(Action::Confirm),
                         Button::East => Some(Action::Back),
                         Button::Start => Some(Action::Pause),
-                        Button::Select => Some(Action::Back),
+                        // Back in menus; opens the sandbox card menu in a sandbox match (B blocks there).
+                        Button::Select => Some(Action::Cards),
                         // Reset a rules row / delete a saved preset (Backspace on keyboards).
                         Button::West => Some(Action::Backspace),
                         Button::DPadUp => Some(Action::Up),
@@ -246,7 +260,7 @@ impl Input {
             KeyCode::ArrowRight | KeyCode::KeyD => Action::Right,
             KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => Action::Confirm,
             KeyCode::Escape => Action::Back,
-            KeyCode::Backspace => Action::Backspace,
+            KeyCode::Backspace | KeyCode::Delete => Action::Backspace,
             _ => return,
         };
         self.actions.push((Source::Keyboard, a));
@@ -265,6 +279,7 @@ impl Input {
         self.typed.clear();
         self.mouse_moved = false;
         self.clicked = false;
+        self.wheel = 0.0;
         self.actions.clear();
     }
 

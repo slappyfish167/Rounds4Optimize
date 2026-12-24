@@ -118,6 +118,12 @@ pub struct Theme {
     /// Light shaft brightness and how dark the block shadows are (0..1).
     pub shaft_strength: f32,
     pub shadow_strength: f32,
+    /// 1 = layered-shapes backdrop: big drifting shapes in several shades whose
+    /// colours keep shifting. 0 = the classic gradient with light shafts.
+    pub shapes: f32,
+    /// Per-map colour families, cycled by map (a new one every fight):
+    /// `[backdrop dark, mid, light, block dark, mid, light]`. Empty = the fixed colours above.
+    pub palettes: &'static [[u32; 6]],
 }
 
 impl Theme {
@@ -133,6 +139,8 @@ impl Theme {
         streaks: 0.25,
         shaft_strength: 1.0,
         shadow_strength: 0.55,
+        shapes: 0.0,
+        palettes: &[],
     };
     /// Pale ice blocks with faint blue streaks.
     pub const ICE: Theme = Theme {
@@ -146,6 +154,8 @@ impl Theme {
         streaks: 1.0,
         shaft_strength: 1.15,
         shadow_strength: 0.6,
+        shapes: 0.0,
+        palettes: &[],
     };
     /// Warm sand blocks on a deep indigo backdrop.
     pub const SAND: Theme = Theme {
@@ -159,11 +169,52 @@ impl Theme {
         streaks: 0.5,
         shaft_strength: 0.9,
         shadow_strength: 0.5,
+        shapes: 0.0,
+        palettes: &[],
     };
+    /// The default: blocks filled with layered shapes (circles, rounded squares,
+    /// triangles) that drift, turn and keep sliding between three bright shades,
+    /// over a near-black backdrop of the same shapes in a contrasting colour. Every
+    /// map gets its own pair of colour families.
+    pub const SHAPES: Theme = Theme {
+        name: "shapes",
+        bg_center: Self::SHAPE_PALETTES[0][1],
+        bg_edge: Self::SHAPE_PALETTES[0][0],
+        shaft: Self::SHAPE_PALETTES[0][2],
+        block: Self::SHAPE_PALETTES[0][4],
+        block_top: Self::SHAPE_PALETTES[0][5],
+        block_streak: Self::SHAPE_PALETTES[0][3],
+        streaks: 0.0,
+        shaft_strength: 0.0,
+        shadow_strength: 0.62,
+        shapes: 1.0,
+        palettes: &Self::SHAPE_PALETTES,
+    };
+    /// `[backdrop dark, mid, light, block dark, mid, light]`: ember, reef, blossom, ice,
+    /// gold, coral and violet. Block shades run across neighbouring hues, not just
+    /// brightness. Backdrops stay near black so blocks, players and bullets carry the
+    /// picture (tested below).
+    pub const SHAPE_PALETTES: [[u32; 6]; 7] = [
+        [0x07101E, 0x10203A, 0x24415E, 0xB23A24, 0xE8702A, 0xFFB84A],
+        [0x050A22, 0x0A1C38, 0x124458, 0x0AA5B0, 0x2FC277, 0xA8E85A],
+        [0x050E1C, 0x0A2030, 0x12404C, 0xB44E96, 0xEE7A9E, 0xFFA97C],
+        [0x050A22, 0x0A2038, 0x144A5C, 0x6FAED0, 0xBFDFEC, 0xF4FBFF],
+        [0x08160F, 0x12301F, 0x20503A, 0xB4521A, 0xE79A22, 0xFFE06A],
+        [0x0D0B26, 0x1B1850, 0x2A2670, 0xB0306A, 0xEE5F6E, 0xFFB08A],
+        [0x0B1018, 0x182433, 0x2A4259, 0x4C50D8, 0x8A6CF2, 0xE09CF6],
+    ];
 
-    pub const ALL: [Theme; 3] = [Self::SLATE_PINK, Self::ICE, Self::SAND];
-    pub const NAMES: [&'static str; 3] = [Self::SLATE_PINK.name, Self::ICE.name, Self::SAND.name];
-    pub const DEFAULT: Theme = Self::SLATE_PINK;
+    pub const ALL: [Theme; 4] = [Self::SHAPES, Self::SLATE_PINK, Self::ICE, Self::SAND];
+    pub const NAMES: [&'static str; 4] = [Self::SHAPES.name, Self::SLATE_PINK.name, Self::ICE.name, Self::SAND.name];
+    pub const DEFAULT: Theme = Self::SHAPES;
+
+    /// `[backdrop dark, mid, light, block dark, mid, light]` for the map at `map_index`.
+    pub fn colors_for(&self, map_index: u16) -> [u32; 6] {
+        if self.palettes.is_empty() {
+            return [self.bg_edge, self.bg_center, self.shaft, self.block_streak, self.block, self.block_top];
+        }
+        self.palettes[map_index as usize % self.palettes.len()]
+    }
 
     pub fn by_name(name: &str) -> Option<Theme> {
         Self::ALL.into_iter().find(|t| t.name.eq_ignore_ascii_case(name))
@@ -236,7 +287,8 @@ mod tests {
 
     #[test]
     fn sixteen_owner_colours_are_distinct_and_readable() {
-        let bg = luminance(Theme::DEFAULT.bg_center).max(luminance(Theme::ICE.bg_center)).max(luminance(Theme::SAND.bg_center));
+        // Classic themes: plain dark backdrops, so luminance contrast carries it.
+        let bg = luminance(Theme::SLATE_PINK.bg_center).max(luminance(Theme::ICE.bg_center)).max(luminance(Theme::SAND.bg_center));
         for (name, pal, min_de) in [("default", Style::OWNERS, 25.0), ("colourblind", Style::OWNERS_COLORBLIND, 20.0)] {
             for (i, &a) in pal.iter().enumerate() {
                 // WCAG contrast against the brightest backdrop centre.
@@ -252,6 +304,29 @@ mod tests {
             uniq.dedup();
             assert_eq!(uniq.len(), OWNER_COLORS, "{name} palette has duplicates");
         }
+    }
+
+    /// Players fight in front of the backdrop: every owner colour must stand apart
+    /// from all of its shades, and the blocks must stand out from it too. On a block
+    /// of a similar hue a player is carried by the ink outline, so that needs contrast.
+    #[test]
+    fn owner_colours_read_on_every_shape_palette() {
+        for pal in &Theme::SHAPE_PALETTES {
+            for &bg in &pal[..3] {
+                for &o in Style::OWNERS.iter().chain(Style::OWNERS_COLORBLIND.iter()) {
+                    let d = de(lab(o), lab(bg));
+                    assert!(d >= 25.0, "owner {o:06x} on shade {bg:06x}: dE {d:.1}");
+                }
+            }
+            for &block in &pal[4..] {
+                let ink = (luminance(block) + 0.05) / (luminance(Style::INK) + 0.05);
+                assert!(ink >= 2.5, "block shade {block:06x}: ink contrast {ink:.2}");
+                let blocks = (luminance(block) + 0.05) / (luminance(pal[1]) + 0.05);
+                assert!(blocks >= 2.5, "block {block:06x} on {:06x}: contrast {blocks:.2}", pal[1]);
+            }
+        }
+        assert_ne!(Theme::SHAPES.colors_for(0), Theme::SHAPES.colors_for(1), "each map gets its own colours");
+        assert_eq!(Theme::SLATE_PINK.colors_for(3)[1], Theme::SLATE_PINK.bg_center);
     }
 
     #[test]

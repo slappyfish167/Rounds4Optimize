@@ -42,6 +42,12 @@ pub mod ent {
     pub const ZONE: f32 = 16.0;
     /// Hot Potato bomb over its carrier: `c.y` = fuse left 0..1.
     pub const BOMB: f32 = 17.0;
+    /// Sawblade: `a.z` = radius.
+    pub const SAW: f32 = 18.0;
+    /// Steel block (map physics box).
+    pub const STEEL: f32 = 19.0;
+    /// Sawblade track: segment `a.xy -> a.zw`, half-width `d.x`.
+    pub const RAIL: f32 = 20.0;
 }
 
 pub mod uik {
@@ -50,6 +56,37 @@ pub mod uik {
     pub const BLOB: f32 = 2.0;
     pub const PANEL: f32 = 3.0;
     pub const MARKER: f32 = 4.0;
+    /// Full-screen phase wipe: `c.y` progress 0..1, `b` fill, `d` accent colour.
+    pub const WIPE: f32 = 5.0;
+    /// The picker's bendy arm ([`UiBatch::arm`](super::UiBatch::arm)).
+    pub const ARM: f32 = 6.0;
+    /// Translucent disc with a ring (touch controls): `b` fill rgba, `d` ring rgba, `a.z` radius.
+    pub const DISC: f32 = 7.0;
+}
+
+/// One card for [`UiBatch::card`].
+#[derive(Clone, Copy, Debug)]
+pub struct CardInst {
+    pub center: Vec2,
+    pub half: Vec2,
+    /// Tilt in radians, clockwise, at most half a radian either way.
+    pub angle: f32,
+    /// Art colour (linear) and opacity.
+    pub color: [f32; 4],
+    /// 0 back face .. 1 front face.
+    pub flip: f32,
+    pub hover: f32,
+    pub chosen: f32,
+    /// 0 in the shade .. 1 fully lit.
+    pub lit: f32,
+    pub icon: f32,
+    /// 0 common, 1 uncommon, 2 rare.
+    pub rarity: f32,
+    pub seed: f32,
+    /// 0 card, 1 ability, 2 ability mod, 3 arena law.
+    pub kind: f32,
+    /// Animated-art motif (`CardAnim` index).
+    pub motif: f32,
 }
 
 /// Screen-space UI instances, filled by the HUD each frame.
@@ -83,6 +120,33 @@ impl UiBatch {
 
     pub fn as_slice(&self) -> &[XInst] {
         &self.items
+    }
+
+    /// A card (see `fs_ui` for how the look is built up).
+    pub fn card(&mut self, c: &CardInst) {
+        let turn = ((c.angle.clamp(-0.5, 0.5) + 0.5) * 4096.0).round();
+        self.push(XInst {
+            a: [c.center.x, c.center.y, c.half.x, c.half.y],
+            b: c.color,
+            c: [uik::CARD, c.flip, c.hover, c.icon + 64.0 * turn],
+            d: [c.rarity + 4.0 * (c.lit.clamp(0.0, 1.0) * 63.0).round(), c.seed, c.chosen, c.kind + 4.0 * c.motif],
+        });
+    }
+
+    /// A bendy arm from `shoulder` to `hand` (pixels), bowed by `bend` pixels to
+    /// its side, `width` thick. `front` draws only the fingers, which go over
+    /// the held card; without it the arm and palm go behind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm(&mut self, shoulder: Vec2, hand: Vec2, bend: f32, width: f32, angle: f32, front: bool, color: [f32; 4]) {
+        let s = shoulder - hand;
+        let mid = s * 0.5 + s.perp().normalize_or_zero() * bend;
+        let reach = s.abs().max(mid.abs()) + Vec2::splat(width * 3.0);
+        self.push(XInst {
+            a: [hand.x, hand.y, reach.x, reach.y],
+            b: color,
+            c: [uik::ARM, s.x, -s.y, mid.x],
+            d: [-mid.y, width, angle, front as u8 as f32],
+        });
     }
 
     /// Rounded panel: `center`/`half` in pixels, linear colours.
@@ -216,10 +280,38 @@ impl Extras {
             let life = (f.timer / f.duration.max(1e-3)).clamp(0.0, 1.0);
             self.ent(XInst { a: [f.pos.x, f.pos.y, f.radius, f.radius], b: col, c: [kind, life, 0.0, 0.0], d: [0.0; 4] });
         }
+        // Sawblades: tracks first (under everything), then the blades.
+        let saw_t = world.round_ticks as f32 - 1.0 + alpha;
+        for s in &world.map.saws {
+            if s.a != s.b && s.period_ticks != 0 {
+                self.ent(XInst {
+                    a: [s.a.x, s.a.y, s.b.x, s.b.y],
+                    b: [0.3, 0.32, 0.4, 1.0],
+                    c: [ent::RAIL, 1.0, 0.0, 0.0],
+                    d: [0.07, 0.0, 0.0, 0.0],
+                });
+            }
+        }
+        for (k, s) in world.map.saws.iter().enumerate() {
+            let c = s.pos(saw_t);
+            let spin = if k % 2 == 0 { 1.0 } else { -1.0 };
+            self.ent(XInst {
+                a: [c.x, c.y, s.radius, s.radius],
+                b: [0.78, 0.8, 0.86, 1.0],
+                c: [ent::SAW, 1.0, spin, 0.0],
+                d: [0.0, k as f32 * 0.61, 0.0, 0.0],
+            });
+        }
         for p in &world.props {
             let c = p.rect.center();
             let h = (p.rect.max - p.rect.min) * 0.5;
-            let (kind, col) = if p.barrel { (ent::BARREL, [0.85, 0.12, 0.1, 1.0]) } else { (ent::CRATE, hex(0xC08A55)) };
+            let (kind, col) = if p.barrel {
+                (ent::BARREL, [0.85, 0.12, 0.1, 1.0])
+            } else if p.steel {
+                (ent::STEEL, hex(0x7C8AA0))
+            } else {
+                (ent::CRATE, hex(0xC08A55))
+            };
             let life = (p.hp / p.max_hp).clamp(0.0, 1.0);
             self.ent(XInst { a: [c.x, c.y, h.x, h.y], b: col, c: [kind, life, 0.0, 0.0], d: [0.0, c.x * 0.13, 0.0, 0.0] });
         }
@@ -253,6 +345,10 @@ impl Extras {
         let bounty = world.law == Some(ss_sim::laws::Law::BountyOnLeader);
         for p in &world.players {
             if !p.alive {
+                continue;
+            }
+            // Cloaked players show no overlays (the body itself is drawn faint).
+            if p.cloak > 0.0 {
                 continue;
             }
             let pos = p.prev.lerp(p.pos, alpha);

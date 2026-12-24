@@ -21,9 +21,9 @@ const _: () = assert!(RULESET_SLOTS >= crate::MAX_PLAYERS, "every player slot ne
 /// Most teams a match can have.
 pub const MAX_TEAMS: usize = 8;
 /// Bumped whenever the encoded layout changes.
-pub const RULESET_VERSION: u8 = 1;
+pub const RULESET_VERSION: u8 = 2;
 /// Encoded size in bytes (fixed; unused bytes are zero).
-pub const RULESET_BYTES: usize = 96;
+pub const RULESET_BYTES: usize = 99;
 /// `allowed_laws` with every law enabled.
 pub const ALL_LAWS: u8 = (1u16 << Law::ALL.len()).wrapping_sub(1) as u8;
 
@@ -305,7 +305,18 @@ impl Default for LastStandRules {
 pub struct Ruleset {
     // --- match structure
     pub mode: Mode,
+    /// Round points needed to win the match (the FIRST TO row).
     pub rounds_to_win: u8,
+    /// Fights a player (or team) must win to earn one round point, ROUNDS style:
+    /// 2 = win two fights for a point. Cards are drafted after each point, not each
+    /// fight. 1 = every fight is a point. Classic and Teams only (other modes and
+    /// mod modes score every fight).
+    pub wins_per_point: u8,
+    /// A new map every fight, drawn from the match's map pool (`SimConfig::map_pool`).
+    pub map_rotation: bool,
+    /// After a match is won, everyone may agree to keep playing this many more round
+    /// points (0 = no continue vote).
+    pub overtime_rounds: u8,
     /// 0 = no round timer.
     pub round_time_secs: u16,
     pub timeout_rule: TimeoutRule,
@@ -382,6 +393,9 @@ impl Default for Ruleset {
         Self {
             mode: Mode::Classic,
             rounds_to_win: 5,
+            wins_per_point: 2,
+            map_rotation: true,
+            overtime_rounds: 3,
             round_time_secs: 0,
             timeout_rule: TimeoutRule::MostHp,
             ending_ticks: 240,
@@ -460,7 +474,7 @@ overrides!(LastStandOverrides for LastStandRules {
 overrides!(
     /// Rule overrides of a mod mode (every [`Ruleset`] field except `mode` and `mod_mode`).
     RuleOverrides for Ruleset {
-        rounds_to_win: u8, round_time_secs: u16, timeout_rule: TimeoutRule, ending_ticks: u16, team_count: u8,
+        rounds_to_win: u8, wins_per_point: u8, map_rotation: bool, overtime_rounds: u8, round_time_secs: u16, timeout_rule: TimeoutRule, ending_ticks: u16, team_count: u8,
         team_assign: TeamAssign, slot_teams: [u8; RULESET_SLOTS], friendly_fire_bullets: bool, friendly_fire_explosions: bool,
         respawn_secs: u8, max_hp_pct: u16, damage_pct: u16, move_speed_pct: u16, bullet_speed_pct: u16, gravity_pct: u16,
         reload_pct: u16, cooldown_pct: u16, starting_cards: u8, starting_ability: StartAbility, draft_style: DraftStyle,
@@ -494,6 +508,8 @@ impl std::error::Error for RulesetError {}
 /// Inclusive ranges enforced by [`Ruleset::validate`] (also used by the menus).
 pub mod limits {
     pub const ROUNDS: (u8, u8) = (1, 20);
+    pub const WINS_PER_POINT: (u8, u8) = (1, 5);
+    pub const OVERTIME: (u8, u8) = (0, 10);
     /// 0 is also allowed (no timer).
     pub const ROUND_TIME: (u16, u16) = (15, 600);
     pub const ENDING_TICKS: (u16, u16) = (60, 960);
@@ -564,6 +580,8 @@ impl Ruleset {
             self.mode = Mode::Classic;
         }
         c8(&mut self.rounds_to_win, ROUNDS);
+        c8(&mut self.wins_per_point, WINS_PER_POINT);
+        c8(&mut self.overtime_rounds, OVERTIME);
         if self.round_time_secs != 0 {
             c16(&mut self.round_time_secs, ROUND_TIME);
         }
@@ -716,11 +734,14 @@ impl Ruleset {
         for b in [l.boss_free_cards, l.boss_rotation, l.boss_win, l.challengers_respawn_secs] {
             w.u8(b);
         }
-        // The last 3 bytes (zero when no mod mode, so older layouts encode identically).
+        w.u8(self.wins_per_point);
+        w.u8(self.map_rotation as u8);
+        w.u8(self.overtime_rounds);
+        // The last 3 bytes (zero when no mod mode).
         for b in &self.mod_mode.to_le_bytes()[..3] {
             w.u8(*b);
         }
-        debug_assert!(w.n <= RULESET_BYTES);
+        debug_assert!(w.n == RULESET_BYTES);
         w.b
     }
 
@@ -803,6 +824,9 @@ impl Ruleset {
         l.boss_rotation = r.u8();
         l.boss_win = r.u8();
         l.challengers_respawn_secs = r.u8();
+        o.wins_per_point = r.u8();
+        o.map_rotation = r.u8() != 0;
+        o.overtime_rounds = r.u8();
         o.mod_mode = u32::from_le_bytes([r.u8(), r.u8(), r.u8(), 0]);
         o.validate();
         Ok(o)

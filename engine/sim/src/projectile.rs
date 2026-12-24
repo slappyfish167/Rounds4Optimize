@@ -70,13 +70,45 @@ pub struct ProjectileArchetype {
     pub glow: f32,
     /// Mod bullet-shader style (`name_hash("modid:style")`, 0 = built-in look).
     pub style: u32,
+    /// Targets a bullet passes through before it stops.
+    pub pierce: u8,
+    /// Fraction of base size and damage gained per second of flight (0 = none).
+    pub growth: f32,
+}
+
+/// Largest size/damage factor [`ProjectileArchetype::growth`] can reach.
+pub const GROWTH_MAX: f32 = 3.0;
+
+impl ProjectileArchetype {
+    /// Size/damage factor of a growing bullet with `life` seconds left (1 when not growing).
+    #[inline]
+    pub fn growth_factor(&self, life: f32) -> f32 {
+        if self.growth <= 0.0 { 1.0 } else { (1.0 + self.growth * (self.lifetime - life).max(0.0)).min(GROWTH_MAX) }
+    }
+}
+
+/// Column `pierce`: low byte = pierces left, high byte = 1 + the target last pierced
+/// (0 = none), so a bullet doesn't hit the body it is still passing through again.
+pub mod pierce {
+    #[inline]
+    pub const fn left(v: u16) -> u8 {
+        v as u8
+    }
+    #[inline]
+    pub const fn last(v: u16) -> u8 {
+        (v >> 8) as u8
+    }
+    #[inline]
+    pub const fn pack(left: u8, last: u8) -> u16 {
+        left as u16 | (last as u16) << 8
+    }
 }
 
 impl ProjectileArchetype {
     pub fn basic() -> Self {
         Self {
             name: "basic",
-            speed: 42.0,
+            speed: 24.0,
             radius: 0.14,
             damage: 34.0,
             gravity: 0.35,
@@ -86,10 +118,12 @@ impl ProjectileArchetype {
             lifetime: 3.0,
             restitution: 0.9,
             bounce_speed: 1.0,
-            knockback: 7.0,
+            knockback: 10.0,
             trail: 0.06,
             glow: 1.0,
             style: 0,
+            pierce: 0,
+            growth: 0.0,
         }
     }
 
@@ -111,6 +145,8 @@ impl ProjectileArchetype {
             trail: 0.05,
             glow: 0.8,
             style: 0,
+            pierce: 0,
+            growth: 0.0,
         }
     }
 
@@ -132,6 +168,8 @@ impl ProjectileArchetype {
             trail: 0.04,
             glow: 0.9,
             style: 0,
+            pierce: 0,
+            growth: 0.0,
         }
     }
 }
@@ -165,6 +203,8 @@ pub struct Target {
     /// False for dead or intangible (dashing) targets.
     pub alive: bool,
     pub radius: f32,
+    /// Invisible (cloaked): still hittable, but homing bullets don't steer at it.
+    pub hidden: bool,
 }
 
 /// Effect fields that act on bullets inside them (owner's own bullets are unaffected).
@@ -207,6 +247,8 @@ const _: () = assert!(MAX_TARGETS < 255, "target index + 1 must fit the hit flag
 /// non-player owner (hazards, the stress emitter beyond the roster), which treats
 /// every target as an enemy.
 pub const MAX_OWNERS: usize = crate::MAX_PLAYERS + 1;
+/// Fields the per-owner field lists can index (`World` caps fields at `MAX_FIELDS`).
+const MAX_FIELD_REFS: usize = crate::entities::MAX_FIELDS;
 /// Owner slot of a bullet owner id.
 #[inline]
 pub const fn owner_slot(owner: u8) -> usize {
@@ -247,6 +289,8 @@ pub struct ProjectilePool {
     pub bounces: Vec<u16>,
     pub merged: Vec<u16>,
     pub flags: Vec<u16>,
+    /// See [`pierce`].
+    pub pierce: Vec<u16>,
     // cold
     pub meta: Vec<u32>,
     pub id: Vec<u32>,
@@ -268,6 +312,7 @@ macro_rules! for_each_column {
         $self.bounces.$m($($arg),*);
         $self.merged.$m($($arg),*);
         $self.flags.$m($($arg),*);
+        $self.pierce.$m($($arg),*);
         $self.meta.$m($($arg),*);
         $self.id.$m($($arg),*);
     }};
@@ -288,6 +333,7 @@ impl ProjectilePool {
             bounces: Vec::with_capacity(cap),
             merged: Vec::with_capacity(cap),
             flags: Vec::with_capacity(cap),
+            pierce: Vec::with_capacity(cap),
             meta: Vec::with_capacity(cap),
             id: Vec::with_capacity(cap),
             chunk_threats: Vec::with_capacity(cap / CHUNK + 2),
@@ -332,6 +378,7 @@ impl ProjectilePool {
         self.bounces.push(a.bounces);
         self.merged.push(1);
         self.flags.push(0);
+        self.pierce.push(a.pierce as u16);
         self.meta.push(pack_meta(arch, owner, depth));
         self.id.push(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -362,6 +409,7 @@ impl ProjectilePool {
         self.bounces.extend_from_slice(&o.bounces);
         self.merged.extend_from_slice(&o.merged);
         self.flags.extend_from_slice(&o.flags);
+        self.pierce.extend_from_slice(&o.pierce);
         self.meta.extend_from_slice(&o.meta);
         self.id.extend_from_slice(&o.id);
     }
@@ -409,6 +457,7 @@ impl ProjectilePool {
                 self.bounces[i] = self.bounces[src];
                 self.merged[i] = self.merged[src];
                 self.flags[i] = self.flags[src];
+                self.pierce[i] = self.pierce[src];
                 self.meta[i] = self.meta[src];
                 self.id[i] = self.id[src];
             }
@@ -442,7 +491,7 @@ impl ProjectilePool {
                     continue;
                 }
                 let enemy = t.team != w.owner_team[o];
-                if enemy {
+                if enemy && !t.hidden {
                     enemy_idx[o][enemy_n[o] as usize] = ti as u8;
                     enemy_n[o] += 1;
                 }
@@ -452,13 +501,33 @@ impl ProjectilePool {
                 }
             }
         }
+        // Per owner: the fields (in storage order) that can act on its bullets. Fields
+        // never act on their own team's bullets, and SlowPlayers fields never act on
+        // bullets at all (ghost pings pile up in big matches). Order is kept, so the
+        // per-bullet loop applies the same fields in the same order as before.
+        let fields = &w.fields[..w.fields.len().min(MAX_FIELD_REFS)];
+        debug_assert_eq!(fields.len(), w.fields.len(), "more fields than MAX_FIELD_REFS");
+        let mut field_idx = [[0u8; MAX_FIELD_REFS]; MAX_OWNERS];
+        let mut field_n = [0u8; MAX_OWNERS];
+        for o in 0..MAX_OWNERS {
+            let team = w.owner_team[o];
+            for (fi, fl) in fields.iter().enumerate() {
+                let own = o < crate::MAX_PLAYERS && fl.owner as usize == o;
+                if fl.kind == FieldKind::SlowPlayers || own || w.owner_team[owner_slot(fl.owner)] == team {
+                    continue;
+                }
+                field_idx[o][field_n[o] as usize] = fi as u8;
+                field_n[o] += 1;
+            }
+        }
         let ctx = StepCtx {
             archetypes: w.archetypes,
             map: w.map,
             targets,
-            fields: w.fields,
+            fields,
+            field_idx,
+            field_n,
             props: w.props,
-            owner_team: w.owner_team,
             enemy_idx,
             enemy_n,
             hit_idx,
@@ -483,7 +552,8 @@ impl ProjectilePool {
                     &mut self.life[r.clone()],
                     &mut self.bounces[r.clone()],
                     &mut self.flags[r.clone()],
-                    &self.radius[r.clone()],
+                    &mut self.radius[r.clone()],
+                    &mut self.pierce[r.clone()],
                     &self.meta[r],
                 );
             }
@@ -496,13 +566,14 @@ impl ProjectilePool {
                 .zip(self.life.par_chunks_mut(CHUNK))
                 .zip(self.bounces.par_chunks_mut(CHUNK))
                 .zip(self.flags.par_chunks_mut(CHUNK))
-                .zip(self.radius.par_chunks(CHUNK))
+                .zip(self.radius.par_chunks_mut(CHUNK))
+                .zip(self.pierce.par_chunks_mut(CHUNK))
                 .zip(self.meta.par_chunks(CHUNK))
                 .zip(self.chunk_threats.par_iter_mut())
                 .enumerate()
-                .for_each(|(c, (((((((((p, pr), v), a), l), b), f), r), m), th))| {
+                .for_each(|(c, ((((((((((p, pr), v), a), l), b), f), r), pc), m), th))| {
                     ss_core::zone!("sim: integrate chunk");
-                    *th = step_slice(&ctx, c * CHUNK, p, pr, v, a, l, b, f, r, m);
+                    *th = step_slice(&ctx, c * CHUNK, p, pr, v, a, l, b, f, r, pc, m);
                 });
         }
         // Fixed-order reduction of integer counts.
@@ -521,8 +592,9 @@ struct StepCtx<'a> {
     map: &'a Map,
     targets: &'a [Target],
     fields: &'a [Field],
+    field_idx: [[u8; MAX_FIELD_REFS]; MAX_OWNERS],
+    field_n: [u8; MAX_OWNERS],
     props: &'a [Rect],
-    owner_team: [u8; MAX_OWNERS],
     enemy_idx: [[u8; MAX_TARGETS]; MAX_OWNERS],
     enemy_n: [u8; MAX_OWNERS],
     hit_idx: [[u8; MAX_TARGETS]; MAX_OWNERS],
@@ -544,13 +616,23 @@ fn step_slice(
     life: &mut [f32],
     bounces: &mut [u16],
     flags: &mut [u16],
-    radius: &[f32],
+    radius: &mut [f32],
+    pierce: &mut [u16],
     meta: &[u32],
 ) -> [u32; MAX_TARGETS] {
     // Equal-length reslices let LLVM drop the per-element bounds checks below.
     let n = pos.len();
-    let (prev, vel, anchor, life, bounces, flags, radius, meta) =
-        (&mut prev[..n], &mut vel[..n], &mut anchor[..n], &mut life[..n], &mut bounces[..n], &mut flags[..n], &radius[..n], &meta[..n]);
+    let (prev, vel, anchor, life, bounces, flags, radius, pierce, meta) = (
+        &mut prev[..n],
+        &mut vel[..n],
+        &mut anchor[..n],
+        &mut life[..n],
+        &mut bounces[..n],
+        &mut flags[..n],
+        &mut radius[..n],
+        &mut pierce[..n],
+        &meta[..n],
+    );
     let dt = DT;
     let sub_limit2 = MAX_SUBSTEP_TRAVEL * MAX_SUBSTEP_TRAVEL;
     let mut threats = [0u32; MAX_TARGETS];
@@ -560,7 +642,7 @@ fn step_slice(
         let mut p = pos[i];
         prev[i] = p;
         let mut v = vel[i];
-        let r = radius[i];
+        let mut r = radius[i];
         let mut f = 0u16;
 
         let l = life[i] - dt;
@@ -568,6 +650,14 @@ fn step_slice(
         if l <= 0.0 {
             flags[i] = flag::DEAD | flag::EXPIRED;
             continue;
+        }
+        if a.growth > 0.0 {
+            // Grow by the factor gained this tick (keeps charge-shot / merge sizes).
+            let (g0, g1) = (a.growth_factor(l + dt), a.growth_factor(l));
+            if g1 > g0 {
+                r = (r * (g1 / g0)).min(crate::cards::SIZE_MAX);
+                radius[i] = r;
+            }
         }
 
         // Forces.
@@ -599,11 +689,11 @@ fn step_slice(
             }
         }
 
-        // Effect fields (rare; usually an empty slice).
-        let team = ctx.owner_team[o];
-        for fl in ctx.fields {
-            // Fields act on other teams' bullets (free-for-all: anyone else's).
-            if fl.owner == owner || ctx.owner_team[owner_slot(fl.owner)] == team {
+        // Effect fields that act on this owner's bullets (other teams', see `integrate`).
+        for &fi in &ctx.field_idx[o][..ctx.field_n[o] as usize] {
+            let fl = &ctx.fields[fi as usize];
+            // Non-player owners share one slot: their own fields still skip them.
+            if fl.owner == owner {
                 continue;
             }
             let d = fl.pos - p;
@@ -673,6 +763,7 @@ fn step_slice(
         // Target hits and threat counting, fused here so no spatial structure is needed.
         // First matching target (ascending index: players before deployables) consumes it.
         if f & flag::DEAD == 0 {
+            let pc = pierce[i];
             for &tiu in hittable {
                 let ti = tiu as usize;
                 let t = &ctx.targets[ti];
@@ -680,6 +771,17 @@ fn step_slice(
                 let d2 = d.x * d.x + d.y * d.y;
                 let rr = t.radius + r;
                 if d2 < rr * rr {
+                    if pc != 0 {
+                        // Piercing: still inside the body it last went through? Not a new hit.
+                        if pierce::last(pc) == tiu + 1 {
+                            continue;
+                        }
+                        if pierce::left(pc) > 0 {
+                            pierce[i] = pierce::pack(pierce::left(pc) - 1, tiu + 1);
+                            f |= flag::hit(ti);
+                            break;
+                        }
+                    }
                     f |= flag::DEAD | flag::hit(ti);
                     break;
                 } else if d2 < THREAT_RADIUS * THREAT_RADIUS && d.x * v.x + d.y * v.y < 0.0 {
@@ -837,6 +939,61 @@ mod tests {
         assert_eq!(pool.flags[1] & flag::DEAD, 0, "own bullet untouched");
     }
 
+    /// The per-owner field lists keep the per-bullet rules: fields skip their own
+    /// owner and team (non-player owners share one slot and one team), and ghost
+    /// SlowPlayers fields never touch bullets.
+    #[test]
+    fn field_lists_follow_owner_and_team_rules() {
+        let map = Map::foundry();
+        let mut a = ProjectileArchetype::basic();
+        a.gravity = 0.0;
+        let archs = [a.clone()];
+        let (at_a, at_b, at_c) = (Vec2::new(10.0, 12.0), Vec2::new(30.0, 12.0), Vec2::new(20.0, 15.0));
+        let erase = |owner, pos| Field { kind: FieldKind::Erase, owner, pos, radius: 1.0, strength: 0.0, timer: 1.0, duration: 1.0 };
+        let fields = [
+            erase(0, at_a),
+            erase(200, at_b),
+            Field { kind: FieldKind::SlowPlayers, owner: 0, pos: at_c, radius: 3.0, strength: 0.9, timer: 1.0, duration: 1.0 },
+            Field { kind: FieldKind::SlowBullets, owner: 2, pos: at_c, radius: 3.0, strength: 0.5, timer: 1.0, duration: 1.0 },
+        ];
+        // (owner, position, erased?)
+        let cases = [
+            (1u8, at_a, false), // teammate of the field owner
+            (2, at_a, true),    // other team
+            (200, at_a, true),  // non-player owner
+            (0, at_a, false),   // the field owner itself
+            (200, at_b, false), // own non-player field
+            (201, at_b, false), // same non-player slot: same team
+            (0, at_b, true),
+            (0, at_c, false), // SlowPlayers (no effect) and SlowBullets (slows only)
+            (1, at_c, false),
+        ];
+        let mut pool = ProjectilePool::with_capacity(cases.len());
+        for &(owner, pos, _) in &cases {
+            pool.spawn(&a, 0, owner, 0, pos, Vec2::X);
+        }
+        let mut w = world(&archs, &map, &[], &fields);
+        // Players 0 and 1 are team 0, player 2 is team 1; ids past the roster keep their own.
+        w.owner_team[1] = 0;
+        w.owner_team[2] = 1;
+        pool.integrate(&w);
+        for (k, &(owner, pos, erased)) in cases.iter().enumerate() {
+            assert_eq!(pool.flags[k] & flag::ERASED != 0, erased, "owner {owner} at {pos}");
+        }
+        // At C, team-0 bullets are slowed by player 2's SlowBullets field only.
+        let mut alone = ProjectilePool::with_capacity(1);
+        alone.spawn(&a, 0, 0, 0, at_c, Vec2::X);
+        let only_slow = [fields[3]];
+        alone.integrate(&{
+            let mut w = world(&archs, &map, &[], &only_slow);
+            w.owner_team[1] = 0;
+            w.owner_team[2] = 1;
+            w
+        });
+        assert_eq!(pool.vel[7], alone.vel[0], "SlowPlayers must not change bullets");
+        assert!(pool.vel[7].x < 1.0, "enemy SlowBullets applies");
+    }
+
     #[test]
     fn deployable_targets_take_hits() {
         let map = Map::foundry();
@@ -847,7 +1004,7 @@ mod tests {
         pool.spawn(&a, 0, 1, 0, Vec2::new(18.0, 12.0), Vec2::new(40.0, 0.0));
         // target 5 = a deployable owned by player 0
         let mut targets = [Target::default(); 6];
-        targets[5] = Target { pos: Vec2::new(18.4, 12.0), owner: 0, team: 0, alive: true, radius: 0.4 };
+        targets[5] = Target { pos: Vec2::new(18.4, 12.0), owner: 0, team: 0, alive: true, radius: 0.4, hidden: false };
         pool.integrate(&world(&archs, &map, &targets, &[]));
         assert_eq!(flag::hit_target(pool.flags[0]), Some(5));
     }
@@ -864,9 +1021,9 @@ mod tests {
         // Owner 0 (team 0) at x=20 heading +x; teammate (owner 2, team 0) just above,
         // enemy (owner 1, team 1) further away below.
         let targets = [
-            Target { pos: Vec2::new(10.0, 2.0), owner: 0, team: 0, alive: true, radius: 0.5 },
-            Target { pos: Vec2::new(26.0, 6.0), owner: 1, team: 1, alive: true, radius: 0.5 },
-            Target { pos: Vec2::new(21.0, 12.6), owner: 2, team: 0, alive: true, radius: 0.5 },
+            Target { pos: Vec2::new(10.0, 2.0), owner: 0, team: 0, alive: true, radius: 0.5, hidden: false },
+            Target { pos: Vec2::new(26.0, 6.0), owner: 1, team: 1, alive: true, radius: 0.5, hidden: false },
+            Target { pos: Vec2::new(21.0, 12.6), owner: 2, team: 0, alive: true, radius: 0.5, hidden: false },
         ];
         let mut sw = world(&archs, &map, &targets, &[]);
         sw.owner_team = core::array::from_fn(|o| if o == 2 { 0 } else { o as u8 });

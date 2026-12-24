@@ -4,6 +4,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod avatar;
 pub mod capture;
 pub mod color;
 pub mod gpu;

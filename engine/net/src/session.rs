@@ -212,9 +212,9 @@ impl<T: Transport> Session<T> {
             }
             s.next_needed[p] = cfg.input_delay;
         }
-        for p in 0..n {
+        for (p, peer) in s.peers.iter_mut().enumerate().take(n) {
             if p != cfg.local as usize {
-                s.peers[p].ack = cfg.input_delay;
+                peer.ack = cfg.input_delay;
             }
         }
         world.save(&mut s.snaps[0]);

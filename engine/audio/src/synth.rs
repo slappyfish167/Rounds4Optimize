@@ -42,10 +42,17 @@ pub enum SoundId {
     RoundWin,
     MatchWin,
     CardPick,
+    Spawn,
+    SawHit,
+    SawGrind,
+    BoxHit,
+    MetalHit,
+    BoxBreak,
+    BoxLand,
 }
 
 impl SoundId {
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 33;
     pub const ALL: [SoundId; Self::COUNT] = [
         SoundId::Shot,
         SoundId::Impact,
@@ -73,6 +80,13 @@ impl SoundId {
         SoundId::RoundWin,
         SoundId::MatchWin,
         SoundId::CardPick,
+        SoundId::Spawn,
+        SoundId::SawHit,
+        SoundId::SawGrind,
+        SoundId::BoxHit,
+        SoundId::MetalHit,
+        SoundId::BoxBreak,
+        SoundId::BoxLand,
     ];
 
     pub fn name(self) -> &'static str {
@@ -103,6 +117,13 @@ impl SoundId {
             SoundId::RoundWin => "round_win",
             SoundId::MatchWin => "match_win",
             SoundId::CardPick => "card_pick",
+            SoundId::Spawn => "spawn",
+            SoundId::SawHit => "saw_hit",
+            SoundId::SawGrind => "saw_grind",
+            SoundId::BoxHit => "box_hit",
+            SoundId::MetalHit => "metal_hit",
+            SoundId::BoxBreak => "box_break",
+            SoundId::BoxLand => "box_land",
         }
     }
 }
@@ -467,6 +488,93 @@ fn render(id: SoundId) -> Vec<f32> {
                 *s += bp.band(nz.next(), 2500.0, 1.0) * env(t_of(i), 0.002, 0.015) * 2.0;
             }
             v
+        }
+        // Spawn: a rising shimmer that "materialises" the player.
+        SoundId::Spawn => {
+            let mut ph = 0.0;
+            (0..len(0.5))
+                .map(|i| {
+                    let t = t_of(i);
+                    ph += sweep(180.0, 960.0, t, 0.12) / SRF;
+                    let swell = (t / 0.08).min(1.0) * (-(t / 0.16)).exp();
+                    let tone = (TAU * ph).sin() + 0.35 * (TAU * ph * 2.0).sin() + 0.2 * (TAU * ph * 3.01).sin();
+                    let air = bp.band(nz.next(), sweep(800.0, 6000.0, t, 0.1), 4.0);
+                    tone * swell * 0.6 + air * swell * 0.8
+                })
+                .collect()
+        }
+        // Sawblade hits a player: metal screech plus a body thump.
+        SoundId::SawHit => {
+            let (mut ph, mut th) = (0.0, 0.0);
+            (0..len(0.4))
+                .map(|i| {
+                    let t = t_of(i);
+                    let f = 820.0 + 160.0 * (TAU * 31.0 * t).sin();
+                    ph += f / SRF;
+                    th += sweep(200.0, 60.0, t, 0.03) / SRF;
+                    let screech = lp.run(saw(ph) + 0.6 * saw(ph * 1.51), 4500.0) * env(t, 0.002, 0.11);
+                    let grit = bp.band(nz.next(), 3500.0, 2.0) * env(t, 0.001, 0.06);
+                    screech * 0.7 + grit * 1.2 + (TAU * th).sin() * env(t, 0.001, 0.05)
+                })
+                .collect()
+        }
+        // Sawblade chewing a crate: short gritty buzz.
+        SoundId::SawGrind => {
+            let mut ph = 0.0;
+            (0..len(0.13))
+                .map(|i| {
+                    let t = t_of(i);
+                    ph += 420.0 / SRF;
+                    let e = (t / 0.01).min(1.0) * (-(t / 0.04)).exp();
+                    (bp.band(nz.next(), 2600.0, 1.5) * 1.4 + saw(ph) * 0.3) * e
+                })
+                .collect()
+        }
+        // Shot into a wooden crate: hollow knock.
+        SoundId::BoxHit => (0..len(0.14))
+            .map(|i| {
+                let t = t_of(i);
+                let knock = bp.band(nz.next(), 620.0, 9.0) * env(t, 0.0005, 0.03);
+                knock * 2.0 + (TAU * 210.0 * t).sin() * env(t, 0.0005, 0.025) * 0.6
+            })
+            .collect(),
+        // Shot into a steel block: short bright ping.
+        SoundId::MetalHit => (0..len(0.3))
+            .map(|i| {
+                let t = t_of(i);
+                let p = [(1240.0, 1.0, 0.07), (3130.0, 0.5, 0.04), (4870.0, 0.3, 0.025)];
+                let tone: f32 = p.iter().map(|&(f, a, d)| a * (TAU * f * t).sin() * env(t, 0.0003, d)).sum();
+                tone + bp.band(nz.next(), 5000.0, 2.0) * env(t, 0.0002, 0.004)
+            })
+            .collect(),
+        // Crate breaks: a few splintering knocks over a crunchy noise burst.
+        SoundId::BoxBreak => {
+            let cracks = [(0.0, 540.0), (0.035, 760.0), (0.07, 430.0), (0.12, 900.0), (0.18, 620.0)];
+            let mut bps = [(); 5].map(|_| Svf { low: 0.0, band: 0.0 });
+            (0..len(0.55))
+                .map(|i| {
+                    let t = t_of(i);
+                    let n = nz.next();
+                    let mut s = lp.run(n, sweep(4000.0, 600.0, t, 0.08)) * env(t, 0.001, 0.09) * 1.2;
+                    for (k, &(at, f)) in cracks.iter().enumerate() {
+                        if t >= at {
+                            s += bps[k].band(n, f, 8.0) * env(t - at, 0.0005, 0.035) * 1.6;
+                        }
+                    }
+                    s + (TAU * sweep(140.0, 50.0, t, 0.04) * t).sin() * env(t, 0.001, 0.06) * 0.5
+                })
+                .collect()
+        }
+        // Heavy box lands: low thud.
+        SoundId::BoxLand => {
+            let mut ph = 0.0;
+            (0..len(0.3))
+                .map(|i| {
+                    let t = t_of(i);
+                    ph += sweep(110.0, 38.0, t, 0.04) / SRF;
+                    (TAU * ph).sin() * env(t, 0.001, 0.07) + lp.run(nz.next(), 500.0) * env(t, 0.0005, 0.03) * 1.5
+                })
+                .collect()
         }
     }
 }

@@ -4,6 +4,7 @@
 use glam::Vec2;
 use ss_sim::MAX_PLAYERS;
 use ss_sim::events::{VisualEvent, VisualKind};
+use ss_sim::player::Player;
 use ss_sim::world::World;
 
 use crate::color::{OWNER_COLORS, Style, hex};
@@ -40,9 +41,144 @@ pub struct PlayerAnim {
     pub blink: f32,
     last_hp: f32,
     pub shield: f32,
+    /// Seconds since this player (re)spawned; drives the pop-in.
+    pub spawn_age: f32,
+    was_alive: bool,
+    /// HP fraction shown by the trailing "recent damage" chip on the HP bar.
+    pub hp_lag: f32,
+    hp_lag_hold: f32,
+    /// Player position the limbs were last updated for.
+    origin: Vec2,
+    limbs: [Foot; 2],
+    /// Free hand, relative to the player position.
+    pub hand: Vec2,
+    hand_vel: Vec2,
 }
 
+/// One foot: planted in the world while standing, swinging while stepping.
+#[derive(Clone, Copy, Debug, Default)]
+struct Foot {
+    /// World position.
+    at: Vec2,
+    /// Where the current step started, and its progress (>= 1: planted).
+    from: Vec2,
+    step: f32,
+    /// Extra height of the swing.
+    lift: f32,
+}
+
+/// Feet rest this far below the player position (the movement box bottom is 0.45).
+const FOOT_Y: f32 = -0.385;
+const STANCE: f32 = 0.17;
+/// A leg never stretches further than this from its hip (sideways).
+const MAX_STRIDE: f32 = 0.42;
+
+/// Length of the spawn pop-in (seconds).
+pub const SPAWN_TIME: f32 = 0.42;
+
 impl PlayerAnim {
+    /// Uniform spawn scale: a short delay, then an overshooting pop
+    /// (ease-out-back), settling at 1.
+    pub fn spawn_scale(&self) -> f32 {
+        let t = ((self.spawn_age - 0.05) / (SPAWN_TIME - 0.05)).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            return 1.0;
+        }
+        let c1 = 2.2;
+        let c3 = c1 + 1.0;
+        let u = t - 1.0;
+        (1.0 + c3 * u * u * u + c1 * u * u).max(0.0)
+    }
+
+    /// White-hot glow that fades as the pop settles (0..1).
+    pub fn spawn_glow(&self) -> f32 {
+        let t = (self.spawn_age / (SPAWN_TIME * 1.4)).clamp(0.0, 1.0);
+        (1.0 - t) * (1.0 - t)
+    }
+
+    /// Feet relative to the player position: left xy, right xy.
+    pub fn feet(&self) -> [f32; 4] {
+        let [l, r] = self.limbs;
+        [l.at.x - self.origin.x, l.at.y + l.lift - self.origin.y, r.at.x - self.origin.x, r.at.y + r.lift - self.origin.y]
+    }
+
+    /// Put both feet and the free hand in their rest pose under `pos`.
+    fn reset_limbs(&mut self, pos: Vec2) {
+        for (k, f) in self.limbs.iter_mut().enumerate() {
+            let side = k as f32 * 2.0 - 1.0;
+            *f = Foot { at: pos + Vec2::new(side * STANCE, FOOT_Y), step: 1.0, ..Default::default() };
+            f.from = f.at;
+        }
+        self.origin = pos;
+        self.hand = Vec2::new(-0.5, -0.1);
+        self.hand_vel = Vec2::ZERO;
+    }
+
+    /// Procedural walk: on the ground each foot stays planted until the body has
+    /// moved on, then swings ahead; in the air the legs trail the motion; on a wall
+    /// they brace against it. The free hand is a damped spring behind the gun.
+    fn animate_limbs(&mut self, p: &Player, dt: f32) {
+        // Teleports (blink cards, respawns) would leave the feet behind.
+        if (p.pos - self.origin).length_squared() > 4.0 {
+            self.reset_limbs(p.pos);
+        }
+        self.origin = p.pos;
+        let speed = p.vel.x.abs();
+        for k in 0..2 {
+            let side = k as f32 * 2.0 - 1.0;
+            let other_planted = self.limbs[1 - k].step >= 1.0;
+            let f = &mut self.limbs[k];
+            if p.grounded {
+                let home = p.pos + Vec2::new(side * STANCE, FOOT_Y);
+                let reach = if speed > 0.5 { p.vel.x.signum() * (0.10 + speed * 0.022) } else { 0.0 };
+                let target = home + Vec2::new(reach, 0.0);
+                if f.step >= 1.0 && other_planted && (f.at.x - home.x).abs() > if speed > 0.5 { 0.2 } else { 0.06 } {
+                    f.step = 0.0;
+                    f.from = f.at;
+                }
+                if f.step < 1.0 {
+                    f.step = (f.step + dt * (8.0 + speed * 0.9)).min(1.0);
+                    f.at = f.from.lerp(target, f.step);
+                    f.lift = (f.step * std::f32::consts::PI).sin() * (0.06 + speed * 0.012);
+                } else {
+                    f.lift = 0.0;
+                }
+                f.at.y = home.y;
+                f.at.x = f.at.x.clamp(home.x - MAX_STRIDE, home.x + MAX_STRIDE);
+            } else {
+                let rest = if p.wall != 0 {
+                    Vec2::new(p.wall as f32 * 0.36, -0.22 - side * 0.12)
+                } else {
+                    // Rising: legs trail below. Falling: they tuck up and reach out.
+                    Vec2::new(
+                        side * (STANCE + 0.03) - p.vel.x * 0.018,
+                        FOOT_Y - (p.vel.y * 0.010).clamp(-0.14, 0.10) + side * p.vel.x * 0.006,
+                    )
+                };
+                let rel = f.at + Vec2::new(0.0, f.lift) - p.pos;
+                // Follow the body and ease toward the pose.
+                let rel = rel.clamp(Vec2::splat(-0.6), Vec2::splat(0.6));
+                f.at = p.pos + rel + (rest - rel) * (1.0 - (-dt * 18.0).exp());
+                f.lift = 0.0;
+                f.step = 1.0;
+                f.from = f.at;
+            }
+        }
+        // Free hand: swings with the run, flies up in a fall, comes forward to block.
+        let back = if p.aim.x < 0.0 { 1.0 } else { -1.0 };
+        let swing = if p.grounded && speed > 0.5 { (p.pos.x * 2.6).sin() * 0.14 } else { 0.0 };
+        let mut rest = Vec2::new(back * 0.56 + swing - p.vel.x * 0.012, -0.06 + swing.abs() * 0.5 - p.vel.y * 0.022);
+        rest = rest.lerp(p.aim * 0.62 + Vec2::new(0.0, 0.16), self.shield);
+        let rest = rest.clamp(Vec2::new(-0.72, -0.35), Vec2::new(0.72, 0.62));
+        // Semi-implicit Euler in short steps: stable at any frame rate.
+        let n = (dt / 0.008).ceil().clamp(1.0, 12.0);
+        let h = dt.min(0.1) / n;
+        for _ in 0..n as u32 {
+            self.hand_vel += ((rest - self.hand) * 320.0 - self.hand_vel * 20.0) * h;
+            self.hand += self.hand_vel * h;
+        }
+    }
+
     /// (x, y) body scale. Roughly volume-preserving.
     pub fn scale(&self) -> Vec2 {
         let s = self.squash.clamp(-0.5, 0.5);
@@ -60,6 +196,10 @@ pub struct Visuals {
     owner_colors: [[f32; 3]; OWNER_COLORS],
     rng: u32,
     pub dropped: u64,
+    last_round: u32,
+    /// Players that (re)spawned during the last `update`: (position, owner).
+    /// The game forwards these to the GPU particle system.
+    pub spawned: Vec<(Vec2, u8)>,
 }
 
 impl Default for Visuals {
@@ -78,11 +218,13 @@ impl Visuals {
             flashes: Vec::with_capacity(8192),
             max_flashes: 8192,
             spawn_per_frame: 768,
-            players: [PlayerAnim { blink_timer: 2.0, last_hp: -1.0, ..Default::default() }; MAX_PLAYERS],
+            players: [PlayerAnim { blink_timer: 2.0, last_hp: -1.0, spawn_age: 10.0, hp_lag: 1.0, ..Default::default() }; MAX_PLAYERS],
             time: 0.0,
             owner_colors,
             rng: 0x9E37_79B9,
             dropped: 0,
+            last_round: u32::MAX,
+            spawned: Vec::with_capacity(MAX_PLAYERS),
         }
     }
 
@@ -194,7 +336,9 @@ impl Visuals {
                     let p = &mut self.players[e.owner as usize % MAX_PLAYERS];
                     p.recoil = 1.0;
                     Flash {
-                        pos: e.pos + e.dir * 0.15,
+                        // The sim fires from 0.75 out; the drawn muzzle sits at
+                        // GUN_REACH + 0.53 (scene.wgsl), so the flash moves out to it.
+                        pos: e.pos + e.dir * 0.5,
                         dir: e.dir,
                         color: c,
                         radius: 0.55,
@@ -483,6 +627,57 @@ impl Visuals {
         }
     }
 
+    /// Spawn flash: a white core, an owner-colour shockwave ring and a puff of
+    /// dust at the feet.
+    fn spawn_flashes(&mut self, pos: Vec2, owner: u8) {
+        let c = self.color(owner);
+        let s = self.rand();
+        self.push(Flash {
+            pos,
+            dir: Vec2::ZERO,
+            color: c,
+            radius: 3.2,
+            age: 0.0,
+            life: 0.45,
+            kind: flash_kind::RING,
+            intensity: 3.0,
+            seed: s,
+        });
+        self.push(Flash {
+            pos,
+            dir: Vec2::ZERO,
+            color: [1.0, 1.0, 1.0],
+            radius: 1.6,
+            age: 0.0,
+            life: 0.22,
+            kind: flash_kind::BURST,
+            intensity: 3.5,
+            seed: s * 0.7 + 0.1,
+        });
+        self.push(Flash {
+            pos,
+            dir: Vec2::Y,
+            color: c,
+            radius: 1.8,
+            age: 0.0,
+            life: 0.35,
+            kind: flash_kind::SPARK,
+            intensity: 2.5,
+            seed: s * 0.4 + 0.3,
+        });
+        self.push(Flash {
+            pos: pos - Vec2::new(0.0, 0.45),
+            dir: Vec2::Y,
+            color: [0.55, 0.6, 0.7],
+            radius: 0.9,
+            age: 0.0,
+            life: 0.35,
+            kind: flash_kind::DUST,
+            intensity: 1.0,
+            seed: s * 0.3,
+        });
+    }
+
     /// Advance cosmetic animation by real frame time.
     pub fn update(&mut self, dt: f32, world: &World) {
         self.time += dt;
@@ -491,10 +686,28 @@ impl Visuals {
         }
         self.flashes.retain(|f| f.age < f.life);
 
+        // A new round respawns everyone at once (they may never have been
+        // "dead" from our point of view, e.g. the round winner).
+        let new_round = world.round != self.last_round;
+        self.last_round = world.round;
+        self.spawned.clear();
         for (i, p) in world.players.iter().enumerate().take(MAX_PLAYERS) {
             let mut a = self.players[i];
+            if p.alive && (!a.was_alive || new_round) {
+                a.spawn_age = 0.0;
+                a.squash = 0.0;
+                a.squash_vel = 0.0;
+                a.hit_flash = 0.0;
+                a.hp_lag = 1.0;
+                a.last_hp = p.hp;
+                a.reset_limbs(p.pos);
+                self.spawned.push((p.pos, p.index));
+                self.spawn_flashes(p.pos, p.index);
+            }
+            a.was_alive = p.alive;
+            a.spawn_age += dt;
             // Stretch with vertical speed while airborne; spring back to neutral.
-            let target = if p.grounded { 0.0 } else { (p.vel.y * 0.012).clamp(-0.18, 0.22) };
+            let target = if p.grounded { 0.0 } else { (p.vel.y * 0.010).clamp(-0.14, 0.16) };
             // Underdamped spring: the blob jiggles for a moment after every landing or hit.
             let k = 280.0;
             let damp = 10.0;
@@ -513,8 +726,21 @@ impl Visuals {
                 a.squash_vel -= 3.5;
             }
             a.last_hp = p.hp;
+            // Recent-damage chip: holds briefly, then drains down to the real HP.
+            let frac = (p.hp / p.max_hp.max(1.0)).clamp(0.0, 1.0);
+            if frac >= a.hp_lag {
+                a.hp_lag = frac;
+                a.hp_lag_hold = 0.0;
+            } else if a.hit_flash > 0.95 {
+                a.hp_lag_hold = 0.35;
+            } else if a.hp_lag_hold > 0.0 {
+                a.hp_lag_hold -= dt;
+            } else {
+                a.hp_lag = (a.hp_lag - dt * 1.2).max(frac);
+            }
             let shield_target = if p.blocking() { 1.0 } else { 0.0 };
             a.shield += (shield_target - a.shield) * (1.0 - (-dt * 25.0).exp());
+            a.animate_limbs(p, dt);
             // Blink every few seconds.
             a.blink_timer -= dt;
             if a.blink_timer <= 0.0 {

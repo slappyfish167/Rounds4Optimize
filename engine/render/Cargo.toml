@@ -10,9 +10,11 @@ ss_vfx.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true
-font8x8.workspace = true
+png.workspace = true
 ss_mod_api.workspace = true
+serde.workspace = true
 naga = { version = "30", features = ["wgsl-in"] }
 
 [dev-dependencies]
+pollster.workspace = true
 naga = { version = "30", features = ["wgsl-in"] }

@@ -22,10 +22,25 @@ pollster.workspace = true
 png.workspace = true
 ss_mods.workspace = true
 ss_mod_api.workspace = true
-ss_script.workspace = true
 ron.workspace = true
 ss_net.workspace = true
 ss_platform.workspace = true
 ss_audio.workspace = true
 gilrs = "0.11"
 serde.workspace = true
+web-time.workspace = true
+
+# Mod scripts run in wasmtime, which doesn't build for the browser: no mod scripts on the web.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ss_script.workspace = true
+
+# Browser build (see tools/web): wgpu talks WebGPU, audio goes through Web Audio, settings live in localStorage.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+console_error_panic_hook = "0.1"
+web-sys = { version = "0.3", features = [
+    "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CssStyleDeclaration", "Storage", "Location",
+    "MediaQueryList", "Navigator", "console", "Performance", "Event", "EventTarget", "Node", "DomTokenList",
+] }
