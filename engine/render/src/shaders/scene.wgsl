@@ -93,7 +93,7 @@ fn ramp3(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, s: f32) -> vec3<f32> {
 
 // One layer of drifting shapes. `state.x` is the shade (0..1) painted so far;
 // returns the shade with this layer on top. `blur` softens edges (cell units).
-fn shape_layer(w: vec2<f32>, t: f32, seed: f32, cell_size: f32, speed: f32, blur: f32, shade_in: f32) -> f32 {
+fn shape_layer(w: vec2<f32>, t: f32, seed: f32, cell_size: f32, speed: f32, blur: f32, strength: f32, shade_in: f32) -> f32 {
     var shade = shade_in;
     let drift = vec2<f32>(t * speed, sin(t * 0.11 + seed * 2.0) * speed * 4.0);
     let q = (w + drift) / cell_size + vec2<f32>(seed * 13.7, seed * 5.3);
@@ -128,7 +128,7 @@ fn shape_layer(w: vec2<f32>, t: f32, seed: f32, cell_size: f32, speed: f32, blur
             // itself a gradient, so no area is ever one flat colour.
             let phase = 0.5 + 0.5 * sin(t * (0.6 + 0.9 * h) + h2 * 6.2832);
             let own = clamp(phase * 0.85 + 0.15 * h3 + p.y * 0.45, 0.0, 1.0);
-            shade = mix(shade, own, a * 0.82);
+            shade = mix(shade, own, a * strength);
         }
     }
     return shade;
@@ -136,10 +136,18 @@ fn shape_layer(w: vec2<f32>, t: f32, seed: f32, cell_size: f32, speed: f32, blur
 
 // The bright field seen through the blocks.
 fn block_field(w: vec2<f32>, t: f32) -> vec3<f32> {
-    var sh = 0.5 + 0.35 * sin(w.x * 0.16 + w.y * 0.11 + t * 0.35);
-    sh = shape_layer(w, t, 1.0, 5.2, 0.35, 0.02, sh);
-    sh = shape_layer(w, t, 2.0, 2.7, -0.5, 0.0, sh);
-    return ramp3(P.map_fx.rgb, P.map_fill.rgb, P.map_rim.rgb, sh);
+    // Wide washes of colour that wander across the whole map...
+    let wash = value_noise(w * 0.10 + vec2<f32>(t * 0.05, -t * 0.03));
+    let drift = value_noise(w * 0.23 + vec2<f32>(9.0 - t * 0.08, t * 0.06));
+    var sh = smoothstep(0.1, 0.9, wash * 0.65 + drift * 0.35);
+    // ...with drifting shapes glazed over them...
+    sh = shape_layer(w, t, 1.0, 5.2, 0.35, 0.02, 0.58, sh);
+    sh = shape_layer(w, t, 2.0, 2.7, -0.5, 0.0, 0.44, sh);
+    // ...and dry brush strokes along one diagonal.
+    let b = vec2<f32>(dot(w, vec2<f32>(0.82, 0.57)), dot(w, vec2<f32>(-0.57, 0.82)));
+    let stroke = value_noise(vec2<f32>(b.x * 0.55 + t * 0.05, b.y * 5.0)) * value_noise(b * vec2<f32>(1.3, 1.1) + 31.0);
+    let col = ramp3(P.map_fx.rgb, P.map_fill.rgb, P.map_rim.rgb, clamp(sh + (stroke - 0.22) * 0.55, 0.0, 1.0));
+    return col * (0.92 + 0.16 * value_noise(w * 6.0));
 }
 
 fn key_light(t: f32) -> vec2<f32> {
@@ -173,14 +181,14 @@ fn point_shadow(w: vec2<f32>, l: vec2<f32>) -> f32 {
 
 fn shapes_background(w: vec2<f32>, t: f32) -> vec3<f32> {
     var sh = 0.25 + 0.2 * sin(w.x * 0.09 - w.y * 0.13 + t * 0.2);
-    sh = shape_layer(w, t, 3.0, 10.0, 0.25, 0.05, sh);
-    sh = shape_layer(w, t, 4.0, 6.0, -0.4, 0.015, sh);
+    sh = shape_layer(w, t, 3.0, 10.0, 0.25, 0.08, 0.45, sh);
+    sh = shape_layer(w, t, 4.0, 6.0, -0.4, 0.03, 0.35, sh);
     let col = ramp3(P.bg_b.rgb, P.bg_a.rgb, P.bg_shaft.rgb, sh);
     let l = key_light(t);
     let d = length((w - l) / vec2<f32>(P.info.x, P.info.y));
     let pool = exp(-d * d * 1.5);
     let lit = 1.0 - P.style.x * point_shadow(w, l);
-    return col * (0.55 + 1.2 * pool) * lit;
+    return col * (0.45 + 1.5 * pool) * lit;
 }
 
 @fragment
@@ -268,7 +276,10 @@ fn vs_rect(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> RectOut
     let tr = vec2<f32>(r.z, r.w);
     let free_l = !(solid_at(tl + vec2<f32>(-e, -e)) || solid_at(tl + vec2<f32>(e, e)) || solid_at(tl + vec2<f32>(-e, e)));
     let free_r = !(solid_at(tr + vec2<f32>(e, -e)) || solid_at(tr + vec2<f32>(-e, e)) || solid_at(tr + vec2<f32>(e, e)));
-    let shell = r.x <= 0.01 || r.y <= 0.01 || r.z >= P.info.x - 0.01 || r.w >= P.info.y - 0.01;
+    var shell = r.x <= 0.01 || r.y <= 0.01 || r.z >= P.info.x - 0.01 || r.w >= P.info.y - 0.01;
+    if (P.info.w > 0.5 && r.y <= 0.01 && r.z - r.x > r.w - r.y) {
+        shell = false; // the floor is ground like any platform, not frame
+    }
     o.chamfer = vec3<f32>(select(0.0, 1.0, free_l), select(0.0, 1.0, free_r), select(0.0, 1.0, shell));
     return o;
 }
@@ -301,10 +312,10 @@ fn fs_rect(i: RectOut) -> @location(0) vec4<f32> {
     if (P.info.w > 0.5) {
         var f = block_field(w, G.t.x);
         // The outer shell sits back so the play area stands out.
-        f *= 1.0 - 0.70 * i.chamfer.z;
+        f *= 1.0 - 0.88 * i.chamfer.z;
         // Lit from above: a bright lip on top, falling off into the block.
         f *= 0.70 + 0.30 * exp(-top * 0.9);
-        f += P.map_rim.rgb * 0.35 * smoothstep(0.10, 0.02, top) * (1.0 - 0.6 * i.chamfer.z);
+        f += P.map_rim.rgb * 0.25 * smoothstep(0.10, 0.02, top) * (1.0 - i.chamfer.z);
         return vec4<f32>(f * alpha, alpha);
     }
     // Flat colour, a touch darker toward the bottom (soft inner shading).
@@ -699,8 +710,8 @@ struct PlayerOut {
 
 const PLAYER_QUAD: f32 = 1.7;
 // Mirrored in avatar.rs: the body is a ball riding above the feet on two legs.
-const BODY_RADIUS: f32 = 0.45;
-const BODY_LIFT: f32 = 0.13;
+const BODY_RADIUS: f32 = 0.40;
+const BODY_LIFT: f32 = 0.22;
 // Distance from the body centre to the gun's receiver (the body radius is 0.57).
 const GUN_REACH: f32 = 0.80;
 
@@ -820,9 +831,9 @@ fn shade_player(i: PlayerOut, outline_w: f32) -> vec4<f32> {
         let side = select(-1.0, 1.0, k == 1);
         let hip = rot2(body_c + vec2<f32>(side * 0.17, -0.30) * sc, lean);
         let foot = select(i.f.xy, i.f.zw, k == 1);
-        let slack = max(0.36 - length(foot - hip), 0.0);
+        let slack = max(0.40 - length(foot - hip), 0.0);
         let knee = vec2<f32>(flip * (0.05 + slack * 0.6), slack * 0.25);
-        d_legs = min(d_legs, sd_noodle(p, hip, foot, knee, 0.05));
+        d_legs = min(d_legs, sd_noodle(p, hip, foot, knee, 0.042));
         let fp = (p - foot - vec2<f32>(flip * 0.035, 0.0)) / vec2<f32>(0.115, 0.075);
         d_feet = min(d_feet, (length(fp) - 1.0) * 0.075);
     }

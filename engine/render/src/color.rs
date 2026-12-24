@@ -190,18 +190,18 @@ impl Theme {
         shapes: 1.0,
         palettes: &Self::SHAPE_PALETTES,
     };
-    /// `[backdrop dark, mid, light, block dark, mid, light]`: ember on navy, lagoon on
-    /// plum, orchid on teal, ice on maroon, gold on moss, coral on indigo and leaf on
-    /// slate. Backdrops stay near black so blocks, players and bullets carry the
+    /// `[backdrop dark, mid, light, block dark, mid, light]`: ember, reef, blossom, ice,
+    /// gold, coral and violet. Block shades run across neighbouring hues, not just
+    /// brightness. Backdrops stay near black so blocks, players and bullets carry the
     /// picture (tested below).
     pub const SHAPE_PALETTES: [[u32; 6]; 7] = [
-        [0x0A0F22, 0x141F42, 0x23356B, 0x8E1F2F, 0xE0502F, 0xFFB04A],
-        [0x130A20, 0x26133F, 0x3F2266, 0x0B5C6B, 0x16A39A, 0x7BE8B4],
-        [0x06161A, 0x0C2C33, 0x17505A, 0x5A1E8C, 0xB0379E, 0xFF7FA8],
-        [0x1A0A0C, 0x361418, 0x5E2526, 0x1B3A9C, 0x2F7BE0, 0x86D3FF],
-        [0x08160F, 0x12301F, 0x20543A, 0xA34A12, 0xE08A1E, 0xFFD966],
-        [0x0D0B26, 0x1B1850, 0x2A2670, 0x9C2457, 0xE8567A, 0xFFB59E],
-        [0x0B1018, 0x182433, 0x2A4259, 0x17663A, 0x3FAE4C, 0xC2EE6B],
+        [0x07101E, 0x10203A, 0x24415E, 0xB23A24, 0xE8702A, 0xFFB84A],
+        [0x050A22, 0x0A1C38, 0x124458, 0x0AA5B0, 0x2FC277, 0xA8E85A],
+        [0x050E1C, 0x0A2030, 0x12404C, 0xB44E96, 0xEE7A9E, 0xFFA97C],
+        [0x050A22, 0x0A2038, 0x144A5C, 0x6FAED0, 0xBFDFEC, 0xF4FBFF],
+        [0x08160F, 0x12301F, 0x20503A, 0xB4521A, 0xE79A22, 0xFFE06A],
+        [0x0D0B26, 0x1B1850, 0x2A2670, 0xB0306A, 0xEE5F6E, 0xFFB08A],
+        [0x0B1018, 0x182433, 0x2A4259, 0x4C50D8, 0x8A6CF2, 0xE09CF6],
     ];
 
     pub const ALL: [Theme; 4] = [Self::SHAPES, Self::SLATE_PINK, Self::ICE, Self::SAND];

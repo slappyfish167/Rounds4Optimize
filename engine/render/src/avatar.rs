@@ -23,9 +23,9 @@ pub const MAX_PARTS: usize = 16;
 /// Half size of a part's quad at scale 1, in body radii.
 pub const PART_UNIT: f32 = 0.3;
 /// Player body radius at rest (world units); matches the player shader.
-pub const BODY_RADIUS: f32 = 0.45;
+pub const BODY_RADIUS: f32 = 0.40;
 /// How far the body rides above the player position (mirrors `BODY_LIFT` in scene.wgsl).
-pub const BODY_LIFT: f32 = 0.13;
+pub const BODY_LIFT: f32 = 0.22;
 /// Scale limits (editor and decoder).
 pub const MIN_SCALE: f32 = 0.3;
 pub const MAX_SCALE: f32 = 4.0;
