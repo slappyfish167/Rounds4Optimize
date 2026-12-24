@@ -6,3 +6,4 @@
 /tools/bench/bench_report_*.txt
 /tools/bench/bench_tmp/
 /mods/**/script/target/
+!/engine/render/assets/*.png
