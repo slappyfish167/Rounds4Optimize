@@ -119,6 +119,26 @@ impl Default for Gun {
     }
 }
 
+impl Gun {
+    /// Backward speed the shooter gets per shot. Slow guns kick hardest; rapid fire
+    /// adds up to about the same push per second without launching the shooter.
+    pub fn recoil_speed(&self) -> f32 {
+        (BASE_RECOIL * self.fire_interval / 0.5).clamp(0.2, MAX_BASE_RECOIL)
+    }
+}
+
+/// Recoil of the starting gun (m/s) and the most any gun has without recoil cards.
+pub const BASE_RECOIL: f32 = 3.5;
+const MAX_BASE_RECOIL: f32 = 6.0;
+
+/// Slowing down from faster than you can run (knockback, recoil, wall jumps, dashes),
+/// or letting go of the stick in the air: momentum carries instead of stopping dead.
+const GROUND_SLIDE: f32 = 50.0;
+const AIR_DRAG: f32 = 24.0;
+/// Holding jump near the top of the arc floats: gravity factor below this rise/fall speed.
+const APEX_SPEED: f32 = 2.5;
+const APEX_GRAVITY: f32 = 0.75;
+
 /// How long a semi-auto press waits for the gun to come off cooldown (s).
 pub const FIRE_BUFFER: f32 = 0.15;
 
@@ -550,11 +570,19 @@ impl Player {
         if self.haste > 0.0 {
             target *= 1.0 + self.haste;
         }
-        let accel = if self.grounded { t.ground_accel } else { t.air_accel };
+        // `carried`: moving with (or without) the stick, faster than it asks for.
+        let carried = self.vel.x.abs() > target.abs() && self.vel.x * target >= 0.0;
+        let accel = match (self.grounded, carried) {
+            (true, true) if self.vel.x.abs() > t.run_speed => t.ground_accel.min(GROUND_SLIDE),
+            (true, _) => t.ground_accel,
+            (false, true) => t.air_accel.min(AIR_DRAG),
+            (false, false) => t.air_accel,
+        };
         self.vel.x = approach(self.vel.x, target, accel * dt);
 
         // Gravity + wall slide.
-        self.vel.y -= gravity * dt;
+        let floating = !self.grounded && input.held(button::JUMP) && self.vel.y.abs() < APEX_SPEED;
+        self.vel.y -= gravity * dt * if floating { APEX_GRAVITY } else { 1.0 };
         if self.wall != 0 && !self.grounded && mx == self.wall as f32 && self.vel.y < -t.wall_slide {
             self.vel.y = -t.wall_slide;
         }
@@ -731,6 +759,36 @@ mod tests {
         }
         let h = peak - y0;
         assert!(h > 2.5 && h < 3.6, "jump height {h}");
+    }
+
+    #[test]
+    fn knockback_carries_in_the_air_and_slides_on_the_ground() {
+        let map = Map::foundry();
+        // Launched sideways in mid-air with no input: still moving after a quarter second.
+        let mut p = Player::new(0, Vec2::new(10.0, 16.0));
+        p.vel = Vec2::new(12.0, 8.0);
+        run(&mut p, &map, PlayerInput::default(), 30);
+        assert!(p.vel.x > 4.0, "momentum should carry: {:?}", p.vel);
+        // Steering against it still brakes at full air control.
+        let mut q = Player::new(0, Vec2::new(10.0, 16.0));
+        q.vel = Vec2::new(12.0, 8.0);
+        run(&mut q, &map, PlayerInput { move_x: -1, ..Default::default() }, 30);
+        assert!(q.vel.x < 0.0, "the stick wins over knockback: {:?}", q.vel);
+        // Letting go of the stick at running speed on the ground stops quickly.
+        let mut g = Player::new(0, Vec2::new(14.0, 1.45));
+        run(&mut g, &map, PlayerInput::default(), 10);
+        g.vel.x = g.tuning.run_speed;
+        run(&mut g, &map, PlayerInput::default(), 15);
+        assert_eq!(g.vel.x, 0.0);
+    }
+
+    #[test]
+    fn slow_guns_kick_harder_than_fast_ones() {
+        let slow = Gun::default();
+        let fast = Gun { fire_interval: 0.05, ..slow };
+        assert_eq!(slow.recoil_speed(), BASE_RECOIL);
+        assert!(fast.recoil_speed() < 1.0);
+        assert!(Gun { fire_interval: 5.0, ..slow }.recoil_speed() <= MAX_BASE_RECOIL);
     }
 
     #[test]

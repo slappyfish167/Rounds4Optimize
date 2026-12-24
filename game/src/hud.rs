@@ -198,7 +198,7 @@ fn ammo_pips(r: &mut Renderer, world: &World, alpha: f32, ui: f32) {
         let up = Vec2::new(-aim.y, aim.x) * flip;
         let along = aim * flip;
         // Over the middle of the gun (receiver + barrel span 0.07 behind to 0.53 ahead).
-        let anchor = pos + aim * (GUN_REACH + 0.22) + up * 0.26;
+        let anchor = pos + aim * (GUN_REACH + 0.36) + up * 0.25;
         let sp = r.world_to_screen(world, anchor);
         let dir = (r.world_to_screen(world, anchor + along) - sp).normalize_or(Vec2::X);
         let step = 9.0 * ui;

@@ -128,25 +128,31 @@ struct TextOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
+    // Pixels per text unit.
+    @location(2) @interpolate(flat) scale: f32,
 };
 
 @vertex
 fn vs_text(@builtin(vertex_index) vi: u32, inst: TextIn) -> TextOut {
     let q = quad_corner(vi) * 0.5 + 0.5; // [0,1], y up
     let corner = vec2<f32>(q.x, 1.0 - q.y);   // y down
-    let px = inst.a.xy + corner * 8.0 * inst.a.w;
+    // A cell covers 12 units, 2 of them left of and above the glyph origin.
+    let px = inst.a.xy + (corner * 12.0 - 2.0) * inst.a.w;
     var o: TextOut;
     o.clip = vec4<f32>(px.x * G.screen.z * 2.0 - 1.0, 1.0 - px.y * G.screen.w * 2.0, 0.0, 1.0);
     let g = u32(inst.a.z);
     let cell = vec2<f32>(f32(g % 16u), f32(g / 16u));
     o.uv = (cell + corner) * vec2<f32>(1.0 / 16.0, 1.0 / 8.0);
     o.color = inst.color;
+    o.scale = inst.a.w;
     return o;
 }
 
 @fragment
 fn fs_text(i: TextOut) -> @location(0) vec4<f32> {
-    let a = textureSampleLevel(src_tex, src_samp, i.uv, 0.0).r * i.color.a;
+    // Distance to the glyph edge in pixels (the atlas stores +-1.2 units).
+    let d = (textureSampleLevel(src_tex, src_samp, i.uv, 0.0).r - 0.5) * 2.4 * i.scale;
+    let a = clamp(d + 0.5, 0.0, 1.0) * i.color.a;
     if (a < 0.01) {
         discard;
     }

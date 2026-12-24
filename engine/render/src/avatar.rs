@@ -23,7 +23,9 @@ pub const MAX_PARTS: usize = 16;
 /// Half size of a part's quad at scale 1, in body radii.
 pub const PART_UNIT: f32 = 0.3;
 /// Player body radius at rest (world units); matches the player shader.
-pub const BODY_RADIUS: f32 = 0.57;
+pub const BODY_RADIUS: f32 = 0.45;
+/// How far the body rides above the player position (mirrors `BODY_LIFT` in scene.wgsl).
+pub const BODY_LIFT: f32 = 0.13;
 /// Scale limits (editor and decoder).
 pub const MIN_SCALE: f32 = 0.3;
 pub const MAX_SCALE: f32 = 4.0;
@@ -579,7 +581,7 @@ impl AvatarDraw {
     pub fn bar_height(&self, player: usize, stretch: f32) -> f32 {
         let Some(Some(look)) = self.looks.get(player) else { return 0.95 };
         let top = look.parts.iter().map(|p| p.pos[1] + PART_UNIT * p.scale * 0.85).fold(0.0f32, f32::max) * BODY_RADIUS;
-        ((stretch - 1.0) * 0.5 + top * stretch + 0.14).clamp(0.95, 1.5)
+        (BODY_LIFT + (stretch - 1.0) * 0.5 + top * stretch + 0.14).clamp(0.95, 1.5)
     }
 
     /// Queue `player`'s parts in world space.
@@ -587,8 +589,8 @@ impl AvatarDraw {
         let Some(Some(look)) = self.looks.get(player) else { return };
         let sc = pose.scale;
         let s = pose.spawn_scale.max(0.0);
-        let body_c = Vec2::new(0.0, (sc.y - 1.0) * 0.5);
-        let shift = pose.aim * Vec2::new(0.11, 0.075) * sc;
+        let body_c = Vec2::new(0.0, BODY_LIFT + (sc.y - 1.0) * 0.5);
+        let shift = pose.aim * Vec2::new(0.12, 0.085) * sc;
         let avg = (sc.x + sc.y) * 0.5;
         for p in look.parts.iter().take(MAX_PARTS) {
             if self.world.len() >= WORLD_CAP {

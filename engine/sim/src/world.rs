@@ -314,6 +314,9 @@ const PROP_FRICTION: f32 = 20.0;
 const PROP_MAX_SPEED: f32 = 28.0;
 /// Speed change per point of bullet damage on a 1-mass crate.
 const BULLET_SHOVE: f32 = 0.1;
+/// Upward speed added to a bullet hit, per unit of its knockback, and its limit (m/s).
+const HIT_LIFT: f32 = 0.35;
+const MAX_HIT_LIFT: f32 = 6.0;
 /// Speed change per unit of blast knockback on a 1-mass crate.
 const BLAST_SHOVE: f32 = 0.9;
 const PROP_MAX_SHOVE: f32 = 9.0;
@@ -1180,6 +1183,7 @@ impl World {
         p.charge_damage = 1.0;
         p.charge_size = 1.0;
         p.cloak = 0.0; // firing gives you away
+        p.vel -= base * gun.recoil_speed();
         self.events.push(SimEvent {
             kind: EventKind::Fire,
             depth: 0,
@@ -2049,7 +2053,11 @@ impl World {
             if let Some(ti) = flag::hit_target(f) {
                 let a = &self.archetypes[arch as usize];
                 let dir = dmath::normalize_or(vel, Vec2::X);
-                let knock = dir * a.knockback;
+                // Hits pop the target up a little, so a grounded player gets launched too.
+                // The lift tops up to a limit: a volley of pellets doesn't stack it.
+                let rising = if ti < np { self.players[ti].vel.y.max(0.0) } else { 0.0 };
+                let lift = (a.knockback * HIT_LIFT).min(MAX_HIT_LIFT - rising).max(0.0);
+                let knock = dir * a.knockback + Vec2::new(0.0, lift);
                 if ti < np {
                     if self.players[ti].parrying() {
                         self.reflect(i, ti, owner);

@@ -44,7 +44,9 @@ use crate::wire::{Kind, Reader, Writer};
 ///    HORDE SKILL rule), piercing and growing bullets (a `pierce` projectile column), body size,
 ///    regeneration, delayed damage, revives, `FreezeArea`, `Blink` and `Cloak` (cloaked players are
 ///    hidden from homing, zaps and bots). Card effects are hashed only when in use.
-pub const SIM_VERSION: u32 = 10;
+/// 11: movement and gun feel. Every shot pushes the shooter back, bullet hits knock harder and
+///    pop the target up, speed above running pace carries, and holding jump floats at the apex.
+pub const SIM_VERSION: u32 = 11;
 
 /// How an online match's packets travel. Each route has its own player cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

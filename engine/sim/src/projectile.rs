@@ -118,7 +118,7 @@ impl ProjectileArchetype {
             lifetime: 3.0,
             restitution: 0.9,
             bounce_speed: 1.0,
-            knockback: 7.0,
+            knockback: 10.0,
             trail: 0.06,
             glow: 1.0,
             style: 0,

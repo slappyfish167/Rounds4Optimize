@@ -66,6 +66,10 @@ struct PlayerInst {
     d: [f32; 4],
     /// spawn scale, spawn glow, recent-damage HP fraction, unused
     e: [f32; 4],
+    /// left foot.xy, right foot.xy, relative to the player position
+    f: [f32; 4],
+    /// free hand.xy, unused
+    g: [f32; 4],
 }
 
 const PLAYER_STRIDE: u64 = std::mem::size_of::<PlayerInst>() as u64;
@@ -93,11 +97,11 @@ pub struct PostSettings {
 impl Default for PostSettings {
     fn default() -> Self {
         Self {
-            chromatic_aberration: 0.0012,
-            bloom_intensity: 0.5,
+            chromatic_aberration: 0.0024,
+            bloom_intensity: 0.8,
             exposure: 1.0,
             grain: 0.008,
-            vignette: 0.38,
+            vignette: 0.5,
             bloom_threshold: 1.0,
             bloom_knee: 0.5,
         }
@@ -366,7 +370,7 @@ impl Renderer {
             Some(instance_layout(4, &meta_attr)),
         ];
         let rect_attr = wgpu::vertex_attr_array![0 => Float32x4];
-        let player_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
+        let player_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
         let flash_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
         let text_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
 
@@ -456,7 +460,6 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("nearest"), ..Default::default() });
 
         // Font atlas.
         let atlas = crate::text::build_atlas();
@@ -481,7 +484,7 @@ impl Renderer {
             layout: &tex_bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&font_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&nearest_sampler) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&linear_sampler) },
             ],
         });
 
@@ -790,17 +793,18 @@ impl Renderer {
             }
         }
         let with_a = |c: [f32; 4], a: f32| [c[0], c[1], c[2], a];
-        // [dark, mid, light, block, block_top]: per map for the shapes theme.
+        // [backdrop dark, mid, light, block dark, mid, light]: per map for the shapes theme.
         let fam = theme.colors_for(world.map_index);
         Palette {
             owner,
             arch,
-            map_fill: hex(fam[3]),
-            map_rim: hex(fam[4]),
+            map_fill: hex(fam[4]),
+            map_rim: hex(fam[5]),
             outline: hex(Style::INK),
             bg_a: hex(fam[1]),
             bg_b: hex(fam[0]),
-            map_fx: with_a(hex(theme.block_streak), theme.streaks),
+            // Classic: streak colour + amount. Shapes: the dark block shade.
+            map_fx: with_a(hex(fam[3]), theme.streaks),
             // Classic: light shaft colour + strength. Shapes: the light shade.
             bg_shaft: with_a(hex(fam[2]), theme.shaft_strength),
             style: [theme.shadow_strength, 7.0, 1.0 - theme.shapes, casters as f32],
@@ -1061,7 +1065,7 @@ impl Renderer {
         let dens = Self::density(world.projectiles.len());
         self.vfx.set_density(dens);
         let bloom_k = self.vfx.params.bloom_mult * self.vfx.budget.bloom_factor();
-        let ca = p.chromatic_aberration + self.vfx.juice.pulse() * 0.006;
+        let ca = p.chromatic_aberration + self.vfx.juice.pulse() * 0.005;
         let globals = Globals {
             view,
             screen: [w, h, 1.0 / w, 1.0 / h],
@@ -1125,6 +1129,8 @@ impl Renderer {
                     a.hp_lag,
                     if custom { self.avatar.bar_height(pl.index as usize, sc.y) } else { 0.0 },
                 ],
+                f: a.feet(),
+                g: [a.hand.x, a.hand.y, 0.0, 0.0],
             };
             np += 1;
         }

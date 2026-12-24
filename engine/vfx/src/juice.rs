@@ -34,6 +34,11 @@ pub fn noise1(x: f32, seed: u32) -> f32 {
     a + (b - a) * u
 }
 
+/// Launch speed (m/s) per metre of kick, matched to the kick spring in `update`.
+const KICK_GAIN: f32 = 46.0;
+/// Largest combined camera kick (m).
+const MAX_KICK: f32 = 0.6;
+
 /// Tunables.
 #[derive(Clone, Copy, Debug)]
 pub struct JuiceParams {
@@ -53,7 +58,7 @@ pub struct JuiceParams {
 
 impl Default for JuiceParams {
     fn default() -> Self {
-        Self { max_shake: 0.55, shake_freq: 24.0, trauma_decay: 1.6, max_hitstop: 0.12, hitstop_cooldown: 0.09, max_zoom: 0.05 }
+        Self { max_shake: 0.75, shake_freq: 24.0, trauma_decay: 1.6, max_hitstop: 0.14, hitstop_cooldown: 0.09, max_zoom: 0.05 }
     }
 }
 
@@ -81,6 +86,8 @@ pub struct Juice {
     zoom_vel: f32,
     focus: Vec2,
     pulse: f32,
+    kick: Vec2,
+    kick_vel: Vec2,
     /// Scale applied to new shake / punch / pulse (accessibility, sliders).
     pub shake_scale: f32,
     pub punch_scale: f32,
@@ -106,6 +113,8 @@ impl Juice {
             zoom_vel: 0.0,
             focus: Vec2::ZERO,
             pulse: 0.0,
+            kick: Vec2::ZERO,
+            kick_vel: Vec2::ZERO,
             shake_scale: 1.0,
             punch_scale: 1.0,
             pulse_scale: 1.0,
@@ -173,6 +182,12 @@ impl Juice {
         self.focus = focus;
     }
 
+    /// Directional camera kick: shoves the view about `v` metres and springs back.
+    /// The total is capped, so rapid fire leans the camera instead of throwing it.
+    pub fn kick(&mut self, v: Vec2) {
+        self.kick_vel = (self.kick_vel + v * self.shake_scale * KICK_GAIN).clamp_length_max(MAX_KICK * KICK_GAIN);
+    }
+
     /// Short chromatic-aberration / flash pulse, capped at `cap` (<= 1).
     pub fn add_pulse_capped(&mut self, amount: f32, cap: f32) {
         let cap = cap.clamp(0.0, 1.0);
@@ -202,6 +217,13 @@ impl Juice {
         self.zoom += self.zoom_vel * dt;
         self.zoom = self.zoom.clamp(-0.02, self.params.max_zoom);
         self.pulse *= (-dt * 9.0).exp();
+        // Short steps keep the stiff kick spring stable at low frame rates.
+        let n = (dt / 0.008).ceil().max(1.0);
+        let h = dt / n;
+        for _ in 0..n as u32 {
+            self.kick_vel += (self.kick * -520.0 - self.kick_vel * 30.0) * h;
+            self.kick += self.kick_vel * h;
+        }
     }
 
     /// Shake offset in world metres for the current time.
@@ -219,7 +241,7 @@ impl Juice {
         let z = self.zoom.max(0.0);
         // Pull the view toward the punch focus in proportion to the zoom.
         let pull = (self.focus - centre) * (z * 2.2);
-        CameraFx { offset: self.shake_offset() + pull, zoom: 1.0 + z }
+        CameraFx { offset: self.shake_offset() + self.kick + pull, zoom: 1.0 + z }
     }
 
     pub fn reset(&mut self) {
@@ -343,6 +365,28 @@ mod tests {
         assert!(!j.hit_stop(0.1, true));
         j.add_trauma(1.0);
         assert!((j.trauma() - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn kick_moves_the_camera_its_way_and_settles() {
+        for dt in [1.0 / 144.0, 1.0 / 60.0, 1.0 / 20.0] {
+            let mut j = Juice::new();
+            for _ in 0..50 {
+                j.kick(Vec2::new(0.4, 0.0));
+            }
+            let mut peak = 0.0f32;
+            for _ in 0..200 {
+                j.update(dt);
+                peak = peak.max(j.camera(Vec2::ZERO).offset.x);
+            }
+            assert!(peak > 0.2 && peak < MAX_KICK * 1.3, "peak {peak} at dt {dt}");
+            assert!(j.camera(Vec2::ZERO).offset.length() < 1e-2, "settles at dt {dt}");
+        }
+        let mut off = Juice::new();
+        off.shake_scale = 0.0;
+        off.kick(Vec2::X);
+        off.update(0.016);
+        assert_eq!(off.camera(Vec2::ZERO).offset, Vec2::ZERO, "no kick with shake off");
     }
 
     #[test]

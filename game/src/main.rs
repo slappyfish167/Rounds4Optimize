@@ -8,6 +8,7 @@
 //!   stackshot --novsync             uncapped frame rate
 //!   stackshot --theme ice           map skin: shapes (default), slate-pink, ice, sand   [T cycles]
 //!   stackshot --shot out.png [--ticks 600] [--size 1920x1080] [--shot-frames 24]   headless screenshot
+//!   stackshot --shot 'f{n}.png' --shot-frames 180   save every live frame (60 fps), for clips
 //!   stackshot --quality low|medium|high|insane      VFX quality preset (F4 cycles at runtime)
 //!   stackshot --particles 1000000                   particle soak test (keeps ~N particles alive)
 //!   stackshot --vfx-off lights,decals,distortion,particles,shake   disable effect categories (A/B costs)
@@ -836,6 +837,15 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
     // Live frames at 60 fps (2 ticks each); with `--shot-frames 0` just two final frames.
     let frames = args.shot_frames.max(2);
     let mut gpu_ms = 0.0;
+    let save = |path: &str| -> Result<(), Box<dyn std::error::Error>> {
+        let px = capture.read_rgba(&gpu);
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&px)?;
+        Ok(())
+    };
+    let sequence = path.contains("{n}");
     for f in 0..frames {
         if args.shot_frames > 0 {
             for _ in 0..2 {
@@ -845,7 +855,10 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
             renderer.vfx.update(1.0 / 60.0, 0.0);
         }
         perf.sim_ms = (sim_s * 1e3 / ticks_done.max(1) as f64) as f32;
-        gpu_ms = frame(&mut renderer, &world, &visuals, &mut perf, 1.0, f + 1 == frames)?;
+        gpu_ms = frame(&mut renderer, &world, &visuals, &mut perf, 1.0, sequence || f + 1 == frames)?;
+        if sequence {
+            save(&path.replace("{n}", &format!("{f:04}")))?;
+        }
     }
     if let Some(path) = &args.audio_dump {
         ss_audio::write_wav(std::path::Path::new(path), 48_000, &pcm)?;
@@ -854,12 +867,9 @@ fn headless_shot(args: &Args, path: &str) -> Result<(), Box<dyn std::error::Erro
         println!("wrote {path}: {:.1} s, peak {peak:.3}, rms {rms:.4}", pcm.len() as f32 / 96_000.0);
         println!("{}", audio.line());
     }
-    let px = capture.read_rgba(&gpu);
-    let file = std::fs::File::create(path)?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?.write_image_data(&px)?;
+    if !sequence {
+        save(path)?;
+    }
     let v = &renderer.vfx;
     println!(
         "wrote {path}: {w}x{h}, adapter {adapter}, {} ticks in {:.2}s (sim {:.3} ms/tick avg), {} projectiles, last frame (submit+wait) {:.1} ms, {} draws",

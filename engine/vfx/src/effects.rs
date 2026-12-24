@@ -425,6 +425,8 @@ pub struct EffectDef {
     pub hitstop_force: bool,
     pub punch: f32,
     pub pulse: f32,
+    /// Camera kick along the event direction (metres; negative = against it).
+    pub kick: f32,
     pub priority: Priority,
 }
 
@@ -443,6 +445,7 @@ impl EffectDef {
             hitstop_force: false,
             punch: 0.0,
             pulse: 0.0,
+            kick: 0.0,
             priority: Priority::Normal,
         }
     }
@@ -461,7 +464,10 @@ pub fn default_effects() -> Vec<EffectDef> {
     v.push(EffectDef {
         emits: vec![e(em::MUZZLE_SPARK, 2.5, 1.5, Along), e(em::MUZZLE_PUFF, 1.0, 0.8, Along)],
         mag_clamp: [1.0, 5.0],
-        light: Some(LightDef { radius: 2.4, intensity: 0.55, life: 0.07, per_mag: 0.0, white: 0.3 }),
+        light: Some(LightDef { radius: 3.4, intensity: 1.0, life: 0.09, per_mag: 0.0, white: 0.5 }),
+        trauma: 0.10,
+        trauma_cap: 0.28,
+        kick: -0.12,
         ..EffectDef::empty()
     });
     // Impact: bullet hit the map. Sampled under load.
@@ -488,11 +494,12 @@ pub fn default_effects() -> Vec<EffectDef> {
         decals: vec![DecalDef { kind: DecalKind::Ink, radius: 0.4, per_mag: 0.15, satellites: 3, scatter: 0.9, alpha: 0.95 }],
         light: Some(LightDef { radius: 3.4, intensity: 1.4, life: 0.16, per_mag: 0.0, white: 0.5 }),
         shock: Some(ShockDef { radius: 2.2, strength: 0.1, life: 0.3, per_mag: 0.05, min_mag: 0.6 }),
-        trauma: 0.3,
-        trauma_cap: 0.5,
-        hitstop: 0.035,
-        pulse: 0.3,
-        punch: 0.15,
+        trauma: 0.42,
+        trauma_cap: 0.65,
+        hitstop: 0.05,
+        pulse: 0.5,
+        punch: 0.3,
+        kick: 0.3,
         priority: Priority::High,
         ..EffectDef::empty()
     });
@@ -527,12 +534,13 @@ pub fn default_effects() -> Vec<EffectDef> {
         ],
         light: Some(LightDef { radius: 7.5, intensity: 3.2, life: 0.6, per_mag: 0.4, white: 0.45 }),
         shock: Some(ShockDef { radius: 8.0, strength: 0.5, life: 0.6, per_mag: 0.15, min_mag: 0.0 }),
-        trauma: 0.85,
+        trauma: 1.0,
         trauma_cap: 1.0,
-        hitstop: 0.1,
+        hitstop: 0.13,
         hitstop_force: true,
-        punch: 1.0,
+        punch: 1.4,
         pulse: 1.0,
+        kick: 0.55,
         priority: Priority::High,
     });
     // Land: mag = impact speed.

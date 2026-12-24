@@ -709,6 +709,9 @@ impl Vfx {
         if fx.punch > 0.0 {
             self.juice.punch(fx.punch * dens, ev.pos);
         }
+        if fx.kick != 0.0 {
+            self.juice.kick(ev.dir.normalize_or_zero() * fx.kick * dens);
+        }
         if fx.pulse > 0.0 {
             self.juice.add_pulse_capped(fx.pulse * dens, if fx.hitstop_force { 1.0 } else { 0.5 * dens });
         }

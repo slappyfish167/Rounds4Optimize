@@ -18,7 +18,7 @@ Teams with timed rounds / sudden death ([report](#game-modes-ruleset-teams-timed
 
 ## Art direction (blob pass)
 
-Neon Ink evolved toward simple, friendly, readable shapes. Render-side only: the sim, collision and determinism are untouched.
+Neon Ink evolved toward simple, friendly, readable shapes. Collision and determinism are untouched.
 
 | Duel | Kill burst |
 |---|---|
@@ -26,13 +26,18 @@ Neon Ink evolved toward simple, friendly, readable shapes. Render-side only: the
 | **Block** (theme `ice`) | **50,000 projectiles**: players and bullets stay readable |
 | ![block](docs/media/art-block-ice.jpg) | ![50k](docs/media/art-stress.jpg) |
 
-- **Blob players:** wobbly flat neon bodies with faceted translucent shards (seeded per player), big oval eyes that follow the aim, a tiny mouth that reacts (neutral, "o" when firing, wavy when hurt, flat and narrowed when blocking, worried at low HP), a stubby hand with a simple gun, a jelly squash spring, and a thin ink outline. They are still drawn again after tonemapping so chaos never washes them out.
-- **Layered-shapes backdrop (default theme `shapes`):** three parallax layers of big circles, rounded squares and triangles in the dark, mid and light shades of one colour family. They drift, turn and keep sliding between shades, and every map gets its own family (dusk blue, ember, moss, grape, lagoon, amber, rose). Dark blocks with a tinted top face sit in front and still cast soft shadows.
-- **Chunky flat blocks:** one solid colour per map with a lighter top face, soft inner shading, chamfered free corners and cheap-noise streaks. Collision remains plain AABBs. Themes (`shapes`, plus the classic `slate-pink`, `ice` and `sand`) are data in `engine/render/src/color.rs`; add one by adding a `Theme` const.
-- **Navy backdrop with light:** diagonal light shafts, analytic shadow wedges cast by the blocks (no extra pass), drifting dust motes. The dot grid is gone.
-- **Rocket bullets:** capsule with a white-hot nose and a flickering owner-coloured flame. They collapse to plain dots when tiny or when the screen is crowded.
+- **Ball players with limbs:** round neon bodies on two walking legs, with bendy noodle arms: one holds the gun, the other swings free. Feet stay planted and step when the body moves on, trail in the air and brace on walls (all procedural, `visuals.rs`). Big oval eyes follow the aim, and a tiny mouth reacts (neutral, "o" when firing, wavy when hurt, flat and narrowed when blocking, worried at low HP). They are still drawn again after tonemapping so chaos never washes them out.
+- **Living blocks (default theme `shapes`):** the map blocks are windows onto layers of circles, rounded squares and triangles that drift, turn and keep sliding between three bright shades. Behind them the same shapes move in near-black shades of a contrasting colour, and a slow light from above throws long soft shadows off every block. Each map gets its own pair of colour families (ember on navy, lagoon on plum, orchid on teal, ice on maroon, gold on moss, coral on indigo, leaf on slate). Collision remains plain AABBs. Themes (`shapes`, plus the classic flat `slate-pink`, `ice` and `sand`) are data in `engine/render/src/color.rs`; add one by adding a `Theme` const.
+- **Classic themes, navy backdrop with light:** diagonal light shafts, analytic shadow wedges cast by the blocks (no extra pass), drifting dust motes. The dot grid is gone.
+- **Glowing bullets:** a bright ball with a white-hot nose, a short flame and a long trail in the owner's colour. They collapse to plain dots when tiny or when the screen is crowded.
 - **Explosions as blob clusters:** bursts are overlapping soft discs fading white-hot, yellow, owner colour, plus hair-thin streak sparks. Kills add a second cluster, a hot core, a streak spray and a shockwave ring.
-- **Calmer post:** less bloom (only neon blooms), almost no grain, half the chromatic aberration. ACES and a slight vignette stay.
+- **Punchy post:** strong bloom on neon, a vignette, and colour fringing that spikes on hits and kills. ACES tonemapping and light grain.
+- **Heavy hits:** shots push the shooter back and kick the camera, hits launch the target, and kills freeze, zoom and shake the screen. Shake and flash follow the accessibility sliders.
+- **Text:** Fredoka (SIL OFL) from a distance-field atlas, sharp at every size (`tools/font/gen_atlas.py`).
+
+![before and after](docs/media/style-living-blocks-before-after.jpg)
+
+![in motion](docs/media/style-living-blocks.gif)
 
 Everything is original: the shapes, faces, palette and names are ours; the references only informed the qualities (simplicity, blob silhouettes, circle-cluster explosions).
 
