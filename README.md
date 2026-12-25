@@ -233,9 +233,24 @@ colours, including **P** (the player's own team colour), and can be flipped, mir
   player) over the LDR player pass. The HP bar rises over tall hats so it stays readable.
 - Headless: `stackshot --shot c.png --screen creator`, or `--looks` to dress every player in a match screenshot.
 
+## Maps: slopes, tilted blocks and open arenas
+
+![12 new maps](docs/media/maps-slopes.jpg)
+
+- **Tilted blocks** (`tilted` in the map files): ramps, roofs, diamonds and big blocks at any angle. Players walk up and down slopes to
+  about 53 degrees at normal speed and slide off steeper ones, shots bounce along the true angle, boxes slide down, and shadows and
+  decals follow. On maps with tilted blocks the body is a circle against them and stays a square against flat blocks.
+- **Open arenas** (`open: true`): no walls or ceiling. The sides and the bottom glow red; touching one costs 25 HP (blockable) and throws
+  you back in. Lobbed shots may leave the top of the screen and come back down.
+- **12 new maps**: Rooftops, Halfpipe, Switchback, Archipelago, Windmill, Peaks, Shards, Landslide, Canopy, Broken Bridge, Slipway and
+  Tumbledown. The 24 maps below were all opened up and got slopes and extra steps where the walls used to be the only way up.
+  Foundry keeps its walls.
+- Bots walk slopes, jump gaps, steer back over ground, and wander off to find a new angle when they lose sight of everyone.
+- `SIM_VERSION` 12. Closed maps with only flat blocks simulate exactly as before (golden checksums unchanged).
+
 ## Maps: 24 new arenas, physics boxes and sawblades
 
-![the 24 new maps](docs/media/maps.jpg)
+![the 24 maps](docs/media/maps.jpg)
 
 Foundry now has 24 siblings (pick one in the match menu, or `--map <name>`). Two new interactive map features, available to mod maps too:
 
@@ -253,7 +268,7 @@ Foundry now has 24 siblings (pick one in the match menu, or `--map <name>`). Two
 |---|---|---|
 | Avalanche | crates, steel, barrels | Steel and crates perch on high shelves. Knock them down onto whoever is below. |
 | Box Fort | crates, steel | Each side starts behind a crate fort. Blow a hole in theirs. |
-| Buzzsaw Run | crates, saws | A low corridor with blades running the floor and ceiling. Keep moving. |
+| Buzzsaw Run | crates, saws | A long bridge with blades running along it and overhead. Keep moving. |
 | Crate Yard | crates, steel, barrels | A loading yard full of crates and steel. Push your cover around, or knock it down on someone. |
 | Crossfire | crates, saws | Two blades cut diagonal paths that cross in the middle. |
 | Grinder | crates, saws | A big blade spins at the bottom of the centre pit. Don't get knocked in. |

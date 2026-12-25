@@ -139,8 +139,22 @@ can make a silly build; it can't make the game lock up.
 ```
 
 Validation: size range, at most 256 rects, no rect thinner than the collision minimum, 1 to 16 spawns, every spawn inside the map and
-not inside a solid. Build the outer walls yourself (the example map's first four rects).
+not inside a solid. Build the outer walls yourself (the example map's first four rects), or leave them out with `open: true`.
 Select with `--map <name prefix>`.
+
+**Slopes, tilted blocks and open arenas** (optional):
+
+```ron
+  open: true,                                 // no walls: see below
+  tilted: [(13.6, 2.3, 8.2, 1.0, 30.0)],      // (centre x, centre y, width, height, degrees counter-clockwise)
+```
+
+Players walk up and down surfaces up to about 53 degrees at their normal speed and slide off steeper ones; shots bounce along the true
+angle, and boxes slide down from about 25 degrees. A slope may end up to about 0.2 m above or below the platform it leads to. Tilted
+blocks count toward the 256-rect limit and have the same minimum thickness; keep rects + tilted at 32 or fewer, because the renderer
+shades and casts shadows from the first 32. In an `open` arena the left, right and bottom edges of `size` cost 25 HP (blockable) and throw
+the player back in, shots fly out, and boxes that fall out are gone for the round. Leave 2 m or more between the platforms and the sides,
+and no more than about 4 m between one level and the next, since there are no side walls to climb.
 
 **Spawns and big lobbies.** Matches have up to 16 players. Declare 16 spawns for a map that should host full lobbies (spread them out:
 players 1 and 2 are the duel, 1 to 4 the classic match, so put the best spots first). A map with fewer spawns still works: player `i`
@@ -151,7 +165,7 @@ so nobody starts stacked on someone else. When a match has more players than the
 Maps may also declare `zones: [(x, y), ...]` (at most 8): the objective spots for King of the Hill and mod modes, most central first.
 Without it the spots are derived from the platforms (the centre top of every platform at least 3 m wide, most central first).
 
-**Physics boxes and sawblades** (optional; the 24 built-in maps in [`assets/maps/`](assets/maps/) use the same format):
+**Physics boxes and sawblades** (optional; the 36 built-in maps in [`assets/maps/`](assets/maps/) use the same format):
 
 ```ron
   crates:  [(10.0, 1.0, 1.0, 1.0)],          // wooden crates, (x, y, w, h): bottom-left corner + size

@@ -39,7 +39,9 @@ fn every_builtin_map_plays_deterministically() {
         let (inputs, sums) = play(&map, 5, 3000, |w| {
             for (k, p) in w.props.iter().enumerate().filter(|(_, p)| p.alive) {
                 let c = p.rect.center();
-                assert!(c.x > 0.0 && c.y > 0.0 && c.x < size.x && c.y < size.y, "{}: prop {k} left the arena: {:?}", map.name, p.rect);
+                // Boxes may fall out of an open arena; they are removed a little way out.
+                let m = if map.open { 4.5 } else { 0.0 };
+                assert!(c.x > -m && c.y > -m && c.x < size.x + m && c.y < size.y, "{}: prop {k} left the arena: {:?}", map.name, p.rect);
                 if p.dynamic {
                     let h = (p.rect.max - p.rect.min) * 0.5 - Vec2::splat(0.1);
                     assert!(!w.map.aabb_hits(c, h), "{}: box {k} sank into the map at {:?}", map.name, p.rect);

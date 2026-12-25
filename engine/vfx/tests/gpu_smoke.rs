@@ -36,7 +36,7 @@ impl Rig {
             &queue,
             wgpu::TextureFormat::Rgba16Float,
             Vec2::new(40.0, 22.5),
-            &[[10.0, 5.0, 20.0, 6.0]],
+            &[[[10.0, 5.0, 20.0, 6.0], [1.0, 0.0, 0.0, 0.0]]],
             640,
             360,
             vfx.params.particle_capacity,

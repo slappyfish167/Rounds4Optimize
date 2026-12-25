@@ -13,6 +13,10 @@ use ss_core::time::DT;
 
 use crate::map::{MAX_SUBSTEP_TRAVEL, Map, Rect, push_circle_out};
 
+/// Open maps have no ceiling: lobbed shots may rise this far above the arena and still
+/// come back down (m).
+const OPEN_SKY: f32 = 12.0;
+
 /// Per-tick flags (column `flags`).
 pub mod flag {
     pub const BOUNCED: u16 = 1;
@@ -534,6 +538,7 @@ impl ProjectilePool {
             hit_n,
             gravity: w.gravity,
             bounds: w.map.size,
+            sky: if w.map.open { OPEN_SKY } else { 1.0 },
             tick: w.tick,
         };
         let nchunks = n.div_ceil(CHUNK);
@@ -601,6 +606,8 @@ struct StepCtx<'a> {
     hit_n: [u8; MAX_OWNERS],
     gravity: f32,
     bounds: Vec2,
+    /// How far above the map shots live on.
+    sky: f32,
     tick: u32,
 }
 
@@ -756,7 +763,7 @@ fn step_slice(
         }
         bounces[i] = b;
 
-        if p.x < -1.0 || p.y < -1.0 || p.x > ctx.bounds.x + 1.0 || p.y > ctx.bounds.y + 1.0 {
+        if p.x < -1.0 || p.y < -1.0 || p.x > ctx.bounds.x + 1.0 || p.y > ctx.bounds.y + ctx.sky {
             f |= flag::DEAD;
         }
 

@@ -326,6 +326,14 @@ const CRUSH_DAMAGE_PER_MS: f32 = 3.5;
 const CRUSH_MAX_DAMAGE: f32 = 45.0;
 
 // Sawblades.
+/// Pull down a slope on a box, in gravities: enough to beat friction from about 25 degrees.
+const SLOPE_SLIDE: f32 = 1.4;
+/// Open arenas: what touching the edge costs, and how it throws you back.
+const EDGE_DAMAGE: f32 = 25.0;
+const EDGE_LIFT: f32 = 26.0;
+const EDGE_KICK: f32 = 18.0;
+const EDGE_HOP: f32 = 9.0;
+const EDGE_NUDGE: f32 = 4.0;
 const SAW_DAMAGE: f32 = 22.0;
 const SAW_KNOCK: f32 = 15.0;
 const SAW_LIFT: f32 = 5.0;
@@ -932,6 +940,7 @@ impl World {
             self.update_hazards();
             self.update_props(&pushes);
             self.update_saws(fighting);
+            self.arena_edges(fighting);
             if let Some(stress) = self.stress.clone() {
                 self.stress_spawn(&stress);
             }
@@ -1393,12 +1402,8 @@ impl World {
                     return RayHit::Player(j);
                 }
             }
-            let solid = self
-                .map
-                .rects
-                .iter()
-                .chain(self.prop_rects.iter())
-                .any(|r| p.x > r.min.x && p.x < r.max.x && p.y > r.min.y && p.y < r.max.y);
+            let solid =
+                self.map.contains(p) || self.prop_rects.iter().any(|r| p.x > r.min.x && p.x < r.max.x && p.y > r.min.y && p.y < r.max.y);
             if solid {
                 return RayHit::Terrain(from + dir * ((k as f32 - 1.0) * step));
             }
@@ -1871,6 +1876,10 @@ impl World {
                 p.vel.x = if p.vel.x > 0.0 { (p.vel.x - f).max(0.0) } else { (p.vel.x + f).min(0.0) };
             }
             p.vel = p.vel.clamp(Vec2::splat(-PROP_MAX_SPEED), Vec2::splat(PROP_MAX_SPEED));
+            if grounded && let Some(n) = self.prop_slope(c, half) {
+                // On a slope: slide down it.
+                p.vel.x += n.x * gravity * SLOPE_SLIDE * DT;
+            }
             if p.vel.x != 0.0 && self.prop_move_axis(k, &mut c, half, p.vel.x * DT, true).is_some() {
                 p.vel.x *= -0.15;
             }
@@ -1899,6 +1908,16 @@ impl World {
         self.rebuild_prop_rects();
     }
 
+    /// Normal of the tilted block a box at `c` rests on, if any.
+    fn prop_slope(&self, c: Vec2, half: Vec2) -> Option<Vec2> {
+        let probe = c - Vec2::new(0.0, 0.03);
+        self.map.tilted.iter().filter(|t| t.overlaps_aabb(probe, half)).find_map(|t| {
+            let (a, b, n) = t.top_face();
+            let x = c.x.clamp(a.x, b.x);
+            t.height_at(x).filter(|&h| c.y > h).map(|_| n)
+        })
+    }
+
     /// Would prop `k`, centred at `c`, overlap the map, another live box or a living player?
     fn prop_solid_at(&self, k: usize, c: Vec2, half: Vec2) -> bool {
         self.map.aabb_hits(c, half)
@@ -1917,6 +1936,7 @@ impl World {
             c.y += delta;
         }
         let mut hit = None;
+        let mut tilt_hit = false;
         let mut stop = |min: Vec2, max: Vec2, what: PropTouch, c: &mut Vec2| {
             let r = Rect { min, max };
             // Only solids it was already deep inside are skipped (a box resting on a
@@ -1934,6 +1954,23 @@ impl World {
         for r in &self.map.rects {
             stop(r.min, r.max, PropTouch::Map, c);
         }
+        for t in &self.map.tilted {
+            // Turned blocks have no flush side: go as far as fits.
+            if !t.overlaps_aabb(*c, half) || t.overlaps_aabb(old, half - Vec2::splat(crate::map::BOX_TOUCH * 2.0)) {
+                continue;
+            }
+            let (mut free, mut full) = (old, *c);
+            for _ in 0..8 {
+                let mid = (free + full) * 0.5;
+                if t.overlaps_aabb(mid, half) {
+                    full = mid;
+                } else {
+                    free = mid;
+                }
+            }
+            *c = free;
+            tilt_hit = true;
+        }
         for (o, q) in self.props.iter().enumerate() {
             if o != k && q.alive {
                 stop(q.rect.min, q.rect.max, PropTouch::Prop, c);
@@ -1944,7 +1981,7 @@ impl World {
                 stop(pl.pos - PLAYER_HALF, pl.pos + PLAYER_HALF, PropTouch::Player(j), c);
             }
         }
-        hit
+        hit.or(tilt_hit.then_some(PropTouch::Map))
     }
 
     // ------------------------------------------------------------------ sawblades
@@ -1999,6 +2036,53 @@ impl World {
                     );
                 }
                 self.hurt_prop(k, SAW_PROP_DPS * DT, pr.last_by, 0);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ open arenas
+
+    /// Maps without walls: the left, right and bottom edges hurt (blockable) and throw
+    /// the player back toward the middle. The top is just the end of the sky.
+    fn arena_edges(&mut self, fighting: bool) {
+        if !self.map.open {
+            return;
+        }
+        let (size, h) = (self.map.size, PLAYER_HALF);
+        for i in 0..self.players.len() {
+            let p = &mut self.players[i];
+            if !p.alive {
+                continue;
+            }
+            if p.pos.y > size.y - h.y {
+                p.pos.y = size.y - h.y;
+                p.vel.y = p.vel.y.min(0.0);
+            }
+            let inward = if p.pos.y < h.y {
+                Vec2::Y
+            } else if p.pos.x < h.x {
+                Vec2::X
+            } else if p.pos.x > size.x - h.x {
+                Vec2::NEG_X
+            } else {
+                continue;
+            };
+            p.pos = p.pos.clamp(h, size - h);
+            p.vel = if inward.y > 0.0 {
+                let mid = if p.pos.x < size.x * 0.5 { 1.0 } else { -1.0 };
+                Vec2::new(p.vel.x * 0.4 + mid * EDGE_NUDGE, EDGE_LIFT)
+            } else {
+                Vec2::new(inward.x * EDGE_KICK, p.vel.y.max(EDGE_HOP))
+            };
+            p.dash_timer = 0.0;
+            p.grapple = None;
+            p.grounded = false;
+            p.coyote = 0.0;
+            p.air_jumps_left = p.tuning.air_jumps;
+            let at = p.pos - inward * h.x;
+            self.visuals.push(self.tick, VisualKind::Impact, i as u8, at, inward, 1.6);
+            if fighting {
+                self.damage_player(i, EDGE_DAMAGE, NO_PLAYER, inward * 0.5, 0, Dmg::Area);
             }
         }
     }
@@ -2614,7 +2698,7 @@ impl World {
         for k in 1..=steps {
             let q = from + dir * (dist * k as f32 / steps as f32);
             let out = q.x < PLAYER_HALF.x || q.y < PLAYER_HALF.y || q.x > size.x - PLAYER_HALF.x || q.y > size.y - PLAYER_HALF.y;
-            if out || self.map.aabb_hits(q, PLAYER_HALF) || self.prop_rects.iter().any(|r| r.overlaps_aabb(q, PLAYER_HALF)) {
+            if out || self.map.body_hits(q) || self.prop_rects.iter().any(|r| r.overlaps_aabb(q, PLAYER_HALF)) {
                 break;
             }
             to = q;
@@ -3439,7 +3523,13 @@ impl World {
             .map
             .rects
             .iter()
-            .filter(|r| r.max.x - r.min.x >= 2.0 && r.min.y > 0.5 && r.max.y < size.y - 1.5 && r.min.x > 0.5 && r.max.x < size.x - 0.5)
+            .filter(|r| {
+                r.max.x - r.min.x >= 2.0
+                    && (r.min.y > 0.5 || self.map.open)
+                    && r.max.y < size.y - 1.5
+                    && r.min.x > 0.5
+                    && r.max.x < size.x - 0.5
+            })
             .copied()
             .collect();
         let floor = Rect::new(1.0, 0.0, size.x - 1.0, 1.0);
@@ -3451,14 +3541,19 @@ impl World {
         while placed < 8 && tries < 200 {
             tries += 1;
             let barrel = placed % 2 == 1;
-            let k = (self.rng.next_u32() as usize) % (platforms.len() + 2);
+            // Open maps have no wall-to-wall floor: only their own platforms count.
+            let floors = if self.map.open { 0 } else { 2 };
+            if platforms.len() + floors == 0 {
+                break;
+            }
+            let k = (self.rng.next_u32() as usize) % (platforms.len() + floors);
             let base = if k >= platforms.len() { floor } else { platforms[k] };
             let (w, h) = if barrel { (0.7, 0.9) } else { (1.0, 1.0) };
             let x = self.rng.range(base.min.x + 0.2, (base.max.x - w - 0.2).max(base.min.x + 0.21));
             let rect = Rect::new(x, base.max.y, x + w, base.max.y + h);
             let c = rect.center();
             let near_spawn = self.map.spawns[..n_spawns].iter().any(|s| s.distance_squared(c) < 3.0 * 3.0);
-            let blocked = self.map.rects.iter().any(|r| r.overlaps_aabb(c, (rect.max - rect.min) * 0.5))
+            let blocked = self.map.aabb_hits(c, (rect.max - rect.min) * 0.5)
                 || self.props.iter().any(|p| p.rect.overlaps_aabb(c, (rect.max - rect.min) * 0.5 + Vec2::splat(0.3)));
             if near_spawn || blocked {
                 continue;

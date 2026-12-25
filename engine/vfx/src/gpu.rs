@@ -37,6 +37,7 @@ struct FrameU {
     map: [f32; 4],
     owners: [[f32; 4]; crate::vfx::OWNER_SLOTS],
     rects: [[f32; 4]; MAX_RECTS],
+    turns: [[f32; 4]; MAX_RECTS],
 }
 
 /// Values the renderer hands to the VFX passes each frame.
@@ -225,7 +226,7 @@ impl VfxGpu {
         queue: &wgpu::Queue,
         hdr_format: wgpu::TextureFormat,
         arena: Vec2,
-        rects: &[[f32; 4]],
+        rects: &[[[f32; 4]; 2]],
         width: u32,
         height: u32,
         capacity: u32,
@@ -375,7 +376,8 @@ impl VfxGpu {
         let mut frame_template = FrameU::zeroed();
         frame_template.map = [arena.x, arena.y, rects.len().min(MAX_RECTS) as f32, 0.0];
         for (i, r) in rects.iter().take(MAX_RECTS).enumerate() {
-            frame_template.rects[i] = *r;
+            frame_template.rects[i] = r[0];
+            frame_template.turns[i] = r[1];
         }
         let frame_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vfx frame"),
@@ -582,12 +584,14 @@ impl VfxGpu {
         self.init_pending = true;
     }
 
-    /// Update the arena mapping / map rectangles (decal mask).
-    pub fn set_map(&mut self, arena: Vec2, rects: &[[f32; 4]]) {
+    /// Update the arena mapping / map blocks (decal mask): each is a rect (min, max) and
+    /// its turn about the centre (cos, sin).
+    pub fn set_map(&mut self, arena: Vec2, rects: &[[[f32; 4]; 2]]) {
         self.frame_template.map = [arena.x, arena.y, rects.len().min(MAX_RECTS) as f32, 0.0];
         self.frame_template.rects = [[0.0; 4]; MAX_RECTS];
         for (i, r) in rects.iter().take(MAX_RECTS).enumerate() {
-            self.frame_template.rects[i] = *r;
+            self.frame_template.rects[i] = r[0];
+            self.frame_template.turns[i] = r[1];
         }
     }
 

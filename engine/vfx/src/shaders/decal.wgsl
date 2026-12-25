@@ -43,7 +43,11 @@ fn surface_mask(w: vec2<f32>) -> f32 {
     let n = u32(F.map.z);
     for (var i = 0u; i < n; i = i + 1u) {
         let r = F.rects[i];
-        if (w.x > r.x - 0.05 && w.x < r.z + 0.05 && w.y > r.y - 0.05 && w.y < r.w + 0.05) {
+        let u = F.turns[i];
+        let d = w - (r.xy + r.zw) * 0.5;
+        let l = abs(vec2<f32>(d.x * u.x + d.y * u.y, d.y * u.x - d.x * u.y));
+        let h = (r.zw - r.xy) * 0.5 + 0.05;
+        if (l.x < h.x && l.y < h.y) {
             return 1.0;
         }
     }

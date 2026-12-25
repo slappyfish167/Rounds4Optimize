@@ -4,7 +4,7 @@
 use glam::Vec2;
 use ss_sim::MAX_PLAYERS;
 use ss_sim::events::{VisualEvent, VisualKind};
-use ss_sim::player::Player;
+use ss_sim::player::{PLAYER_HALF, Player};
 use ss_sim::world::World;
 
 use crate::color::{OWNER_COLORS, Style, hex};
@@ -143,8 +143,10 @@ impl PlayerAnim {
                 } else {
                     f.lift = 0.0;
                 }
-                f.at.y = home.y;
                 f.at.x = f.at.x.clamp(home.x - MAX_STRIDE, home.x + MAX_STRIDE);
+                // On a slope each foot rests on the ground under it.
+                let n = p.ground_n;
+                f.at.y = home.y + PLAYER_HALF.y * (1.0 - 1.0 / n.y) - (f.at.x - p.pos.x) * n.x / n.y;
             } else {
                 let rest = if p.wall != 0 {
                     Vec2::new(p.wall as f32 * 0.36, -0.22 - side * 0.12)

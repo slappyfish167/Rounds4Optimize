@@ -14,20 +14,31 @@ fn vs_background(@builtin(vertex_index) vi: u32) -> FullscreenOut {
     return fullscreen(vi);
 }
 
+// `p` in the frame where block `k` stands upright.
+fn unturn(p: vec2<f32>, k: u32) -> vec2<f32> {
+    let u = P.turns[k];
+    let c = (P.rects[k].xy + P.rects[k].zw) * 0.5;
+    let d = p - c;
+    return c + vec2<f32>(d.x * u.x + d.y * u.y, d.y * u.x - d.x * u.y);
+}
+
 // 0..1: is `w` in the shadow of a block? Casts a ray toward the light and
 // intersects it with every shadow-casting rect (slab test).
-fn block_shadow(w: vec2<f32>) -> f32 {
+fn block_shadow(at: vec2<f32>) -> f32 {
     let n = u32(P.style.w);
     let len = P.style.y;
-    let inv = 1.0 / (-LIGHT_DIR);
     let reach = abs(LIGHT_DIR) * len;
     var s = 0.0;
     for (var k = 0u; k < n; k = k + 1u) {
         let r = P.rects[k];
+        let u = P.turns[k];
         // Cheap reject: the shadow only reaches `len` metres down-right of the rect.
-        if (w.x < r.x || w.x > r.z + reach.x || w.y > r.w || w.y < r.y - reach.y) {
+        if (u.y == 0.0 && (at.x < r.x || at.x > r.z + reach.x || at.y > r.w || at.y < r.y - reach.y)) {
             continue;
         }
+        let w = unturn(at, k);
+        let l = -LIGHT_DIR;
+        let inv = 1.0 / (vec2<f32>(l.x * u.x + l.y * u.y, l.y * u.x - l.x * u.y) + vec2<f32>(1e-5));
         let t0 = (r.xy - w) * inv;
         let t1 = (r.zw - w) * inv;
         let tmin = max(min(t0.x, t1.x), min(t0.y, t1.y));
@@ -156,17 +167,19 @@ fn key_light(t: f32) -> vec2<f32> {
 
 // Shadow of the blocks from a point light: 0 = lit, 1 = dark. The edge softens
 // with distance from the block.
-fn point_shadow(w: vec2<f32>, l: vec2<f32>) -> f32 {
+fn point_shadow(at: vec2<f32>, l: vec2<f32>) -> f32 {
     let n = u32(P.style.w);
-    let dv = l - w;
+    let dv = l - at;
     let len = length(dv);
-    let inv = 1.0 / (dv + vec2<f32>(1e-5));
     var s = 0.0;
     for (var k = 0u; k < n; k = k + 1u) {
         let r = P.rects[k];
-        if (r.w < w.y) {
+        let u = P.turns[k];
+        if (u.y == 0.0 && r.w < at.y) {
             continue; // the light is above everything: only higher blocks matter
         }
+        let w = unturn(at, k);
+        let inv = 1.0 / (vec2<f32>(dv.x * u.x + dv.y * u.y, dv.y * u.x - dv.x * u.y) + vec2<f32>(1e-5));
         let t0 = (r.xy - w) * inv;
         let t1 = (r.zw - w) * inv;
         let tmin = max(min(t0.x, t1.x), min(t0.y, t1.y));
@@ -199,8 +212,16 @@ fn fs_background(i: FullscreenOut) -> @location(0) vec4<f32> {
     if (P.info.w > 0.5) {
         var col = shapes_background(w, tt);
         // Outside the arena (narrow maps) the shapes sink into shadow.
-        if (w.x < 0.0 || w.y < 0.0 || w.x > P.info.x || w.y > P.info.y) {
-            col *= 0.45;
+        if (P.arena.x < 0.5) {
+            if (w.x < 0.0 || w.y < 0.0 || w.x > P.info.x || w.y > P.info.y) {
+                col *= 0.45;
+            }
+        } else {
+            // No walls: the sides and bottom, which hurt, glow faintly along the edge.
+            let e = min(min(w.x, P.info.x - w.x), w.y);
+            col *= mix(0.5, 1.0, smoothstep(-0.05, 0.05, e));
+            let pulse = 0.8 + 0.2 * sin(tt * 2.2 + (w.x + w.y) * 0.35);
+            col += vec3<f32>(0.55, 0.07, 0.10) * pulse * (0.13 * exp(-max(e, 0.0) * 2.4) * step(0.0, e) + 0.5 * smoothstep(0.07, 0.02, abs(e)));
         }
         return vec4<f32>(col, 1.0);
     }
@@ -246,12 +267,13 @@ const CHAMFER: f32 = 0.16;
 // Is `q` inside the map's solid shell or any rect (outside the map counts as solid)?
 fn solid_at(q: vec2<f32>) -> bool {
     if (q.x < 0.0 || q.y < 0.0 || q.x > P.info.x || q.y > P.info.y) {
-        return true;
+        return P.arena.x < 0.5;
     }
     let n = u32(P.info.z);
     for (var k = 0u; k < n; k = k + 1u) {
         let r = P.rects[k];
-        if (q.x > r.x && q.y > r.y && q.x < r.z && q.y < r.w) {
+        let l = unturn(q, k);
+        if (l.x > r.x && l.y > r.y && l.x < r.z && l.y < r.w) {
             return true;
         }
     }
@@ -259,16 +281,17 @@ fn solid_at(q: vec2<f32>) -> bool {
 }
 
 @vertex
-fn vs_rect(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> RectOut {
+fn vs_rect(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>, @location(1) u: vec4<f32>) -> RectOut {
     let c = quad_corner(vi);
     let centre = (r.xy + r.zw) * 0.5;
     let half = (r.zw - r.xy) * 0.5;
     let local = c * (half + vec2<f32>(EDGE_AA * 2.0));
     var o: RectOut;
-    o.clip = world_to_clip(centre + local);
+    let at = centre + vec2<f32>(local.x * u.x - local.y * u.y, local.x * u.y + local.y * u.x);
+    o.clip = world_to_clip(at);
     o.local = local;
     o.half = half;
-    o.world = centre + local;
+    o.world = at;
     // A top corner is only cut when nothing solid touches it, so blocks resting
     // against walls or each other stay seamless.
     let e = 0.04;
@@ -276,10 +299,16 @@ fn vs_rect(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> RectOut
     let tr = vec2<f32>(r.z, r.w);
     let free_l = !(solid_at(tl + vec2<f32>(-e, -e)) || solid_at(tl + vec2<f32>(e, e)) || solid_at(tl + vec2<f32>(-e, e)));
     let free_r = !(solid_at(tr + vec2<f32>(e, -e)) || solid_at(tr + vec2<f32>(-e, e)) || solid_at(tr + vec2<f32>(e, e)));
+    if (u.y != 0.0) {
+        // Tilted: keep the corners whole (their ends are often sunk into other blocks).
+        o.chamfer = vec3<f32>(0.0);
+        return o;
+    }
     var shell = r.x <= 0.01 || r.y <= 0.01 || r.z >= P.info.x - 0.01 || r.w >= P.info.y - 0.01;
     if (P.info.w > 0.5 && r.y <= 0.01 && r.z - r.x > r.w - r.y) {
         shell = false; // the floor is ground like any platform, not frame
     }
+    shell = shell && P.arena.x < 0.5;
     o.chamfer = vec3<f32>(select(0.0, 1.0, free_l), select(0.0, 1.0, free_r), select(0.0, 1.0, shell));
     return o;
 }
