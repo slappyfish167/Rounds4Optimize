@@ -43,6 +43,134 @@ impl Rect {
     }
 }
 
+/// Surfaces at most this steep can be stood and walked on (`normal.y`, about 53 degrees).
+pub const WALKABLE_NY: f32 = 0.6;
+
+/// A solid box turned by an angle: ramps, roofs, tilted blocks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tilted {
+    pub center: Vec2,
+    pub half: Vec2,
+    /// (cos, sin) of the counter-clockwise turn.
+    pub rot: Vec2,
+}
+
+impl Tilted {
+    /// `degrees` counter-clockwise. Uses the sim's own trigonometry, so every platform
+    /// gets the same block.
+    pub fn new(center: Vec2, size: Vec2, degrees: f32) -> Self {
+        Self { center, half: size * 0.5, rot: ss_core::dmath::from_angle(degrees * (core::f32::consts::PI / 180.0)) }
+    }
+
+    #[inline]
+    fn to_local(self, p: Vec2) -> Vec2 {
+        let d = p - self.center;
+        Vec2::new(d.x * self.rot.x + d.y * self.rot.y, d.y * self.rot.x - d.x * self.rot.y)
+    }
+
+    #[inline]
+    fn turn(&self, v: Vec2) -> Vec2 {
+        Vec2::new(v.x * self.rot.x - v.y * self.rot.y, v.x * self.rot.y + v.y * self.rot.x)
+    }
+
+    #[inline]
+    fn local_rect(&self) -> Rect {
+        Rect { min: -self.half, max: self.half }
+    }
+
+    /// Half extents of the axis-aligned box around it.
+    pub fn extent(&self) -> Vec2 {
+        let r = self.rot.abs();
+        Vec2::new(self.half.x * r.x + self.half.y * r.y, self.half.x * r.y + self.half.y * r.x)
+    }
+
+    /// The axis-aligned box around it.
+    pub fn bounds(&self) -> Rect {
+        let e = self.extent();
+        Rect { min: self.center - e, max: self.center + e }
+    }
+
+    pub fn contains(&self, p: Vec2) -> bool {
+        let l = self.to_local(p).abs();
+        l.x < self.half.x && l.y < self.half.y
+    }
+
+    /// Push a circle out. Returns the contact normal if they overlapped.
+    #[inline]
+    pub fn push_circle_out(&self, p: &mut Vec2, r: f32) -> Option<Vec2> {
+        let mut l = self.to_local(*p);
+        let n = push_circle_out(&self.local_rect(), &mut l, r)?;
+        *p = self.center + self.turn(l);
+        Some(self.turn(n))
+    }
+
+    pub fn overlaps_circle(&self, p: Vec2, r: f32) -> bool {
+        let l = self.to_local(p);
+        l.distance_squared(l.clamp(-self.half, self.half)) < r * r
+    }
+
+    /// Overlap with an axis-aligned box (separating axes).
+    pub fn overlaps_aabb(&self, c: Vec2, h: Vec2) -> bool {
+        if !self.bounds().overlaps_aabb(c, h) {
+            return false;
+        }
+        let (l, r) = (self.to_local(c).abs(), self.rot.abs());
+        l.x < self.half.x + h.x * r.x + h.y * r.y && l.y < self.half.y + h.x * r.y + h.y * r.x
+    }
+
+    /// Segment `a`-`b` crosses it.
+    pub fn hits_segment(&self, a: Vec2, b: Vec2) -> bool {
+        seg_hits_rect(self.to_local(a), self.to_local(b), &self.local_rect())
+    }
+
+    /// The face that points up: its left end, right end and normal.
+    pub fn top_face(&self) -> (Vec2, Vec2, Vec2) {
+        let (x, y) = (self.turn(Vec2::new(self.half.x, 0.0)), self.turn(Vec2::new(0.0, self.half.y)));
+        // Out of the four faces, the one whose normal is most upright.
+        let (up, along) = if self.rot.x.abs() >= self.rot.y.abs() { (y, x) } else { (x, y) };
+        let up = if up.y < 0.0 { -up } else { up };
+        let along = if along.x < 0.0 { -along } else { along };
+        let n = ss_core::dmath::normalize_or(up, Vec2::Y);
+        (self.center + up - along, self.center + up + along, n)
+    }
+
+    /// Height of the upward face at `x` (`None` beside it).
+    pub fn height_at(&self, x: f32) -> Option<f32> {
+        let (a, b, _) = self.top_face();
+        (x >= a.x && x <= b.x).then(|| a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x).max(1e-3)))
+    }
+
+    /// Can its upward face be walked on?
+    pub fn walkable(&self) -> bool {
+        self.top_face().2.y >= WALKABLE_NY
+    }
+}
+
+/// Segment `a`-`b` crosses rect `r` (slab test, plain IEEE ops).
+pub fn seg_hits_rect(a: Vec2, b: Vec2, r: &Rect) -> bool {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (o, dd, lo, hi) in [(a.x, d.x, r.min.x, r.max.x), (a.y, d.y, r.min.y, r.max.y)] {
+        if dd.abs() < 1e-6 {
+            if o <= lo || o >= hi {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dd;
+            let (mut ta, mut tb) = ((lo - o) * inv, (hi - o) * inv);
+            if ta > tb {
+                std::mem::swap(&mut ta, &mut tb);
+            }
+            t0 = t0.max(ta);
+            t1 = t1.min(tb);
+            if t0 >= t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone)]
 pub struct MapError(pub String);
 
@@ -51,6 +179,11 @@ pub struct Map {
     pub name: String,
     pub size: Vec2,
     pub rects: Vec<Rect>,
+    /// Turned boxes: slopes and tilted blocks.
+    pub tilted: Vec<Tilted>,
+    /// No walls around the arena: touching its left, right or bottom edge hurts and
+    /// throws the player back in, and shots fly out.
+    pub open: bool,
     /// One spawn per player slot (`MAX_PLAYERS` entries, see [`Map::new`]).
     pub spawns: Vec<Vec2>,
     /// How many spawns the map itself declared (the rest are derived).
@@ -70,6 +203,17 @@ pub struct Map {
 
 impl Map {
     pub fn new(name: impl Into<String>, size: Vec2, rects: Vec<Rect>, spawns: Vec<Vec2>) -> Result<Self, MapError> {
+        Self::with_tilted(name, size, rects, Vec::new(), spawns)
+    }
+
+    /// [`Map::new`] with turned boxes as well.
+    pub fn with_tilted(
+        name: impl Into<String>,
+        size: Vec2,
+        rects: Vec<Rect>,
+        tilted: Vec<Tilted>,
+        spawns: Vec<Vec2>,
+    ) -> Result<Self, MapError> {
         let name = name.into();
         let mut spawns = spawns;
         if !(10.0..=200.0).contains(&size.x) || !(8.0..=120.0).contains(&size.y) {
@@ -83,12 +227,12 @@ impl Map {
         }
         for (i, sp) in spawns.iter().enumerate() {
             let inside_bounds = sp.x > 0.5 && sp.y > 0.5 && sp.x < size.x - 0.5 && sp.y < size.y - 0.5;
-            if !inside_bounds || rects.iter().any(|r| r.overlaps_aabb(*sp, PLAYER_HALF)) {
+            if !inside_bounds || body_hits(&rects, &tilted, *sp) {
                 return Err(MapError(format!("spawn {i} at {sp:?} is outside the map or inside a solid")));
             }
         }
         let given = spawns.len();
-        if rects.len() > u16::MAX as usize {
+        if rects.len() + tilted.len() > u16::MAX as usize {
             return Err(MapError("too many rects".into()));
         }
         for (i, r) in rects.iter().enumerate() {
@@ -97,6 +241,13 @@ impl Map {
                 return Err(MapError(format!("rect {i} thinner than {MIN_THICKNESS}: {r:?}")));
             }
         }
+        for (i, t) in tilted.iter().enumerate() {
+            if t.half.min_element() * 2.0 < MIN_THICKNESS || !t.center.is_finite() || !t.half.is_finite() || !t.rot.is_finite() {
+                return Err(MapError(format!("tilted block {i} thinner than {MIN_THICKNESS}: {t:?}")));
+            }
+        }
+        // Tilted blocks are registered by the box around them, after the rects.
+        let boxes: Vec<Rect> = rects.iter().copied().chain(tilted.iter().map(Tilted::bounds)).collect();
         let grid_w = (size.x / GRID_CELL).ceil() as u32;
         let grid_h = (size.y / GRID_CELL).ceil() as u32;
         let ncell = (grid_w * grid_h) as usize;
@@ -110,7 +261,7 @@ impl Map {
             let y1 = ((((r.max.y + GRID_MARGIN) / GRID_CELL).floor()) as u32).min(grid_h - 1);
             (x0, y0, x1, y1)
         };
-        for r in &rects {
+        for r in &boxes {
             let (x0, y0, x1, y1) = cells_for(r);
             for y in y0..=y1 {
                 for x in x0..=x1 {
@@ -123,7 +274,7 @@ impl Map {
         }
         let mut fill = counts.clone();
         let mut items = vec![0u16; counts[ncell] as usize];
-        for (ri, r) in rects.iter().enumerate() {
+        for (ri, r) in boxes.iter().enumerate() {
             let (x0, y0, x1, y1) = cells_for(r);
             for y in y0..=y1 {
                 for x in x0..=x1 {
@@ -134,17 +285,17 @@ impl Map {
             }
         }
         // Fill every player slot: reuse the declared points with a deterministic offset.
-        let free = |p: Vec2| {
-            p.x > 0.5 && p.y > 0.5 && p.x < size.x - 0.5 && p.y < size.y - 0.5 && !rects.iter().any(|r| r.overlaps_aabb(p, PLAYER_HALF))
-        };
+        let free = |p: Vec2| p.x > 0.5 && p.y > 0.5 && p.x < size.x - 0.5 && p.y < size.y - 0.5 && !body_hits(&rects, &tilted, p);
         for i in given..MAX_PLAYERS {
             spawns.push(spread_spawn(spawns[i % given], i / given, free));
         }
-        let zones = derive_zones(size, &rects);
+        let zones = derive_zones(size, &rects, &tilted);
         Ok(Self {
             name,
             size,
             rects,
+            tilted,
+            open: false,
             spawns,
             declared_spawns: given,
             zones,
@@ -168,7 +319,7 @@ impl Map {
         }
         for (i, z) in zones.iter().enumerate() {
             let inside = z.x > 0.5 && z.y > 0.5 && z.x < self.size.x - 0.5 && z.y < self.size.y - 0.5;
-            if !inside || self.rects.iter().any(|r| r.overlaps_aabb(*z, PLAYER_HALF)) {
+            if !inside || self.body_hits(*z) {
                 return Err(MapError(format!("zone {i} at {z:?} is outside the map or inside a solid")));
             }
         }
@@ -250,7 +401,8 @@ impl Map {
         Some((y * self.grid_w + x) as usize)
     }
 
-    /// Rect indices near `p` (valid for query radius <= GRID_MARGIN).
+    /// Solids near `p` (valid for query radius <= GRID_MARGIN): rect indices, then
+    /// `rects.len()` + tilted block index.
     #[inline]
     pub fn rects_near(&self, p: Vec2) -> &[u16] {
         match self.cell_index(p) {
@@ -267,7 +419,12 @@ impl Map {
         if r <= GRID_MARGIN {
             let near = self.rects_near(*p);
             for &ri in near {
-                if let Some(n) = push_circle_out(&self.rects[ri as usize], p, r) {
+                let k = ri as usize;
+                let hit = match self.rects.get(k) {
+                    Some(rect) => push_circle_out(rect, p, r),
+                    None => self.tilted[k - self.rects.len()].push_circle_out(p, r),
+                };
+                if let Some(n) = hit {
                     normal = Some(n);
                 }
             }
@@ -278,13 +435,35 @@ impl Map {
                     normal = Some(n);
                 }
             }
+            for t in &self.tilted {
+                if let Some(n) = t.push_circle_out(p, r) {
+                    normal = Some(n);
+                }
+            }
         }
         normal
     }
 
+    /// Does a player's body at `c` overlap any solid? Bodies are square against flat
+    /// blocks and round against tilted ones (see `Player::step`).
+    pub fn body_hits(&self, c: Vec2) -> bool {
+        body_hits(&self.rects, &self.tilted, c)
+    }
+
+    /// Is `p` inside a solid?
+    pub fn contains(&self, p: Vec2) -> bool {
+        self.rects.iter().any(|r| p.x > r.min.x && p.x < r.max.x && p.y > r.min.y && p.y < r.max.y)
+            || self.tilted.iter().any(|t| t.contains(p))
+    }
+
+    /// Does segment `a`-`b` cross any solid?
+    pub fn blocks_segment(&self, a: Vec2, b: Vec2) -> bool {
+        self.rects.iter().any(|r| seg_hits_rect(a, b, r)) || self.tilted.iter().any(|t| t.hits_segment(a, b))
+    }
+
     /// Does an AABB overlap any solid?
     pub fn aabb_hits(&self, c: Vec2, h: Vec2) -> bool {
-        self.rects.iter().any(|r| r.overlaps_aabb(c, h))
+        self.rects.iter().any(|r| r.overlaps_aabb(c, h)) || self.tilted.iter().any(|t| t.overlaps_aabb(c, h))
     }
 
     /// Built-in arena for M1/M2: "Foundry", 40 x 22.5 m, enclosed.
@@ -408,6 +587,12 @@ struct MapFile {
     name: String,
     size: (f32, f32),
     rects: Vec<(f32, f32, f32, f32)>,
+    /// Turned boxes, centre + size + degrees counter-clockwise: `(cx, cy, w, h, deg)`.
+    #[serde(default)]
+    tilted: Vec<(f32, f32, f32, f32, f32)>,
+    /// No walls: the arena's sides and bottom hurt and throw players back in.
+    #[serde(default)]
+    open: bool,
     spawns: Vec<(f32, f32)>,
     /// Optional objective spots (King of the Hill zones, mod modes); derived when absent.
     #[serde(default)]
@@ -457,7 +642,7 @@ pub const MAX_FILE_RECTS: usize = 256;
 pub fn parse_map(src: &str) -> Result<Map, String> {
     let opts = ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME);
     let f: MapFile = opts.from_str(src).map_err(|e| format!("map RON: {e}"))?;
-    if f.rects.len() > MAX_FILE_RECTS {
+    if f.rects.len() + f.tilted.len() > MAX_FILE_RECTS {
         return Err(format!("too many rects (max {MAX_FILE_RECTS})"));
     }
     let rects = f.rects.iter().map(|&(a, b, c, d)| Rect::new(a.min(c), b.min(d), a.max(c), b.max(d))).collect();
@@ -481,7 +666,9 @@ pub fn parse_map(src: &str) -> Result<Map, String> {
             phase: s.phase,
         });
     }
-    Map::new(f.name, Vec2::new(f.size.0, f.size.1), rects, spawns)
+    let tilted = f.tilted.iter().map(|&(x, y, w, h, deg)| Tilted::new(Vec2::new(x, y), Vec2::new(w, h), deg)).collect();
+    Map::with_tilted(f.name, Vec2::new(f.size.0, f.size.1), rects, tilted, spawns)
+        .map(|m| Map { open: f.open, ..m })
         .and_then(|m| m.with_zones(zones))
         .and_then(|m| m.with_features(boxes, saws))
         .map_err(|e| e.0)
@@ -513,6 +700,18 @@ pub const BUILTIN_MAP_FILES: &[&str] = &[
     include_str!("../../../assets/maps/hourglass.ron"),
     include_str!("../../../assets/maps/sawtooth.ron"),
     include_str!("../../../assets/maps/junkyard.ron"),
+    include_str!("../../../assets/maps/rooftops.ron"),
+    include_str!("../../../assets/maps/halfpipe.ron"),
+    include_str!("../../../assets/maps/switchback.ron"),
+    include_str!("../../../assets/maps/archipelago.ron"),
+    include_str!("../../../assets/maps/windmill.ron"),
+    include_str!("../../../assets/maps/peaks.ron"),
+    include_str!("../../../assets/maps/shards.ron"),
+    include_str!("../../../assets/maps/landslide.ron"),
+    include_str!("../../../assets/maps/canopy.ron"),
+    include_str!("../../../assets/maps/causeway.ron"),
+    include_str!("../../../assets/maps/slipway.ron"),
+    include_str!("../../../assets/maps/tumbledown.ron"),
 ];
 
 /// Every built-in map: Foundry first, then the map files in order.
@@ -522,15 +721,17 @@ pub fn builtin_maps() -> Vec<Map> {
     v
 }
 
+fn body_hits(rects: &[Rect], tilted: &[Tilted], c: Vec2) -> bool {
+    rects.iter().any(|r| r.overlaps_aabb(c, PLAYER_HALF)) || tilted.iter().any(|t| t.overlaps_circle(c, PLAYER_HALF.x))
+}
+
 /// Most objective spots a map has.
 pub const MAX_ZONES: usize = 8;
 
 /// Standing spots on top of every platform at least 3 m wide (1 m above its top
 /// edge, at its centre), most central first (ties: left first). Deterministic.
-fn derive_zones(size: Vec2, rects: &[Rect]) -> Vec<Vec2> {
-    let free = |p: Vec2| {
-        p.x > 0.5 && p.y > 0.5 && p.x < size.x - 0.5 && p.y < size.y - 0.5 && !rects.iter().any(|r| r.overlaps_aabb(p, PLAYER_HALF))
-    };
+fn derive_zones(size: Vec2, rects: &[Rect], tilted: &[Tilted]) -> Vec<Vec2> {
+    let free = |p: Vec2| p.x > 0.5 && p.y > 0.5 && p.x < size.x - 0.5 && p.y < size.y - 0.5 && !body_hits(rects, tilted, p);
     let centre = size * 0.5;
     let mut spots: Vec<Vec2> = rects
         .iter()
@@ -625,7 +826,7 @@ mod tests {
         for (i, m) in maps.iter().enumerate() {
             assert!(maps[..i].iter().all(|o| o.name != m.name), "duplicate map name {}", m.name);
             // Small enough for the renderer's shadow casters / VFX collision lists.
-            assert!(m.rects.len() <= 48, "{} has {} rects", m.name, m.rects.len());
+            assert!(m.rects.len() + m.tilted.len() <= 32, "{} has {} solids", m.name, m.rects.len() + m.tilted.len());
             // Every map in the list has at least 4 real spawns, well apart.
             assert!(m.declared_spawns >= 4, "{} declares {} spawns", m.name, m.declared_spawns);
             for (k, a) in m.spawns[..m.declared_spawns].iter().enumerate() {

@@ -32,6 +32,10 @@ struct Palette {
     info: vec4<f32>,
     // Map rects (min.xy, max.xy): shadow casters first, then the arena shell.
     rects: array<vec4<f32>, 32>,
+    // Turn of each rect about its centre: cos, sin.
+    turns: array<vec4<f32>, 32>,
+    // x = 1: open arena, no walls
+    arena: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;

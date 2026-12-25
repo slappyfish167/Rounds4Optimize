@@ -53,6 +53,22 @@ struct Palette {
     // Map rects (min.xy, max.xy): shadow casters first (those not touching the
     // arena edge), then the shell. Used for backdrop shadows and corner chamfers.
     rects: [[f32; 4]; MAX_RECTS],
+    // Turn of each rect about its centre: cos, sin (1, 0 = upright).
+    turns: [[f32; 4]; MAX_RECTS],
+    // x = 1 for an open arena (no walls)
+    arena: [f32; 4],
+}
+
+/// One map solid for the shaders: min.xy + max.xy before turning, then the turn about its
+/// centre (cos, sin; 1, 0 = upright).
+type MapBlock = [[f32; 4]; 2];
+
+fn map_blocks(world: &World) -> impl Iterator<Item = MapBlock> + '_ {
+    let tilted = world.map.tilted.iter().map(|t| {
+        let (a, b) = (t.center - t.half, t.center + t.half);
+        [[a.x, a.y, b.x, b.y], [t.rot.x, t.rot.y, 0.0, 0.0]]
+    });
+    tilted.chain(world.map.rects.iter().map(|r| [[r.min.x, r.min.y, r.max.x, r.max.y], [1.0, 0.0, 0.0, 0.0]]))
 }
 
 /// Max map rects mirrored into the palette for cosmetic shading.
@@ -370,7 +386,7 @@ impl Renderer {
             Some(instance_layout(4, &radius_attr)),
             Some(instance_layout(4, &meta_attr)),
         ];
-        let rect_attr = wgpu::vertex_attr_array![0 => Float32x4];
+        let rect_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
         let player_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4];
         let flash_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
         let text_attr = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x2];
@@ -385,7 +401,7 @@ impl Renderer {
             &scene,
             "vs_rect",
             "fs_rect",
-            &[Some(instance_layout(16, &rect_attr))],
+            &[Some(instance_layout(32, &rect_attr))],
             HDR_FORMAT,
             premul,
         );
@@ -576,8 +592,10 @@ impl Renderer {
         }
     }
 
-    fn map_geometry(device: &wgpu::Device, world: &World) -> (Vec<[f32; 4]>, wgpu::Buffer) {
-        let rects: Vec<[f32; 4]> = world.map.rects.iter().map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]).collect();
+    /// Every solid as (rect, turn), in draw order: tilted blocks first, so the flat ones
+    /// cover the ends sunk into them.
+    fn map_geometry(device: &wgpu::Device, world: &World) -> (Vec<MapBlock>, wgpu::Buffer) {
+        let rects: Vec<MapBlock> = map_blocks(world).collect();
         let rect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("rects"),
             contents: bytemuck::cast_slice(&rects),
@@ -611,7 +629,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         world: &World,
-        rects: &[[f32; 4]],
+        rects: &[MapBlock],
         width: u32,
         height: u32,
         quality: Quality,
@@ -781,13 +799,17 @@ impl Renderer {
         // they are listed first, the shell after them.
         let size = world.map.size;
         let mut rects = [[0.0; 4]; MAX_RECTS];
-        let touches_edge =
-            |r: &ss_sim::map::Rect| r.min.x <= 0.01 || r.min.y <= 0.01 || r.max.x >= size.x - 0.01 || r.max.y >= size.y - 0.01;
+        let mut turns = [[0.0; 4]; MAX_RECTS];
+        // An open arena has no shell: everything casts.
+        let touches_edge = |[r, t]: &MapBlock| {
+            !world.map.open && t[0] == 1.0 && (r[0] <= 0.01 || r[1] <= 0.01 || r[2] >= size.x - 0.01 || r[3] >= size.y - 0.01)
+        };
         let (mut n, mut casters) = (0, 0);
         for pass_edges in [false, true] {
-            for r in world.map.rects.iter().filter(|r| touches_edge(r) == pass_edges) {
+            for [r, t] in map_blocks(world).filter(|b| touches_edge(b) == pass_edges) {
                 if n < MAX_RECTS {
-                    rects[n] = [r.min.x, r.min.y, r.max.x, r.max.y];
+                    rects[n] = r;
+                    turns[n] = t;
                     n += 1;
                     casters += !pass_edges as usize;
                 }
@@ -811,6 +833,8 @@ impl Renderer {
             style: [theme.shadow_strength, 7.0, 1.0 - theme.shapes, casters as f32],
             info: [size.x, size.y, n as f32, theme.shapes],
             rects,
+            turns,
+            arena: [world.map.open as u8 as f32, 0.0, 0.0, 0.0],
         }
     }
 

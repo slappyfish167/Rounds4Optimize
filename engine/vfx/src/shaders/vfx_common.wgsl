@@ -33,6 +33,8 @@ struct Frame {
     map: vec4<f32>,
     owners: array<vec4<f32>, 17>, // vfx::OWNER_SLOTS: 16 players + neutral
     rects: array<vec4<f32>, 64>,
+    // turn of each rect about its centre: cos, sin
+    turns: array<vec4<f32>, 64>,
 };
 
 @group(2) @binding(0) var<uniform> F: Frame;

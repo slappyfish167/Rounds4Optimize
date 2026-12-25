@@ -7,7 +7,7 @@ use glam::Vec2;
 use ss_core::time::DT;
 
 use crate::abilities::{DASH_INTANGIBLE, DASH_MAX_WALL, DASH_SPEED, DASH_TIME};
-use crate::map::{Map, Rect};
+use crate::map::{Map, Rect, WALKABLE_NY};
 
 pub mod button {
     pub const JUMP: u8 = 1;
@@ -166,6 +166,8 @@ pub struct Player {
     pub max_hp: f32,
     pub alive: bool,
     pub grounded: bool,
+    /// Normal of the ground under us (straight up on flat ground and in the air).
+    pub ground_n: Vec2,
     /// -1 = touching wall on the left, 1 = right, 0 = none.
     pub wall: i8,
     pub coyote: f32,
@@ -294,6 +296,7 @@ impl Player {
             max_hp: 100.0,
             alive: true,
             grounded: false,
+            ground_n: Vec2::Y,
             wall: 0,
             coyote: 0.0,
             jump_buffer: 0.0,
@@ -353,6 +356,7 @@ impl Player {
         self.pos = pos;
         self.prev = pos;
         self.vel = Vec2::ZERO;
+        self.ground_n = Vec2::Y;
         self.hp = self.max_hp;
         self.alive = true;
         self.respawn_timer = 0.0;
@@ -622,8 +626,12 @@ impl Player {
         // Move + collide, axis separated.
         let fall_speed = -self.vel.y;
         let was_grounded = self.grounded;
-        self.move_axis(map, props, Vec2::new(self.vel.x * dt, 0.0));
-        self.move_axis(map, props, Vec2::new(0.0, self.vel.y * dt));
+        if map.tilted.is_empty() {
+            self.move_axis(map, props, Vec2::new(self.vel.x * dt, 0.0));
+            self.move_axis(map, props, Vec2::new(0.0, self.vel.y * dt));
+        } else {
+            self.move_on_slopes(map, props, was_grounded && !out.jumped);
+        }
         self.update_contacts(map, props, &t, fall_speed, was_grounded, &mut out);
         out
     }
@@ -639,8 +647,11 @@ impl Player {
 
     fn update_contacts(&mut self, map: &Map, props: &[Rect], t: &MoveTuning, fall_speed: f32, was_grounded: bool, out: &mut PlayerTickOut) {
         let probe = 0.04;
-        let hits = |c: Vec2, h: Vec2| map.aabb_hits(c, h) || props.iter().any(|r| r.overlaps_aabb(c, h));
-        self.grounded = self.vel.y <= 0.0 && hits(self.pos - Vec2::new(0.0, probe), PLAYER_HALF - Vec2::new(0.02, 0.0));
+        // Flat blocks are probed with the body's square, tilted ones with its circle.
+        let flat_hits = |c: Vec2, h: Vec2| map.rects.iter().chain(props).any(|r| r.overlaps_aabb(c, h));
+        let hits = |c: Vec2, h: Vec2| flat_hits(c, h) || map.tilted.iter().any(|t| touches_side(t, c));
+        self.ground_n = Vec2::Y;
+        self.grounded = self.vel.y <= 0.0 && flat_hits(self.pos - Vec2::new(0.0, probe), PLAYER_HALF - Vec2::new(0.02, 0.0));
         self.wall = if hits(self.pos + Vec2::new(probe, 0.0), PLAYER_HALF - Vec2::new(0.0, 0.05)) {
             1
         } else if hits(self.pos - Vec2::new(probe, 0.0), PLAYER_HALF - Vec2::new(0.0, 0.05)) {
@@ -648,6 +659,18 @@ impl Player {
         } else {
             0
         };
+        if !self.grounded && self.vel.y <= 0.0 {
+            for t in &map.tilted {
+                let mut q = self.pos - Vec2::new(0.0, probe);
+                if let Some(n) = t.push_circle_out(&mut q, PLAYER_HALF.x)
+                    && n.y >= WALKABLE_NY
+                    && (!self.grounded || n.y > self.ground_n.y)
+                {
+                    self.grounded = true;
+                    self.ground_n = n;
+                }
+            }
+        }
         if self.grounded {
             self.coyote = t.coyote;
             self.air_jumps_left = t.air_jumps;
@@ -667,9 +690,12 @@ impl Player {
                 let t = if horizontal { r.max.x - r.min.x } else { r.max.y - r.min.y };
                 t > DASH_MAX_WALL
             }
-        });
+        }) || map.tilted.iter().any(|t| t.half.min_element() * 2.0 > DASH_MAX_WALL && t.overlaps_circle(next, PLAYER_HALF.x));
         if thick {
             self.dash_timer = 0.0;
+            if !map.tilted.is_empty() {
+                return; // stays put this tick; normal movement takes over
+            }
             self.move_axis(map, props, Vec2::new(delta.x, 0.0));
             self.move_axis(map, props, Vec2::new(0.0, delta.y));
         } else {
@@ -680,7 +706,7 @@ impl Player {
     /// If the dash ended inside geometry, continue along the dash until free
     /// (up to 1.5 m); failing that, rewind to where the dash started.
     fn finish_dash(&mut self, map: &Map, props: &[Rect]) {
-        let inside = |p: Vec2| map.aabb_hits(p, PLAYER_HALF) || props.iter().any(|r| r.overlaps_aabb(p, PLAYER_HALF));
+        let inside = |p: Vec2| map.body_hits(p) || props.iter().any(|r| r.overlaps_aabb(p, PLAYER_HALF));
         if !inside(self.pos) {
             return;
         }
@@ -693,6 +719,96 @@ impl Player {
         }
         self.pos = self.dash_start;
         self.vel = Vec2::ZERO;
+    }
+
+    /// Movement on maps with tilted blocks. Against those the body is a circle: it walks
+    /// up and down gentle slopes at running speed, slides along steep ones and glances
+    /// off undersides. Flat blocks and boxes still collide axis by axis.
+    fn move_on_slopes(&mut self, map: &Map, props: &[Rect], stick: bool) {
+        let r = PLAYER_HALF.x;
+        let start = self.pos;
+        // Same speed along a slope as on the flat.
+        let along = if stick { self.ground_n.y } else { 1.0 };
+        let (vx, dx) = (self.vel.x, self.vel.x * along * DT);
+        self.move_axis(map, props, Vec2::new(dx, 0.0));
+        // Where a slope meets a platform the platform's corner pokes out a little: step onto it.
+        if stick && vx != 0.0 && self.vel.x == 0.0 {
+            let to = Vec2::new(start.x + dx, self.pos.y);
+            let lip = map
+                .rects
+                .iter()
+                .chain(props)
+                .filter(|b| b.overlaps_aabb(to, PLAYER_HALF))
+                .map(|b| b.max.y + PLAYER_HALF.y)
+                .fold(to.y, f32::max);
+            let up = Vec2::new(to.x, lip + 1e-3);
+            if self.ground_n.y < 0.999
+                && lip - to.y <= STEP_UP + 1e-3
+                && !map.body_hits(up)
+                && !props.iter().any(|b| b.overlaps_aabb(up, PLAYER_HALF))
+            {
+                self.pos = up;
+                self.vel.x = vx;
+            }
+        }
+        self.slide_off_tilted(map);
+        self.move_axis(map, props, Vec2::new(0.0, self.vel.y * DT));
+        self.slide_off_tilted(map);
+        // Walking downhill (or off a platform onto a slope): stay on the ground.
+        if stick && self.vel.y <= 0.0 && !self.on_flat(map, props) {
+            let mut q = self.pos - Vec2::new(0.0, STEP_UP);
+            let mut n = Vec2::ZERO;
+            for _ in 0..4 {
+                for t in &map.tilted {
+                    if let Some((lift, m)) = lift_out(t, q, r) {
+                        q.y += lift;
+                        n = m;
+                    }
+                }
+            }
+            let blocked = map.body_hits(q + Vec2::new(0.0, 1e-3)) || props.iter().any(|b| b.overlaps_aabb(q, PLAYER_HALF));
+            if n.y >= WALKABLE_NY && q.y <= self.pos.y + 0.01 && !blocked {
+                self.pos = q;
+                self.vel.y = 0.0;
+            }
+        }
+        // Wedged between a slope and something flat: don't move at all.
+        let flat_overlap = |p: Vec2| map.rects.iter().chain(props).any(|b| b.overlaps_aabb(p, PLAYER_HALF - Vec2::splat(1e-3)));
+        if flat_overlap(self.pos) && !flat_overlap(start) {
+            self.pos = start;
+            self.vel = Vec2::ZERO;
+        }
+    }
+
+    fn on_flat(&self, map: &Map, props: &[Rect]) -> bool {
+        let (c, h) = (self.pos - Vec2::new(0.0, 0.04), PLAYER_HALF - Vec2::new(0.02, 0.0));
+        map.rects.iter().chain(props).any(|r| r.overlaps_aabb(c, h))
+    }
+
+    /// Push the body out of tilted blocks: straight up from walkable ground (so nobody
+    /// creeps downhill), along the normal otherwise, losing only the speed into it.
+    fn slide_off_tilted(&mut self, map: &Map) {
+        for _ in 0..3 {
+            let mut touched = false;
+            for t in &map.tilted {
+                let mut q = self.pos;
+                let Some(n) = t.push_circle_out(&mut q, PLAYER_HALF.x) else { continue };
+                touched = true;
+                let into = self.vel.dot(n);
+                if n.y >= WALKABLE_NY && self.vel.y <= 0.0 {
+                    self.pos.y += lift_out(t, self.pos, PLAYER_HALF.x).map_or(0.0, |(l, _)| l);
+                    self.vel.y = 0.0;
+                } else {
+                    self.pos = q;
+                    if into < 0.0 {
+                        self.vel -= n * into;
+                    }
+                }
+            }
+            if !touched {
+                break;
+            }
+        }
     }
 
     fn move_axis(&mut self, map: &Map, props: &[Rect], delta: Vec2) {
@@ -719,6 +835,25 @@ impl Player {
             }
         }
     }
+}
+
+/// Highest lip a slope may leave at its ends that walking still climbs, and how far down
+/// the ground may drop away in one tick with the feet staying on it (m). At most the
+/// body's radius, so its centre never passes a surface.
+const STEP_UP: f32 = 0.45;
+
+/// How far straight up a circle must go to clear a tilted block, and the contact normal
+/// (`None` when they don't overlap, or it is touched from below).
+fn lift_out(t: &crate::map::Tilted, p: Vec2, r: f32) -> Option<(f32, Vec2)> {
+    let mut q = p;
+    let n = t.push_circle_out(&mut q, r)?;
+    (n.y > 0.1).then(|| ((q - p).length() / n.y, n))
+}
+
+/// A near-vertical face of `t` touches the body at `c`: something to wall-slide on.
+fn touches_side(t: &crate::map::Tilted, c: Vec2) -> bool {
+    let mut q = c;
+    t.push_circle_out(&mut q, PLAYER_HALF.x).is_some_and(|n| n.x.abs() > 0.85)
 }
 
 #[inline]

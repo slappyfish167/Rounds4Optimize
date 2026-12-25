@@ -81,7 +81,7 @@ about 120 MB.
 * **Mod-set hash.** The lobby compares it, and the initial-state checksum covers the mod data that affects the sim.
 * `--dev` hot reload, `--cards0/1`, `--law` and `--stress` are ignored in netplay (they would diverge the peers). The match rules
   (`--mode`, `--round-time`, ... or the HOST RULES menu) are not: they are the host's and are sent to every client.
-* `SIM_VERSION` (`engine/net/src/lobby.rs`) is 6. The 16-player cap, the ruleset (teams, round timer) and card categories
+* `SIM_VERSION` (`engine/net/src/lobby.rs`) is 12. The 16-player cap, the ruleset (teams, round timer) and card categories
   (host card filter, new cards) were developed in parallel, each claiming 3; the merges took 4 and 5. 6 added King of the Hill,
   Hot Potato, Survival, Last Stand and mod modes. A mod mode travels as the ruleset's `mod_mode` key; its definition (and director
   script) comes from the mod set, whose hash the lobby already checks, so both peers run the same rules. Survival's horde bots are

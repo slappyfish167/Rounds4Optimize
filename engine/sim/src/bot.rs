@@ -33,7 +33,7 @@ use crate::MAX_PLAYERS;
 use crate::abilities::{AbilityKind, DASH_SPEED, DASH_TIME};
 use crate::cards::{Card, CardKind, Modifier, Rarity, Stat};
 use crate::entities::BARREL_RADIUS;
-use crate::map::Rect;
+use crate::map::{Rect, Tilted, seg_hits_rect};
 use crate::player::{PLAYER_HALF, Player, PlayerInput, button};
 use crate::projectile::meta_owner;
 use crate::world::{RoundPhase, World};
@@ -226,6 +226,10 @@ pub struct Bot {
     stuck: u32,
     /// Ticks to keep pressing jump (unsticking).
     unstick: u32,
+    /// Open maps: ticks since the target was last close and in sight, and ticks left of wandering
+    /// off to find another angle (sign = direction).
+    blind: u32,
+    roam: i32,
 }
 
 /// One standable surface: a solid's top edge.
@@ -240,6 +244,11 @@ struct Surface {
 impl Surface {
     fn of(r: &Rect) -> Self {
         Self { x0: r.min.x, x1: r.max.x, top: r.max.y, bottom: r.min.y }
+    }
+    /// A gentle slope: its upward face, taken as flat at mid height.
+    fn of_slope(t: &Tilted) -> Self {
+        let (a, b, _) = t.top_face();
+        Self { x0: a.x, x1: b.x, top: (a.y + b.y) * 0.5, bottom: t.bounds().min.y }
     }
     fn width(&self) -> f32 {
         self.x1 - self.x0
@@ -287,6 +296,8 @@ impl Bot {
             last_x: f32::MAX,
             stuck: 0,
             unstick: 0,
+            blind: 0,
+            roam: 0,
         }
     }
 
@@ -475,17 +486,46 @@ impl Bot {
             self.unstick -= 1;
             jump = true;
         }
+        let mut climb = nav.climb;
+        if world.map.open {
+            // Slopes and gaps make for spots with no shot and no obvious way over: after a
+            // few seconds without seeing anyone, try somewhere else.
+            self.blind += 1;
+            if see && dist < 20.0 {
+                self.blind = 0;
+                self.roam = 0;
+            } else if self.blind > 240 && self.roam == 0 {
+                self.blind = 0;
+                let len = 100 + (self.rng.next_u32() % 220) as i32;
+                // Mostly toward the target.
+                let toward = d.x >= 0.0;
+                let right = if self.rng.next_f32() < 0.65 { toward } else { !toward };
+                self.roam = if right { len } else { -len };
+            }
+            if self.roam != 0 {
+                move_x = self.roam.signum() as i8;
+                self.roam -= self.roam.signum();
+                climb = false;
+                jump = wall_ahead(world, p, move_x) || self.rng.next_f32() < 0.05;
+            }
+            let leap = self.roam != 0 && self.roam % 3 == 0 && self.rng.next_f32() < 0.02;
+            if leap {
+                jump = true; // over the edge if need be: it throws you back up
+            } else {
+                (move_x, jump) = mind_the_gap(world, p, move_x, jump);
+            }
+        }
         input.move_x = move_x;
 
         // ---- jumping (each wall or air jump needs a fresh press: release a tick first)
         let held = p.prev_buttons & button::JUMP != 0;
-        if !p.grounded && p.wall != 0 && p.wall == move_x && (jump || nav.climb) {
+        if !p.grounded && p.wall != 0 && p.wall == move_x && (jump || climb) {
             // Wall-climb: kick off, keep steering back into the wall, kick again.
             if !held {
                 input.buttons |= button::JUMP;
             }
         } else if p.grounded {
-            if jump || nav.climb || (self.difficulty == Difficulty::Easy && self.rng.next_f32() < 0.015) {
+            if jump || climb || (self.difficulty == Difficulty::Easy && self.rng.next_f32() < 0.015) {
                 input.buttons |= button::JUMP;
             }
         } else if p.vel.y > 0.0 {
@@ -757,18 +797,30 @@ fn surfaces(world: &World) -> impl Iterator<Item = Surface> + '_ {
         .rects
         .iter()
         .map(Surface::of)
+        .chain(world.map.tilted.iter().filter(|t| t.walkable()).map(Surface::of_slope))
         .chain(world.props.iter().filter(|b| b.alive).map(|b| Surface::of(&b.rect)))
         .filter(move |s| s.top < top && s.width() >= 0.6)
 }
 
 /// Is a body at `c` blocked by a solid or a box?
 fn solid_at(world: &World, c: Vec2, h: Vec2) -> bool {
-    world.map.aabb_hits(c, h) || world.props.iter().any(|b| b.alive && b.rect.overlaps_aabb(c, h))
+    world.map.rects.iter().any(|r| r.overlaps_aabb(c, h))
+        // Gentle slopes are ground to walk up, not walls.
+        || world.map.tilted.iter().any(|t| !t.walkable() && t.overlaps_aabb(c, h))
+        || world.props.iter().any(|b| b.alive && b.rect.overlaps_aabb(c, h))
 }
 
 /// Top of the highest surface under `(x, y)` (0 if none).
 fn floor_below(world: &World, x: f32, y: f32) -> f32 {
     let mut best = 0.0f32;
+    for t in &world.map.tilted {
+        if let Some(h) = t.height_at(x)
+            && h <= y + 0.4
+            && h > best
+        {
+            best = h;
+        }
+    }
     for s in surfaces(world) {
         if x > s.x0 - 0.3 && x < s.x1 + 0.3 && s.top <= y + 0.05 && s.top > best {
             best = s.top;
@@ -804,7 +856,64 @@ fn ledge_ahead(world: &World, p: &Player, dir: i8) -> bool {
     }
     let x = p.pos.x + dir as f32 * 0.9;
     let feet = p.pos.y - PLAYER_HALF.y;
-    feet - floor_below(world, x, feet) > jump_reach(world, p)
+    let floor = floor_below(world, x, feet);
+    feet - floor > jump_reach(world, p) || (world.map.open && floor <= 0.0)
+}
+
+/// Open maps: nothing to land on below `(x, y)`, or too close to the arena's side.
+fn void_at(world: &World, x: f32, y: f32) -> bool {
+    x < 1.2 || x > world.map.size.x - 1.2 || floor_below(world, x, y) <= 0.0
+}
+
+/// Open maps: don't walk or drift off into the void. Before a gap, jump it when there is
+/// something to land on, else stop; in the air, steer for the nearest surface.
+fn mind_the_gap(world: &World, p: &Player, move_x: i8, jump: bool) -> (i8, bool) {
+    let feet = p.pos.y - PLAYER_HALF.y;
+    let reach = jump_reach(world, p);
+    if p.grounded {
+        // Being pushed or sliding counts as moving.
+        let dir = if move_x != 0 { move_x } else { return (move_x, jump) };
+        let d = dir as f32;
+        if !void_at(world, p.pos.x + d * 0.9, feet) {
+            return if jump && void_at(world, p.pos.x + d * 4.0, feet + reach) && void_at(world, p.pos.x + d * 2.5, feet + reach) {
+                (0, jump)
+            } else {
+                (move_x, jump)
+            };
+        }
+        let air = 1.6 * p.tuning.jump_speed / world.effective_gravity().max(1.0);
+        let range = (p.tuning.run_speed * air).min(9.0);
+        let mut x = 1.5;
+        while x <= range {
+            let at = p.pos.x + d * x;
+            if !void_at(world, at, feet + reach * 0.97) && !void_at(world, at + d * 0.4, feet + reach * 0.97) {
+                return (move_x, true);
+            }
+            x += 0.5;
+        }
+        return (if void_at(world, p.pos.x + d * 0.5, feet) { -move_x } else { 0 }, false);
+    }
+    // Airborne: where will we come down?
+    let ahead = p.pos.x + p.vel.x * 0.25;
+    if p.vel.y > 4.0 || !void_at(world, ahead, feet) {
+        return (move_x, jump);
+    }
+    let mut best: Option<(f32, f32)> = None;
+    for s in surfaces(world) {
+        if s.top > feet + if p.air_jumps_left > 0 { reach * 0.5 } else { 0.3 } {
+            continue;
+        }
+        let x = s.landing(p.pos.x);
+        let d = (x - p.pos.x).abs();
+        if best.is_none_or(|(_, b)| d < b) {
+            best = Some((x, d));
+        }
+    }
+    match best {
+        Some((x, d)) if d > 0.2 => (if x > p.pos.x { 1 } else { -1 }, jump || d > 2.0),
+        Some(_) => (0, jump),
+        None => (move_x, true),
+    }
 }
 
 /// Walking off the edge in `dir` would land us on (or next to) a sawblade's track.
@@ -1012,36 +1121,10 @@ fn cover_spot(world: &World, p: &Player, enemy: Vec2) -> Option<Vec2> {
 
 // ---------------------------------------------------------------------- sight & targets
 
-/// Segment `a`-`b` crosses rect `r` (slab test, plain IEEE ops).
-fn seg_hits_rect(a: Vec2, b: Vec2, r: &Rect) -> bool {
-    let d = b - a;
-    let (mut t0, mut t1) = (0.0f32, 1.0f32);
-    for (o, dd, lo, hi) in [(a.x, d.x, r.min.x, r.max.x), (a.y, d.y, r.min.y, r.max.y)] {
-        if dd.abs() < 1e-6 {
-            if o <= lo || o >= hi {
-                return false;
-            }
-        } else {
-            let inv = 1.0 / dd;
-            let (mut ta, mut tb) = ((lo - o) * inv, (hi - o) * inv);
-            if ta > tb {
-                std::mem::swap(&mut ta, &mut tb);
-            }
-            t0 = t0.max(ta);
-            t1 = t1.min(tb);
-            if t0 >= t1 {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 /// Nothing solid between `a` and `b`. Crates and barrels break, so they only
 /// block when `boxes_block`; steel always does.
 fn line_clear(world: &World, a: Vec2, b: Vec2, boxes_block: bool) -> bool {
-    !world.map.rects.iter().any(|r| seg_hits_rect(a, b, r))
-        && !world.props.iter().any(|pr| pr.alive && (boxes_block || pr.steel) && seg_hits_rect(a, b, &pr.rect))
+    !world.map.blocks_segment(a, b) && !world.props.iter().any(|pr| pr.alive && (boxes_block || pr.steel) && seg_hits_rect(a, b, &pr.rect))
 }
 
 /// Distance from `p` to segment `a`-`b`.
