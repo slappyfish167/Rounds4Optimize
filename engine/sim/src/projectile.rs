@@ -74,6 +74,16 @@ pub struct ProjectileArchetype {
     pub pierce: u8,
     /// Fraction of base size and damage gained per second of flight (0 = none).
     pub growth: f32,
+    /// Fraction of damage gained per bounce (applied by the world).
+    pub bounce_damage: f32,
+    /// Bounces turn toward the nearest opponent in sight (applied by the world).
+    pub bounce_seek: bool,
+    /// Metres of wall a bullet can pass through (0 = none).
+    pub drill: f32,
+    /// Turn rate toward the owner's aim (1/s, 0 = none).
+    pub steer: f32,
+    /// Slides along floors instead of bouncing.
+    pub skim: bool,
 }
 
 /// Largest size/damage factor [`ProjectileArchetype::growth`] can reach.
@@ -124,6 +134,11 @@ impl ProjectileArchetype {
             style: 0,
             pierce: 0,
             growth: 0.0,
+            bounce_damage: 0.0,
+            bounce_seek: false,
+            drill: 0.0,
+            steer: 0.0,
+            skim: false,
         }
     }
 
@@ -147,6 +162,11 @@ impl ProjectileArchetype {
             style: 0,
             pierce: 0,
             growth: 0.0,
+            bounce_damage: 0.0,
+            bounce_seek: false,
+            drill: 0.0,
+            steer: 0.0,
+            skim: false,
         }
     }
 
@@ -170,6 +190,11 @@ impl ProjectileArchetype {
             style: 0,
             pierce: 0,
             growth: 0.0,
+            bounce_damage: 0.0,
+            bounce_seek: false,
+            drill: 0.0,
+            steer: 0.0,
+            skim: false,
         }
     }
 }
@@ -218,6 +243,18 @@ pub enum FieldKind {
     SlowBullets,
     /// Ghost ping: slow enemy players inside (no effect on bullets).
     SlowPlayers,
+    /// Hurt enemy players inside, `strength` damage per second (no effect on bullets).
+    Harm,
+    /// Heal the owner's side inside, `strength` HP per second (no effect on bullets).
+    Mend,
+}
+
+impl FieldKind {
+    /// Does this field act on bullets at all?
+    #[inline]
+    pub const fn on_bullets(self) -> bool {
+        matches!(self, FieldKind::Attract | FieldKind::Erase | FieldKind::SlowBullets)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -231,6 +268,8 @@ pub struct Field {
     pub timer: f32,
     /// Seconds at creation (for visuals).
     pub duration: f32,
+    /// Moves with its owner (and ends when they die).
+    pub follow: bool,
 }
 
 /// Player body radius used for bullet hits.
@@ -266,6 +305,8 @@ pub struct StepWorld<'a> {
     pub targets: &'a [Target],
     /// Team of each bullet owner id (ids past the roster get a team of their own).
     pub owner_team: [u8; MAX_OWNERS],
+    /// Aim of each bullet owner (steered bullets; zero = nobody to steer them).
+    pub owner_aim: [Vec2; MAX_OWNERS],
     /// Friendly fire for bullets: teammates are hit (never homed on).
     pub friendly_fire: bool,
     pub fields: &'a [Field],
@@ -513,7 +554,7 @@ impl ProjectilePool {
             let team = w.owner_team[o];
             for (fi, fl) in fields.iter().enumerate() {
                 let own = o < crate::MAX_PLAYERS && fl.owner as usize == o;
-                if fl.kind == FieldKind::SlowPlayers || own || w.owner_team[owner_slot(fl.owner)] == team {
+                if !fl.kind.on_bullets() || own || w.owner_team[owner_slot(fl.owner)] == team {
                     continue;
                 }
                 field_idx[o][field_n[o] as usize] = fi as u8;
@@ -532,6 +573,7 @@ impl ProjectilePool {
             enemy_n,
             hit_idx,
             hit_n,
+            owner_aim: w.owner_aim,
             gravity: w.gravity,
             bounds: w.map.size,
             tick: w.tick,
@@ -599,6 +641,7 @@ struct StepCtx<'a> {
     enemy_n: [u8; MAX_OWNERS],
     hit_idx: [[u8; MAX_TARGETS]; MAX_OWNERS],
     hit_n: [u8; MAX_OWNERS],
+    owner_aim: [Vec2; MAX_OWNERS],
     gravity: f32,
     bounds: Vec2,
     tick: u32,
@@ -689,6 +732,17 @@ fn step_slice(
             }
         }
 
+        if a.steer > 0.0 && ctx.owner_aim[o] != Vec2::ZERO {
+            // Turn toward the owner's aim, keeping the speed.
+            let s2 = v.x * v.x + v.y * v.y;
+            let s = s2.sqrt();
+            let w = v + (ctx.owner_aim[o] * s - v) * (a.steer * dt).min(1.0);
+            let w2 = w.x * w.x + w.y * w.y;
+            if w2 > 1e-4 {
+                v = w * (s2 / w2).sqrt();
+            }
+        }
+
         // Effect fields that act on this owner's bullets (other teams', see `integrate`).
         for &fi in &ctx.field_idx[o][..ctx.field_n[o] as usize] {
             let fl = &ctx.fields[fi as usize];
@@ -709,7 +763,7 @@ fn step_slice(
                 }
                 FieldKind::Erase => f |= flag::DEAD | flag::ERASED,
                 FieldKind::SlowBullets => v *= (1.0 - fl.strength * dt).max(0.0),
-                FieldKind::SlowPlayers => {}
+                FieldKind::SlowPlayers | FieldKind::Harm | FieldKind::Mend => {}
             }
         }
         if f & flag::ERASED != 0 {
@@ -726,7 +780,15 @@ fn step_slice(
         let mut b = bounces[i];
         for _ in 0..steps {
             p += v * sub;
-            let mut normal = ctx.map.resolve_circle(&mut p, r);
+            let mut normal = if a.drill > 0.0 {
+                // Tunnel: walls don't stop it, they use up its flight time (`drill` metres = all of it).
+                if ctx.map.resolve_circle(&mut p.clone(), r).is_some() {
+                    life[i] -= a.lifetime * (v.x * v.x + v.y * v.y).sqrt() * sub / a.drill;
+                }
+                None
+            } else {
+                ctx.map.resolve_circle(&mut p, r)
+            };
             for pr in ctx.props {
                 if let Some(nrm) = push_circle_out(pr, &mut p, r) {
                     normal = Some(nrm);
@@ -736,6 +798,10 @@ fn step_slice(
             if let Some(nrm) = normal {
                 let vn = v.x * nrm.x + v.y * nrm.y;
                 if vn < 0.0 {
+                    if a.skim && nrm.y > 0.7 {
+                        v -= nrm * vn;
+                        continue;
+                    }
                     if b == 0 {
                         f |= flag::DEAD | flag::FIZZLED;
                         break;
@@ -806,6 +872,7 @@ mod tests {
             map,
             targets,
             owner_team: core::array::from_fn(|o| o as u8),
+            owner_aim: [Vec2::ZERO; MAX_OWNERS],
             friendly_fire: false,
             fields,
             props: &[],
@@ -932,8 +999,16 @@ mod tests {
         let mut pool = ProjectilePool::with_capacity(2);
         pool.spawn(&a, 0, 1, 0, Vec2::new(20.0, 12.0), Vec2::X);
         pool.spawn(&a, 0, 0, 0, Vec2::new(20.0, 12.0), Vec2::X);
-        let fields =
-            [Field { kind: FieldKind::Erase, owner: 0, pos: Vec2::new(20.0, 12.0), radius: 2.0, strength: 0.0, timer: 1.0, duration: 1.0 }];
+        let fields = [Field {
+            kind: FieldKind::Erase,
+            owner: 0,
+            pos: Vec2::new(20.0, 12.0),
+            radius: 2.0,
+            strength: 0.0,
+            timer: 1.0,
+            duration: 1.0,
+            follow: false,
+        }];
         pool.integrate(&world(&archs, &map, &[], &fields));
         assert!(pool.flags[0] & flag::ERASED != 0, "enemy bullet erased");
         assert_eq!(pool.flags[1] & flag::DEAD, 0, "own bullet untouched");
@@ -949,12 +1024,31 @@ mod tests {
         a.gravity = 0.0;
         let archs = [a.clone()];
         let (at_a, at_b, at_c) = (Vec2::new(10.0, 12.0), Vec2::new(30.0, 12.0), Vec2::new(20.0, 15.0));
-        let erase = |owner, pos| Field { kind: FieldKind::Erase, owner, pos, radius: 1.0, strength: 0.0, timer: 1.0, duration: 1.0 };
+        let erase =
+            |owner, pos| Field { kind: FieldKind::Erase, owner, pos, radius: 1.0, strength: 0.0, timer: 1.0, duration: 1.0, follow: false };
         let fields = [
             erase(0, at_a),
             erase(200, at_b),
-            Field { kind: FieldKind::SlowPlayers, owner: 0, pos: at_c, radius: 3.0, strength: 0.9, timer: 1.0, duration: 1.0 },
-            Field { kind: FieldKind::SlowBullets, owner: 2, pos: at_c, radius: 3.0, strength: 0.5, timer: 1.0, duration: 1.0 },
+            Field {
+                kind: FieldKind::SlowPlayers,
+                owner: 0,
+                pos: at_c,
+                radius: 3.0,
+                strength: 0.9,
+                timer: 1.0,
+                duration: 1.0,
+                follow: false,
+            },
+            Field {
+                kind: FieldKind::SlowBullets,
+                owner: 2,
+                pos: at_c,
+                radius: 3.0,
+                strength: 0.5,
+                timer: 1.0,
+                duration: 1.0,
+                follow: false,
+            },
         ];
         // (owner, position, erased?)
         let cases = [

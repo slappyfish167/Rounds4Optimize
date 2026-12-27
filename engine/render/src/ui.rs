@@ -274,11 +274,29 @@ impl Extras {
                 FieldKind::Attract => ent::ATTRACT,
                 FieldKind::Erase => ent::ERASE,
                 FieldKind::SlowBullets => ent::SLOW,
-                FieldKind::SlowPlayers => ent::GHOST,
+                FieldKind::SlowPlayers | FieldKind::Harm | FieldKind::Mend => ent::GHOST,
             };
-            let col = if f.kind == FieldKind::SlowBullets { [0.55, 0.85, 1.0, 1.0] } else { owner_col(f.owner) };
+            let col = match f.kind {
+                FieldKind::SlowBullets => [0.55, 0.85, 1.0, 1.0],
+                FieldKind::Harm => [1.0, 0.3, 0.15, 1.0],
+                FieldKind::Mend => [0.3, 1.0, 0.5, 1.0],
+                _ => owner_col(f.owner),
+            };
+            // Following fields move with the drawn body, not in sim steps.
+            let at = match world.players.get(f.owner as usize) {
+                Some(p) if f.follow => p.prev.lerp(p.pos, alpha),
+                _ => f.pos,
+            };
             let life = (f.timer / f.duration.max(1e-3)).clamp(0.0, 1.0);
-            self.ent(XInst { a: [f.pos.x, f.pos.y, f.radius, f.radius], b: col, c: [kind, life, 0.0, 0.0], d: [0.0; 4] });
+            self.ent(XInst { a: [at.x, at.y, f.radius, f.radius], b: col, c: [kind, life, 0.0, 0.0], d: [0.0; 4] });
+            // A harmful field around its holder shows as blades circling at its edge.
+            if f.follow && f.kind == FieldKind::Harm {
+                for k in 0..3 {
+                    let t = (world.round_ticks as f32 + alpha) * 0.045 + k as f32 * core::f32::consts::TAU / 3.0;
+                    let c = at + Vec2::new(t.cos(), t.sin()) * (f.radius - 0.2).max(0.5);
+                    self.ent(XInst { a: [c.x, c.y, 0.3, 0.3], b: owner_col(f.owner), c: [ent::SAW, 1.0, 1.0, 0.0], d: [0.0; 4] });
+                }
+            }
         }
         // Sawblades: tracks first (under everything), then the blades.
         let saw_t = world.round_ticks as f32 - 1.0 + alpha;
@@ -360,7 +378,7 @@ impl Extras {
                 let life = (p.anchor_timer / ss_sim::abilities::ANCHOR_WINDOW).clamp(0.0, 1.0);
                 self.ent(XInst { a: [a.x, a.y, 0.45, 0.45], b: [0.25, 1.0, 0.7, 1.0], c: [ent::ANCHOR, life, 0.0, 0.0], d: [0.0; 4] });
             }
-            if p.shield < 0.999 || p.guarding {
+            if p.silence <= 0.0 && (p.shield < 0.999 || p.guarding) {
                 self.ent(XInst {
                     a: [pos.x, pos.y - 0.78, 0.6, 0.1],
                     b: col,
@@ -375,6 +393,19 @@ impl Extras {
                     a: [pos.x - 0.75, pos.y + 1.0, 0.13, 0.13],
                     b: col,
                     c: [ent::ABILITY, ready, p.ability_charges as f32, p.ability_max as f32],
+                    d: [0.0; 4],
+                });
+            }
+            if p.temp_hp > 0.0 || p.auto_block > 0.0 {
+                let c = if p.auto_block > 0.0 { col } else { [1.0, 0.85, 0.35, 1.0] };
+                self.ent(XInst { a: [pos.x, pos.y, 0.85, 0.85], b: c, c: [ent::ERASE, 1.0, 0.0, 0.0], d: [0.0; 4] });
+            }
+            if p.silence > 0.0 {
+                // An empty, greyed-out shield meter: no block right now.
+                self.ent(XInst {
+                    a: [pos.x, pos.y - 0.78, 0.6, 0.1],
+                    b: [0.5, 0.5, 0.55, 1.0],
+                    c: [ent::SHIELD, 0.0, 0.0, 0.0],
                     d: [0.0; 4],
                 });
             }

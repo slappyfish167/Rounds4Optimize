@@ -248,6 +248,17 @@ pub struct Player {
     /// Revives per life from cards, and how many are left this life.
     pub revives: u8,
     pub revives_left: u8,
+    /// Temporary HP (soaks damage first) and its remaining time.
+    pub temp_hp: f32,
+    pub temp_hp_timer: f32,
+    /// Free block from cards: seconds until it starts, how long it will last, seconds left.
+    pub auto_block_delay: f32,
+    pub auto_block_next: f32,
+    pub auto_block: f32,
+    /// Silenced: no block, parry or ability while > 0.
+    pub silence: f32,
+    /// Seconds spent standing still (tracked only for holders of `Still` cards).
+    pub still: f32,
     pub tuning: MoveTuning,
     pub gun: Gun,
 }
@@ -344,6 +355,13 @@ impl Player {
             pending_by: u8::MAX,
             revives: 0,
             revives_left: 0,
+            temp_hp: 0.0,
+            temp_hp_timer: 0.0,
+            auto_block_delay: 0.0,
+            auto_block_next: 0.0,
+            auto_block: 0.0,
+            silence: 0.0,
+            still: 0.0,
             tuning: MoveTuning::default(),
             gun,
         }
@@ -390,6 +408,13 @@ impl Player {
         self.pending_dmg = 0.0;
         self.pending_by = u8::MAX;
         self.revives_left = self.revives;
+        self.temp_hp = 0.0;
+        self.temp_hp_timer = 0.0;
+        self.auto_block_delay = 0.0;
+        self.auto_block_next = 0.0;
+        self.auto_block = 0.0;
+        self.silence = 0.0;
+        self.still = 0.0;
         self.jump_buffer = 0.0;
         self.coyote = 0.0;
     }
@@ -397,7 +422,19 @@ impl Player {
     /// Parry window or held block: incoming bullets are reflected / absorbed.
     #[inline]
     pub fn blocking(&self) -> bool {
-        self.parry_timer > 0.0 || self.guarding
+        self.parry_timer > 0.0 || self.guard_up()
+    }
+
+    /// A held block or a free one from cards is up.
+    #[inline]
+    pub fn guard_up(&self) -> bool {
+        self.guarding || self.auto_block > 0.0
+    }
+
+    /// Any of the API 1.7 card states in use (they are hashed only then).
+    #[inline]
+    pub fn has_card_state(&self) -> bool {
+        self.temp_hp > 0.0 || self.auto_block_delay > 0.0 || self.auto_block > 0.0 || self.silence > 0.0 || self.still > 0.0
     }
 
     /// Body hit radius (bullets, blasts, lasers), scaled by [`Player::size`].
@@ -435,6 +472,11 @@ impl Player {
             self.freeze_timer = (self.freeze_timer - dt).max(0.0);
         }
         let input = if frozen { PlayerInput { aim: ss_core::dmath::dir_to_aim(self.aim), ..Default::default() } } else { input };
+        let mut input = input;
+        if self.silence > 0.0 {
+            self.silence = (self.silence - dt).max(0.0);
+            input.buttons &= !(button::BLOCK | button::ABILITY);
+        }
         let pressed = input.buttons & !self.prev_buttons;
         let released = !input.buttons & self.prev_buttons;
         self.prev_buttons = input.buttons;
@@ -492,7 +534,7 @@ impl Player {
 
         // Defence: tap = parry window, hold past the window = sustained block.
         let block_held = input.held(button::BLOCK);
-        if pressed & button::BLOCK != 0 && self.block_cooldown <= 0.0 && !self.blocking() {
+        if pressed & button::BLOCK != 0 && self.block_cooldown <= 0.0 && self.parry_timer <= 0.0 && !self.guarding {
             self.parry_timer = t.parry_window;
             self.parry_success = false;
             out.parry_started = true;

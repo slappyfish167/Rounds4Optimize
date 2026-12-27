@@ -117,6 +117,20 @@ icon and card kind. Ids **must** start with `my_mod:`. A mod can't replace or de
   size gets stuck in a map), `Regen` (HP per second), `DelayedDamage` (fraction 0..0.9 of each hit taken over the next seconds instead
   of at once; a held block or burn tick is never delayed) and `Revives` (extra lives per round, at most 3: you get back up with 40% HP
   and 1.2 s of protection).
+* **Added in API 1.7.** Stats: `BounceDamage` (fraction of damage gained per bounce, up to 6x the gun's damage), `BounceSeek` (> 0: a
+  bounce turns the bullet at the nearest opponent in sight), `Drill` (metres of wall a bullet can tunnel through; it then never bounces
+  off the map), `Steer` (bullets keep turning toward the holder's aim, 1/s), `Skim` (> 0: bullets slide along floors), `CritChance`
+  (0..1: chance of a double-damage shot), `HealthyArmor` (fraction less damage taken at 90% HP or more, at most 0.75) and `ChaseSpeed`
+  (extra run speed while moving toward the nearest opponent).
+  Triggers: `Pulse` (once a second; `(on: Pulse, every: 5, phase: 1, actions: [..])` fires every 5th second, on the second one of each
+  five when `phase` is 1), `Still` (each second after standing still for 2 s) and `Empty` (the last bullet in the magazine was fired).
+  Actions: `Pull(radius, speed)`, `Silence(radius, seconds)` (no block, parry or ability; radius 0 = the event's target; at most 4 s),
+  `SlowArea(radius, amount, seconds)`, `Drain(radius, damage, max_hp_frac, heal)` (hurt everyone near, heal by a fraction of it),
+  `Shield(amount, seconds)` (temporary HP; the strongest applies, no stacking), `AutoBlock(delay, seconds)` (a free block that fires
+  `Guard` triggers once more, but can't queue another free block) and `HurtSelf(hp)` (never the last HP).
+  Fields: `Harm` (`strength` damage per second to opponents) and `Mend` (`strength` HP per second for your side). `follow: true` on any
+  `Field` makes it move with the holder; a holder has one following field per kind, a new one refreshes it.
+  `grants: 2` on a card hands out that many random cards when it is drafted (at most 3).
 * **`Vfx(name, magnitude)`**: purely cosmetic; plays a named effect from any loaded mod's `vfx/` at the event.
 * **`Script(name, param)`**: queued and delivered to that mod's WASM module (below). `param` is passed through untouched.
 * **`bullet_style`**: a shader from `shaders/` drawn for this player's bullets (the last card picked with a style wins).
@@ -425,12 +439,13 @@ on 1 and 4 threads, and it survives rollback re-simulation.
 
 ## API versioning
 
-* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.6.0`). 1.1 widened the world view to 16 players;
+* `api = "^1.0"` in `mod.toml` is checked against the engine's mod API (`1.7.0`). 1.1 widened the world view to 16 players;
   1.2 added card `category`/`tags` and the `Recoil` action; 1.3 added game modes (`modes/*.ron`, directors, binary ABI 3); 1.4 added
   card classes, the `Hurt` / `Reload` / `Jump` triggers (script event codes 10-12) and `Haste`; 1.5 added the `Pierce`, `BulletGrowth`,
   `PlayerSize`, `Regen`, `DelayedDamage` and `Revives` stats and the `FreezeArea`, `Blink` and `Cloak` actions; 1.6 made guns semi-auto by
   default (one shot per press) and added the `FullAuto` stat (`Add(FullAuto, 1.0)` lets the holder fire by holding). A mod with a mode file
-  should ask for `api = "^1.3"`, one using classes for `"^1.4"`, one using the 1.5 stats or actions for `"^1.5"`, one using `FullAuto` for `"^1.6"`.
+  should ask for `api = "^1.3"`, one using classes for `"^1.4"`, one using the 1.5 stats or actions for `"^1.5"`, one using `FullAuto` for `"^1.6"`,
+  one using anything from the "Added in API 1.7" list above for `"^1.7"` (script event codes 13-15 are `Pulse`, `Still` and `Empty`).
 * Additive changes (new commands, new card actions, new optional fields) bump the minor version. Old mods keep working.
 * Record layout or export changes bump `ss_api_version`. If the host still serves the old layout to old modules (as for ABI 1 → 2, the
   16-player world view) it is a minor API bump; otherwise a major one.

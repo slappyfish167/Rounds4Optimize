@@ -1,0 +1,7 @@
+# Stargazer: a 100-card space-themed pack built only from data primitives. See MODDING.md.
+id = "stargazer"
+name = "Stargazer"
+version = "0.1.0"
+api = "^1.7"
+description = "100 space-themed cards: star signs, orbiting blades, pulses, auras, silence and shields. Pure data, no scripts."
+authors = ["Rounds4Optimize"]

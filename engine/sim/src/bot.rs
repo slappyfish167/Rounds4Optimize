@@ -523,7 +523,7 @@ impl Bot {
         // ---- fire
         let range = arch.map_or(30.0, |a| (a.speed * a.lifetime).clamp(8.0, 60.0));
         let at_target = (aim_at - t.pos).length_squared() < 16.0 && barrel_aim.is_none();
-        let into_parry = skill.respect_parry && (t.parrying() || t.guarding) && at_target;
+        let into_parry = skill.respect_parry && (t.parrying() || t.guard_up()) && at_target;
         let friendly = world.ruleset.friendly_fire_bullets && teammate_in_line(world, me, p.pos, aim_at);
         // A parry reflects the whole burst back: while the target's block is ready, a
         // disciplined bot only fires single bait shots, and unloads once it's spent.
@@ -1189,6 +1189,8 @@ fn stat_unit(s: Stat) -> f32 {
         Stat::AbilityCooldown => 1.0,
         Stat::ParryWindow => 0.05,
         Stat::DamageCap => 20.0,
+        Stat::BounceDamage | Stat::CritChance | Stat::HealthyArmor | Stat::ChaseSpeed => 0.25,
+        Stat::Drill | Stat::Steer => 4.0,
         _ => 1.0,
     }
 }
@@ -1201,7 +1203,7 @@ fn stat_weight(s: Stat) -> f32 {
         Stat::FireRate => 1.0,
         Stat::BulletsPerShot => 0.9,
         Stat::BlockCooldown | Stat::ReloadTime => 0.7,
-        Stat::Bounces | Stat::Homing => 0.6,
+        Stat::Bounces | Stat::Homing | Stat::BounceSeek | Stat::HealthyArmor | Stat::CritChance => 0.6,
         Stat::Ammo | Stat::AirJumps | Stat::RunSpeed | Stat::AbilityCharges | Stat::ParryWindow => 0.5,
         Stat::BulletSpeed | Stat::AbilityCooldown => 0.4,
         Stat::BulletSize | Stat::JumpPower | Stat::ReflectDamage | Stat::AbilityAoe => 0.3,

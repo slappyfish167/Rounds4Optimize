@@ -64,8 +64,12 @@ pub const MIN_ABI_VERSION: i32 = 1;
 /// triggers and the `Haste` action; 1.5 added the `Pierce`, `BulletGrowth`, `PlayerSize`, `Regen`,
 /// `DelayedDamage` and `Revives` stats and the `FreezeArea`, `Blink` and `Cloak` actions; 1.6
 /// made guns semi-auto by default and added the `FullAuto` stat.
+/// 1.7 added the `BounceDamage`, `BounceSeek`, `Drill`, `Steer`, `Skim`, `CritChance`,
+/// `HealthyArmor` and `ChaseSpeed` stats, the `Pulse` / `Still` / `Empty` triggers, the `Pull`,
+/// `Silence`, `SlowArea`, `Drain`, `Shield`, `AutoBlock` and `HurtSelf` actions, `Harm` / `Mend`
+/// and following fields, and `grants`.
 /// 1.0 modules keep working unchanged.
-pub const API_SEMVER: &str = "1.6.0";
+pub const API_SEMVER: &str = "1.7.0";
 /// I/O buffer size.
 pub const IO_BYTES: usize = 64 * 1024;
 /// Where the guest writes commands.

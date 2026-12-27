@@ -220,3 +220,21 @@ The no-card gun is slower so early fights are about aim and blocks, and cards th
 A press that lands up to 0.15 s before the gun is ready is buffered, so mashing never eats a shot. `FireRate` and `BulletSpeed`
 cards still stack on the new base as before. The new `FullAuto` stat (`Add(FullAuto, 1.0)`, any value above 0) lets the holder
 fire by holding; Hair Trigger, Overclock and Hose Down (Classic Arsenal) grant it. Bots pulse the trigger on semi-auto guns.
+
+## Card effects, round three (sim version 13, mod API 1.7)
+
+New primitives for effects the format could not express: bullets that drill, steer, skim, seek after a bounce, grow on every bounce or
+crit; triggers on a clock, on standing still and on the last bullet; pulls, silence, area slows and drains; temporary HP; free blocks; HP
+costs; harmful, healing and following fields; cards that grant cards. [`MODDING.md`](../MODDING.md) has the full list with limits, and
+`engine/sim/tests/card_effects_17.rs` checks each one in a real world step plus rollback equivalence with all of them in play.
+
+* **State.** Player fields only (temporary HP, free-block timers, silence, standing time) and a `follow` flag on fields. They are hashed
+  only while in use, so matches without these cards keep their old checksums (the golden tests are unchanged).
+* **No runaway loops.** A free block fires `Guard` triggers one effect generation deeper, and `AutoBlock` ignores events that aren't
+  direct player actions, so an echo can't echo. Following fields refresh instead of piling up. Seeking bounces are capped at 256 per tick.
+* **Drilling uses flight time.** A bullet inside a wall burns its remaining lifetime so that `Drill` metres use all of it. That needs no
+  extra projectile column.
+
+They are used by 27 new cards in `mods/classic_arsenal` and by `mods/stargazer`, a 100-card space-themed pack. Balance was checked with
+each card alone against an empty hand, 40 bot fights per card: most land between 40% and 85% wins, the same spread as existing cards
+(Heavy Payload 55%, Marksman 87%, Heavyweight 90%). Bots can't use lobbed, steered or area-denial cards well, so those read low.

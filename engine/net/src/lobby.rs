@@ -47,7 +47,11 @@ use crate::wire::{Kind, Reader, Writer};
 ///    hidden from homing, zaps and bots). Card effects are hashed only when in use.
 /// 11: movement and gun feel. Every shot pushes the shooter back, bullet hits knock harder and
 ///    pop the target up, speed above running pace carries, and holding jump floats at the apex.
-pub const SIM_VERSION: u32 = 11;
+/// 13: the API 1.7 card effects (bounce damage and seeking bounces, drilling, steered and
+///    floor-hugging bullets, crits, silence, temporary HP, free blocks, pulls, following, harmful
+///    and healing fields, pulse / still / last-bullet triggers). Hashed only when in use.
+///    (12 is the tilted-blocks and open-arenas work, developed in parallel.)
+pub const SIM_VERSION: u32 = 13;
 
 /// How an online match's packets travel. Each route has its own player cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
