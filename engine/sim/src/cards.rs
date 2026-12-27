@@ -90,9 +90,26 @@ pub enum Stat {
     Revives,
     /// > 0: full-auto gun (hold to keep firing). Guns are semi-auto by default (API 1.6).
     FullAuto,
+    /// Bullets gain this fraction of their damage on every bounce, up to
+    /// [`BOUNCE_DAMAGE_MAX`] times the gun's damage (API 1.7).
+    BounceDamage,
+    /// > 0: a bouncing bullet heads for the nearest opponent it has a clear line to (API 1.7).
+    BounceSeek,
+    /// Metres of wall a bullet can tunnel through; it then never bounces (API 1.7).
+    Drill,
+    /// Bullets keep turning toward where the holder aims, at this rate (1/s) (API 1.7).
+    Steer,
+    /// > 0: bullets slide along floors instead of bouncing off them (API 1.7).
+    Skim,
+    /// Chance (0..1) that a shot deals double damage (API 1.7).
+    CritChance,
+    /// Fraction less damage taken while at 90% HP or more (API 1.7).
+    HealthyArmor,
+    /// Extra run speed (0.5 = +50%) while moving toward the nearest opponent (API 1.7).
+    ChaseSpeed,
 }
 
-pub const STAT_COUNT: usize = Stat::FullAuto as usize + 1;
+pub const STAT_COUNT: usize = Stat::ChaseSpeed as usize + 1;
 
 impl Stat {
     /// Human label for card text.
@@ -137,6 +154,14 @@ impl Stat {
             Stat::DelayedDamage => "of damage taken slowly",
             Stat::Revives => "Revive",
             Stat::FullAuto => "Full auto",
+            Stat::BounceDamage => "Damage per bounce",
+            Stat::BounceSeek => "Bounces seek foes",
+            Stat::Drill => "m wall drilling",
+            Stat::Steer => "Shots follow your aim",
+            Stat::Skim => "Shots hug the floor",
+            Stat::CritChance => "Crit chance",
+            Stat::HealthyArmor => "Armor above 90% HP",
+            Stat::ChaseSpeed => "Speed toward foes",
         }
     }
 
@@ -194,6 +219,12 @@ pub enum On {
     Reload,
     /// The holder jumps (ground, air or wall jump).
     Jump,
+    /// Once a second while the holder lives (`every` / `phase` on the trigger slow it down) (API 1.7).
+    Pulse,
+    /// Once a second while the holder has stood still for [`STILL_SECS`] or longer (API 1.7).
+    Still,
+    /// The holder fires the last bullet in the magazine (API 1.7).
+    Empty,
 }
 
 impl On {
@@ -216,6 +247,9 @@ impl On {
             On::Hurt => "When hit",
             On::Reload => "On reload",
             On::Jump => "On jump",
+            On::Pulse => "Every second",
+            On::Still => "Standing still",
+            On::Empty => "On last bullet",
         }
     }
 }
@@ -227,6 +261,10 @@ pub enum CardField {
     SlowPlayers,
     Attract,
     Erase,
+    /// Hurts opponents inside: `strength` damage per second (API 1.7).
+    Harm,
+    /// Heals the holder and teammates inside: `strength` HP per second (API 1.7).
+    Mend,
 }
 
 impl CardField {
@@ -236,6 +274,8 @@ impl CardField {
             CardField::SlowPlayers => FieldKind::SlowPlayers,
             CardField::Attract => FieldKind::Attract,
             CardField::Erase => FieldKind::Erase,
+            CardField::Harm => FieldKind::Harm,
+            CardField::Mend => FieldKind::Mend,
         }
     }
 }
@@ -280,8 +320,16 @@ pub enum Action {
     },
     /// Delayed explosion at the event position.
     Fuse { delay: f32, radius: f32, damage: f32 },
-    /// Place an effect field at the event position.
-    Field { field: CardField, radius: f32, seconds: f32, strength: f32 },
+    /// Place an effect field at the event position. `follow: true` (API 1.7) makes it
+    /// move with the holder; a holder has at most one following field of each kind.
+    Field {
+        field: CardField,
+        radius: f32,
+        seconds: f32,
+        strength: f32,
+        #[serde(default)]
+        follow: bool,
+    },
     /// Lock the shooter of the parried projectile in place.
     Freeze { seconds: f32 },
     /// Destroy every enemy projectile and field on screen.
@@ -309,6 +357,39 @@ pub enum Action {
     /// Turn the holder invisible for `seconds` (capped at [`MAX_CLOAK`]): homing
     /// bullets, zaps and bots lose track of them. Firing breaks it (API 1.5).
     Cloak { seconds: f32 },
+    /// Drag every opponent within `radius` metres toward the event at `speed` m/s (API 1.7).
+    Pull { radius: f32, speed: f32 },
+    /// Opponents within `radius` metres (0 = the event's target) can't block, parry or
+    /// use abilities for `seconds`, at most [`MAX_SILENCE`] (API 1.7).
+    Silence {
+        #[serde(default)]
+        radius: f32,
+        seconds: f32,
+    },
+    /// Slow every opponent within `radius` metres by `amount` for `seconds` (API 1.7).
+    SlowArea { radius: f32, amount: f32, seconds: f32 },
+    /// Damage every opponent within `radius` metres by `damage` + `max_hp_frac` of the
+    /// holder's Max HP, and heal the holder for `heal` x the damage dealt (API 1.7).
+    Drain {
+        radius: f32,
+        #[serde(default)]
+        damage: f32,
+        #[serde(default)]
+        max_hp_frac: f32,
+        #[serde(default)]
+        heal: f32,
+    },
+    /// Temporary HP that soaks damage first and runs out after `seconds` (API 1.7).
+    Shield { amount: f32, seconds: f32 },
+    /// A free block after `delay` seconds, lasting `seconds`. It counts as a guard, so
+    /// `Guard` triggers fire again (once: an effect can't chain blocks forever) (API 1.7).
+    AutoBlock {
+        #[serde(default)]
+        delay: f32,
+        seconds: f32,
+    },
+    /// The holder loses `hp` HP, never the last one (API 1.7).
+    HurtSelf { hp: f32 },
     /// Run a mod's WASM script: `name` is `"modid:script"`. Batched once per tick per mod.
     Script {
         #[serde(deserialize_with = "de_script")]
@@ -334,6 +415,10 @@ pub struct ScriptRef {
 
 fn one() -> f32 {
     1.0
+}
+
+fn one_u8() -> u8 {
+    1
 }
 
 /// `category: Chaos` (written bare, not `Some(Chaos)`).
@@ -379,6 +464,8 @@ impl Action {
                 CardField::SlowPlayers => "slow zone",
                 CardField::Attract => "gravity well",
                 CardField::Erase => "null field",
+                CardField::Harm => "harmful zone",
+                CardField::Mend => "healing zone",
             }
             .to_string(),
             Action::Freeze { .. } => "freeze them".to_string(),
@@ -392,6 +479,15 @@ impl Action {
             Action::Equalize { .. } => "jam the leader".to_string(),
             Action::Recoil { .. } => "recoil hop".to_string(),
             Action::Haste { .. } => "speed burst".to_string(),
+            Action::Pull { .. } => "pull foes in".to_string(),
+            Action::Silence { .. } => "silence".to_string(),
+            Action::SlowArea { .. } => "slow nearby".to_string(),
+            Action::Drain { heal, .. } if heal > 0.0 => "drain nearby".to_string(),
+            Action::Drain { .. } => "hurt nearby".to_string(),
+            Action::Shield { .. } => "bonus HP".to_string(),
+            Action::AutoBlock { delay, .. } if delay > 0.0 => "block again".to_string(),
+            Action::AutoBlock { .. } => "free block".to_string(),
+            Action::HurtSelf { .. } => "costs HP".to_string(),
             Action::Script { .. } => "special effect".to_string(),
             Action::Vfx { .. } => return None,
         })
@@ -438,14 +534,21 @@ impl Action {
             }
             Action::Fuse { delay, damage, .. } => format!("{delay:.1}s fuse, {damage:.0} dmg"),
             Action::Haste { amount, seconds } => format!("+{:.0}% speed {seconds:.1}s", amount * 100.0),
-            Action::Field { field, seconds, .. } => {
+            Action::Field { field, seconds, strength, follow, .. } => {
                 let what = match field {
                     CardField::SlowBullets => "bullet-slow field",
                     CardField::SlowPlayers => "slow zone",
                     CardField::Attract => "gravity well",
                     CardField::Erase => "null field",
+                    CardField::Harm => "harmful zone",
+                    CardField::Mend => "healing zone",
                 };
-                format!("{what} {seconds:.1}s")
+                let rate = match field {
+                    CardField::Harm => format!(" {strength:.0} dmg/s"),
+                    CardField::Mend => format!(" {strength:.0} HP/s"),
+                    _ => String::new(),
+                };
+                format!("{what}{rate}{} {seconds:.1}s", if follow { " around you" } else { "" })
             }
             Action::Freeze { seconds } => format!("freeze {seconds:.1}s"),
             Action::FreezeArea { radius, seconds } => format!("freeze foes within {radius:.0}m {seconds:.1}s"),
@@ -457,6 +560,27 @@ impl Action {
             Action::AoeImmunity { seconds } => format!("{seconds:.1}s blast immunity"),
             Action::Equalize { seconds } => format!("disable leader's best card {seconds:.0}s"),
             Action::Recoil { speed } => format!("recoil {speed:.0} m/s"),
+            Action::Pull { radius, .. } => format!("pull in foes within {radius:.0}m"),
+            Action::Silence { radius, seconds } if radius > 0.0 => format!("no blocks or abilities within {radius:.0}m {seconds:.1}s"),
+            Action::Silence { seconds, .. } => format!("no blocks or abilities {seconds:.1}s"),
+            Action::SlowArea { radius, amount, seconds } => {
+                format!("slow foes within {radius:.0}m {:.0}% {seconds:.1}s", amount * 100.0)
+            }
+            Action::Drain { radius, damage, max_hp_frac, heal } => {
+                let mut dmg = Vec::new();
+                if damage > 0.0 {
+                    dmg.push(format!("{damage:.0}"));
+                }
+                if max_hp_frac > 0.0 {
+                    dmg.push(format!("{:.0}% of your Max HP", max_hp_frac * 100.0));
+                }
+                let back = if heal > 0.0 { format!(", heal {:.0}% of it", heal * 100.0) } else { String::new() };
+                format!("{} dmg within {radius:.0}m{back}", dmg.join(" + "))
+            }
+            Action::Shield { amount, seconds } => format!("+{amount:.0} temporary HP {seconds:.1}s"),
+            Action::AutoBlock { delay, seconds } if delay > 0.0 => format!("block again after {delay:.1}s for {seconds:.1}s"),
+            Action::AutoBlock { seconds, .. } => format!("free block {seconds:.1}s"),
+            Action::HurtSelf { hp } => format!("lose {hp:.0} HP"),
             Action::Script { .. } => "scripted effect".to_string(),
             Action::Vfx { .. } => String::new(),
         }
@@ -466,7 +590,37 @@ impl Action {
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Trigger {
     pub on: On,
+    /// `Pulse` only: fire on every n-th pulse (1..=[`MAX_EVERY`], default 1 = each second) (API 1.7).
+    #[serde(default = "one_u8")]
+    pub every: u8,
+    /// `Pulse` only: which of the `every` pulses (0..every) (API 1.7).
+    #[serde(default)]
+    pub phase: u8,
     pub actions: Vec<Action>,
+}
+
+impl Trigger {
+    /// "On hit", "Every 4s", ...
+    pub fn label(&self) -> String {
+        if self.on == On::Pulse && self.every > 1 { format!("Every {}s", self.every) } else { self.on.label().to_string() }
+    }
+}
+
+/// One compiled (event, action) pair of a [`Loadout`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bound {
+    pub on: On,
+    pub every: u8,
+    pub phase: u8,
+    pub act: Action,
+}
+
+impl Bound {
+    /// Does this pair react to an event of kind `bit`? For pulses `source` is the pulse number.
+    #[inline]
+    pub fn reacts(&self, bit: u16, source: u32) -> bool {
+        self.on.bit() == bit && (self.on != On::Pulse || source % self.every.max(1) as u32 == self.phase as u32)
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -781,7 +935,14 @@ impl CardAnim {
             Action::Slow { .. } | Action::Freeze { .. } | Action::FreezeArea { .. } => CardAnim::Frost,
             Action::Burn { .. } => CardAnim::Fire,
             Action::Reload { .. } | Action::ReduceCooldown { .. } => CardAnim::Gears,
-            Action::Field { field: CardField::Attract, .. } => CardAnim::Vortex,
+            Action::Field { field: CardField::Attract, .. } | Action::Pull { .. } => CardAnim::Vortex,
+            Action::Field { field: CardField::Harm, .. } => CardAnim::Nova,
+            Action::Field { field: CardField::Mend, .. } => CardAnim::Heal,
+            Action::Silence { .. } => CardAnim::Chaos,
+            Action::SlowArea { .. } => CardAnim::Frost,
+            Action::Drain { .. } => CardAnim::Nova,
+            Action::Shield { .. } | Action::AutoBlock { .. } => CardAnim::Shield,
+            Action::HurtSelf { .. } => return None,
             Action::Field { field: CardField::SlowBullets | CardField::SlowPlayers, .. } => CardAnim::Frost,
             Action::Field { field: CardField::Erase, .. } | Action::ClearEnemyProjectiles | Action::AoeImmunity { .. } => CardAnim::Shield,
             Action::Laser { .. } => CardAnim::Beam,
@@ -796,19 +957,19 @@ impl CardAnim {
     /// The motif a stat suggests (`None` = cosmetic / no strong look).
     pub fn for_stat(s: Stat) -> Option<CardAnim> {
         Some(match s {
-            Stat::Damage | Stat::Knockback | Stat::DamageCap | Stat::Pierce => CardAnim::Impact,
+            Stat::Damage | Stat::Knockback | Stat::DamageCap | Stat::Pierce | Stat::CritChance => CardAnim::Impact,
             Stat::BulletSize | Stat::BulletGrowth | Stat::PlayerSize => CardAnim::Grow,
-            Stat::Bounces => CardAnim::Ricochet,
+            Stat::Bounces | Stat::BounceDamage => CardAnim::Ricochet,
             Stat::BulletsPerShot | Stat::Spread => CardAnim::Volley,
             Stat::FireRate | Stat::FullAuto | Stat::Ammo | Stat::ReloadTime | Stat::AbilityCooldown | Stat::AbilityCharges => {
                 CardAnim::Gears
             }
-            Stat::Homing => CardAnim::Seeker,
+            Stat::Homing | Stat::BounceSeek | Stat::Steer => CardAnim::Seeker,
             Stat::BulletGravity | Stat::AbilityAoe | Stat::AbilityKnockback => CardAnim::Vortex,
-            Stat::BulletSpeed | Stat::Lifetime | Stat::Drag => CardAnim::Beam,
+            Stat::BulletSpeed | Stat::Lifetime | Stat::Drag | Stat::Drill | Stat::Skim => CardAnim::Beam,
             Stat::MaxHp | Stat::Regen | Stat::Revives | Stat::DelayedDamage => CardAnim::Heal,
-            Stat::RunSpeed | Stat::JumpPower | Stat::AirJumps => CardAnim::Speed,
-            Stat::BlockCooldown | Stat::ParryWindow | Stat::ReflectSpeed | Stat::ReflectDamage => CardAnim::Shield,
+            Stat::RunSpeed | Stat::JumpPower | Stat::AirJumps | Stat::ChaseSpeed => CardAnim::Speed,
+            Stat::BlockCooldown | Stat::ParryWindow | Stat::ReflectSpeed | Stat::ReflectDamage | Stat::HealthyArmor => CardAnim::Shield,
             Stat::DeployableHp | Stat::DeployableDuration | Stat::DeployableExplode => CardAnim::Drones,
             Stat::Trail | Stat::Glow => return None,
         })
@@ -881,6 +1042,10 @@ pub struct Card {
     /// Offered only while the player doesn't hold it (capstones).
     #[serde(default)]
     pub unique: bool,
+    /// Drafting this card also hands the player this many random other cards, at most
+    /// [`MAX_GRANTS`] (API 1.7).
+    #[serde(default)]
+    pub grants: u8,
     /// Flavour line shown under the stats.
     #[serde(default)]
     pub text: String,
@@ -972,7 +1137,7 @@ impl Card {
         }
         let trig = self.triggers.iter().find_map(|t| {
             let a = t.actions.iter().find_map(|a| a.short())?;
-            Some(format!("{}: {a}", t.on.label()))
+            Some(format!("{}: {a}", t.label()))
         });
         let stat = self.stats.iter().map(|m| stat_line(*m)).find(|l| l.1 > 0).map(|l| l.0);
         match (trig, stat) {
@@ -991,7 +1156,7 @@ impl Card {
         for t in &self.triggers {
             let acts: Vec<String> = t.actions.iter().map(|a| a.describe()).filter(|d| !d.is_empty()).collect();
             if !acts.is_empty() {
-                out.push(format!("{}: {}", t.on.label(), acts.join(", ")));
+                out.push(format!("{}: {}", t.label(), acts.join(", ")));
             }
         }
         out
@@ -1018,6 +1183,9 @@ impl Card {
             };
             out.push((txt, 0));
         }
+        if self.grants > 0 {
+            out.push((format!("Draft {} random extra card{}", self.grants, if self.grants == 1 { "" } else { "s" }), 1));
+        }
         for m in &self.stats {
             out.push(stat_line(*m));
         }
@@ -1032,8 +1200,12 @@ pub fn stat_line(m: Modifier) -> (String, i8) {
         Modifier::Add(s, v) => (s, v, false),
         Modifier::Mul(s, v) => (s, v, true),
     };
-    let frac_add = !mul && matches!(s, Stat::DelayedDamage | Stat::BulletGrowth);
-    let txt = if matches!(s, Stat::DeployableExplode | Stat::FullAuto) {
+    let frac_add = !mul
+        && matches!(
+            s,
+            Stat::DelayedDamage | Stat::BulletGrowth | Stat::BounceDamage | Stat::CritChance | Stat::HealthyArmor | Stat::ChaseSpeed
+        );
+    let txt = if matches!(s, Stat::DeployableExplode | Stat::FullAuto | Stat::BounceSeek | Stat::Steer | Stat::Skim) {
         s.label().to_string()
     } else if frac_add {
         format!("{}{:.0}% {}", if v >= 0.0 { "+" } else { "" }, v * 100.0, s.label())
@@ -1283,7 +1455,16 @@ fn validate(c: &Card) -> Result<(), CardError> {
             return bad("negative multiplier");
         }
     }
+    if c.grants > MAX_GRANTS {
+        return bad(&format!("grants at most {MAX_GRANTS} cards"));
+    }
     for t in &c.triggers {
+        if !(1..=MAX_EVERY).contains(&t.every) || t.phase >= t.every {
+            return bad(&format!("every must be 1..={MAX_EVERY} and phase below it"));
+        }
+        if t.every > 1 && t.on != On::Pulse {
+            return bad("every / phase only work on Pulse");
+        }
         for a in &t.actions {
             let nums: &[f32] = match a {
                 Action::Split { spread_deg, damage_mul, speed_mul, .. } => &[*spread_deg, *damage_mul, *speed_mul],
@@ -1299,6 +1480,13 @@ fn validate(c: &Card) -> Result<(), CardError> {
                 Action::Field { radius, seconds, strength, .. } => &[*radius, *seconds, *strength],
                 Action::FreezeArea { radius, seconds } => &[*radius, *seconds],
                 Action::Blink { distance } => std::slice::from_ref(distance),
+                Action::Pull { radius, speed } => &[*radius, *speed],
+                Action::Silence { radius, seconds } => &[*radius, *seconds],
+                Action::SlowArea { radius, amount, seconds } => &[*radius, *amount, *seconds],
+                Action::Drain { radius, damage, max_hp_frac, heal } => &[*radius, *damage, *max_hp_frac, *heal],
+                Action::Shield { amount, seconds } => &[*amount, *seconds],
+                Action::AutoBlock { delay, seconds } => &[*delay, *seconds],
+                Action::HurtSelf { hp } => std::slice::from_ref(hp),
                 Action::Freeze { seconds } | Action::AoeImmunity { seconds } | Action::Equalize { seconds } | Action::Cloak { seconds } => {
                     std::slice::from_ref(seconds)
                 }
@@ -1348,6 +1536,26 @@ pub const MAX_BLINK: f32 = 14.0;
 pub const MAX_CLOAK: f32 = 8.0;
 /// Most [`Stat::Revives`] a stack can reach.
 pub const MAX_REVIVES: f32 = 3.0;
+/// Longest [`Action::Silence`] (s).
+pub const MAX_SILENCE: f32 = 4.0;
+/// Most temporary HP [`Action::Shield`] can stack to, and its longest duration (s).
+pub const MAX_TEMP_HP: f32 = 300.0;
+pub const MAX_TEMP_HP_SECS: f32 = 15.0;
+/// Longest free block and longest delay before it ([`Action::AutoBlock`], s).
+pub const MAX_AUTO_BLOCK: f32 = 1.5;
+pub const MAX_AUTO_BLOCK_DELAY: f32 = 5.0;
+/// Fastest [`Action::Pull`] (m/s).
+pub const MAX_PULL: f32 = 24.0;
+/// Bounce damage stops growing at this many times the gun's damage ([`Stat::BounceDamage`]).
+pub const BOUNCE_DAMAGE_MAX: f32 = 6.0;
+/// Damage multiplier of a critical shot ([`Stat::CritChance`]).
+pub const CRIT_MUL: f32 = 2.0;
+/// Seconds of standing still before [`On::Still`] starts firing.
+pub const STILL_SECS: f32 = 2.0;
+/// Slowest pulse trigger ([`Trigger::every`]).
+pub const MAX_EVERY: u8 = 30;
+/// Most cards one card can hand out ([`Card::grants`]).
+pub const MAX_GRANTS: u8 = 3;
 
 /// Max triggers per player (bounded so trigger dispatch is O(1)-ish per event).
 pub const MAX_TRIGGERS: usize = 64;
@@ -1360,7 +1568,7 @@ pub struct Loadout {
     pub max_hp: f32,
     pub arch: ProjectileArchetype,
     /// Flattened (event, action) pairs in pick order.
-    pub triggers: Vec<(On, Action)>,
+    pub triggers: Vec<Bound>,
     /// Bit per `On` with at least one trigger: cheap early-out per event.
     pub mask: u16,
     pub ability: Option<AbilityKind>,
@@ -1386,6 +1594,12 @@ pub struct Loadout {
     pub delayed: f32,
     /// Extra lives per round.
     pub revives: u8,
+    /// Chance of a critical shot.
+    pub crit: f32,
+    /// Fraction less damage taken near full HP.
+    pub healthy_armor: f32,
+    /// Extra run speed toward the nearest opponent.
+    pub chase: f32,
 }
 
 pub const BASE_PARRY_WINDOW: f32 = 0.18;
@@ -1417,7 +1631,7 @@ impl Loadout {
             for t in &c.triggers {
                 for a in &t.actions {
                     if triggers.len() < MAX_TRIGGERS {
-                        triggers.push((t.on, *a));
+                        triggers.push(Bound { on: t.on, every: t.every, phase: t.phase, act: *a });
                     }
                 }
             }
@@ -1456,6 +1670,11 @@ impl Loadout {
         arch.style = style;
         arch.pierce = f(Stat::Pierce, base_arch.pierce as f32, 0.0, 8.0).round() as u8;
         arch.growth = f(Stat::BulletGrowth, base_arch.growth, 0.0, 4.0);
+        arch.bounce_damage = f(Stat::BounceDamage, base_arch.bounce_damage, 0.0, 4.0);
+        arch.bounce_seek = f(Stat::BounceSeek, 0.0, 0.0, 1.0) > 0.0;
+        arch.drill = f(Stat::Drill, base_arch.drill, 0.0, 40.0);
+        arch.steer = f(Stat::Steer, base_arch.steer, 0.0, 20.0);
+        arch.skim = f(Stat::Skim, 0.0, 0.0, 1.0) > 0.0;
 
         let mut gun = *base_gun;
         gun.bullets_per_shot = f(Stat::BulletsPerShot, base_gun.bullets_per_shot as f32, 1.0, 10_000.0).round() as u16;
@@ -1473,7 +1692,7 @@ impl Loadout {
         tuning.block_cooldown = f(Stat::BlockCooldown, base_tuning.block_cooldown, 0.2, 20.0) * law.cooldowns;
 
         let max_hp = (f(Stat::MaxHp, base_hp, 10.0, 5000.0) * law.max_hp).max(5.0);
-        let mask = triggers.iter().fold(0u16, |m, (on, _)| m | on.bit());
+        let mask = triggers.iter().fold(0u16, |m, b| m | b.on.bit());
         let base_cd = ability.map_or(8.0, |a| a.cooldown());
         Self {
             gun,
@@ -1499,6 +1718,9 @@ impl Loadout {
             regen: f(Stat::Regen, 0.0, 0.0, 200.0),
             delayed: f(Stat::DelayedDamage, 0.0, 0.0, 0.9),
             revives: f(Stat::Revives, 0.0, 0.0, MAX_REVIVES).round() as u8,
+            crit: f(Stat::CritChance, 0.0, 0.0, 1.0),
+            healthy_armor: f(Stat::HealthyArmor, 0.0, 0.0, 0.75),
+            chase: f(Stat::ChaseSpeed, 0.0, 0.0, 1.5),
         }
     }
 }

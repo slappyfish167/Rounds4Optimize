@@ -1,6 +1,6 @@
 # Classic Arsenal
 
-70 genre-staple arena-shooter card effects (glass cannon, shotgun spread, lifesteal, poison, stuns,
+97 genre-staple arena-shooter card effects (glass cannon, shotgun spread, lifesteal, poison, stuns,
 block payoffs and so on), built only from the engine's data primitives. The names and flavour text are
 original working titles: rename them in `cards/arsenal.ron` whenever you like (keep the `id`s stable so
 saved loadouts and `--cards0` flags keep working).
@@ -86,3 +86,38 @@ The last 20 cards use the mod API 1.5 primitives (sim version 8): `Pierce`, `Bul
 | Permafrost Shell | Defense | Mul(MaxHp, 1.1); On Hurt: FreezeArea(radius: 2.5, seconds: 0.5) |
 | Spare Heart | Defense | Add(Revives, 1.0), Mul(MaxHp, 0.8) |
 | Encore | Offense | Add(Revives, 1.0), Mul(MaxHp, 0.7), Mul(Damage, 1.1) |
+
+## Added with mod API 1.7
+
+These 27 cards use the 1.7 primitives: drilling, steered and floor-hugging bullets, seeking bounces, silence, temporary HP,
+free blocks, pulls and healing / harmful zones.
+
+| Card | Category | Rarity | Effect |
+|---|---|---|---|
+| Corner Pocket | Projectile | Uncommon | Add(Bounces, 1.0), Add(BounceSeek, 1.0), Mul(Damage, 0.85) |
+| Leaf Blower | Projectile | Common | Mul(Knockback, 2.4), Add(ReloadTime, 0.2) |
+| Blood Money | Offense | Rare | Mul(FireRate, 3.0), Add(Ammo, 8.0), Add(FullAuto, 1.0), Mul(Damage, 0.75); On Fire: HurtSelf(hp: 3.0) |
+| Woodpecker | Projectile | Rare | Add(Drill, 7.0), Mul(BulletSpeed, 1.1), Add(ReloadTime, 0.25) |
+| Backseat Driver | Projectile | Rare | Add(Steer, 5.0), Mul(BulletSpeed, 0.7), Mul(BulletGravity, 0.2), Mul(Lifetime, 1.4) |
+| Compound Interest | Projectile | Rare | Add(Bounces, 2.0), Add(BounceDamage, 0.7), Mul(Damage, 0.75), Add(ReloadTime, 0.3) |
+| Floor Shark | Projectile | Uncommon | Add(Skim, 1.0), Mul(BulletSpeed, 1.15), Mul(Lifetime, 1.3) |
+| Picnic Blanket | Defense | Common | Mul(MaxHp, 1.2), Mul(BlockCooldown, 1.1); On Guard: Field(field: Mend, radius: 2.6, seconds: 3.0, strength: 12.0) |
+| Loose Cargo | Defense | Uncommon | Mul(MaxHp, 1.2), Mul(BlockCooldown, 1.1); On Guard: Fuse(delay: 0.5, radius: 1.8, damage: 14.0), Fuse(delay: 0.9, radius: 2.2, damage: 14.0), Fuse(delay: 1.3, radius: 2.6, damage: 14.0) |
+| Say It Again | Defense | Uncommon | Mul(MaxHp, 1.2), Mul(BlockCooldown, 1.1); On Guard: AutoBlock(delay: 1.6, seconds: 0.5) |
+| Come Here | Defense | Uncommon | Mul(MaxHp, 1.3), Mul(BlockCooldown, 1.1); On Guard: Pull(radius: 9.0, speed: 16.0) |
+| Heavy Presence | Defense | Uncommon | Mul(MaxHp, 1.25), Mul(BlockCooldown, 1.15); On Guard: Drain(radius: 3.6, max_hp_frac: 0.2) |
+| Battering Ram | Mobility | Uncommon | Mul(BlockCooldown, 1.15); On Guard: Blink(distance: 4.5), Explode(radius: 2.2, damage: 12.0, knockback: 14.0), AutoBlock(delay: 0.4, seconds: 0.4) |
+| Shush | Defense | Uncommon | Mul(MaxHp, 1.2), Mul(BlockCooldown, 1.1); On Guard: Silence(radius: 4.5, seconds: 2.0) |
+| Bad Carpet | Defense | Uncommon | Mul(BlockCooldown, 1.1); On Guard: Field(field: Harm, radius: 2.6, seconds: 3.0, strength: 14.0), Field(field: SlowPlayers, radius: 2.6, seconds: 3.0, strength: 0.35) |
+| Ripsaw Waltz | Defense | Rare | Mul(MaxHp, 1.2), Mul(BlockCooldown, 1.1); On Guard: Field(field: Harm, radius: 2.0, seconds: 3.5, strength: 26.0, follow: true) |
+| Dying Star | Defense | Rare | Mul(MaxHp, 1.3), Mul(BlockCooldown, 1.25); On Guard: Pull(radius: 9.0, speed: 18.0), Fuse(delay: 0.7, radius: 3.2, damage: 18.0), Field(field: SlowPlayers, radius: 3.4, seconds: 1.6, strength: 0.7), FreezeArea(radius: 2.4, seconds: 0.5) |
+| Second Dinner | Defense | Uncommon | On Hit: Shield(amount: 45.0, seconds: 3.0) |
+| Bloodhound Legs | Mobility | Common | Add(ChaseSpeed, 0.45), Mul(MaxHp, 1.1) |
+| Finders Keepers | Utility | Uncommon | Add(ReloadTime, 0.4); On Hit: Reload(bullets: 1) |
+| Loaded Question | Offense | Rare | Mul(BlockCooldown, 1.1); On Guard: ChargeShot(damage_mul: 1.8, size_mul: 1.5); On Hit: Explode(radius: 1.8, damage: 8.0, knockback: 6.0) |
+| Deep Breath | Defense | Rare | Mul(MaxHp, 1.15); On Still: Shield(amount: 40.0, seconds: 1.5), Pull(radius: 9.0, speed: 9.0), Drain(radius: 5.5, damage: 14.0) |
+| Cold Company | Defense | Rare | Mul(MaxHp, 1.2); On Pulse: SlowArea(radius: 5.0, amount: 0.35, seconds: 1.1) |
+| Uninvited Guest | Defense | Rare | Mul(MaxHp, 1.15); On Pulse: Drain(radius: 5.0, damage: 6.0, heal: 1.0) |
+| Sun Lamp | Offense | Rare | Mul(MaxHp, 1.2); On Empty: Drain(radius: 4.0, damage: 8.0); On Reload: Drain(radius: 6.0, damage: 12.0) |
+| Last Word | Defense | Rare | Add(ReloadTime, 0.4), Mul(BlockCooldown, 1.15); On Empty: AutoBlock(seconds: 0.9) |
+| Mint Condition | Defense | Rare | Add(HealthyArmor, 0.6), Mul(MaxHp, 1.1) |

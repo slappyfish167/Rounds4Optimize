@@ -278,6 +278,13 @@ macro_rules! phase {
 pub const ARCH_BASIC: u16 = 0;
 pub const ARCH_CHAOS: u16 = 1;
 pub const ARCH_TURRET: u16 = 2;
+/// Ticks between `Pulse` events (one second).
+const PULSE_TICKS: u32 = 120;
+/// How far a `BounceSeek` bullet looks for an opponent (m), and how many bullets may look per tick.
+const BOUNCE_SEEK_RANGE: f32 = 18.0;
+const MAX_BOUNCE_SEEKS: u32 = 256;
+/// `Pull` reaches further than blasts do (soft-capped, m).
+const PULL_MAX_RADIUS: f32 = 10.0;
 /// Archetypes before the per-player ones (basic, chaos, turret).
 pub const FIRST_PLAYER_ARCH: u16 = 3;
 /// Archetype index of player `i`'s compiled bullets.
@@ -480,6 +487,8 @@ pub struct World {
     script_calls: Vec<crate::script::CallRecord>,
     script_batch: Vec<crate::script::CallRecord>,
     script_cmds: Vec<crate::script::Command>,
+    /// `BounceSeek` lookups done this tick (scratch, reset every tick).
+    bounce_seeks: u32,
     merge_hash: SpatialHash,
     /// L2 merge: 1 = merged away this pass (indexed like the pool, preallocated).
     merge_gone: Vec<u8>,
@@ -537,6 +546,7 @@ impl World {
             script_calls: Vec::with_capacity(crate::script::MAX_SCRIPT_CALLS),
             script_batch: Vec::with_capacity(crate::script::MAX_SCRIPT_CALLS),
             script_cmds: Vec::with_capacity(ss_mod_api::MAX_COMMANDS),
+            bounce_seeks: 0,
             merge_hash: SpatialHash::new(map.size, 0.5, cap),
             merge_gone: Vec::with_capacity(cap),
             stress: cfg.stress,
@@ -900,6 +910,7 @@ impl World {
                     continue;
                 }
                 self.grapple_pull(i);
+                self.chase(i, input.move_x);
                 let out = self.players[i].step(input, &self.map, &self.prop_rects, gravity);
                 let (pos, owner) = (self.players[i].pos, i as u8);
                 if let Some(speed) = out.landed
@@ -921,11 +932,17 @@ impl World {
                 }
                 if out.fire {
                     self.fire(i);
+                    if self.players[i].ammo == 0 && self.loadouts[i].mask & On::Empty.bit() != 0 {
+                        self.push_player_event(EventKind::Empty, i, 0.0);
+                    }
                 }
                 if out.ability {
                     self.use_ability(i, input);
                 }
                 self.statuses(i);
+                if fighting && self.players[i].alive {
+                    self.card_timers(i, input);
+                }
             }
             self.update_deployables();
             self.update_fields_and_fuses();
@@ -959,6 +976,7 @@ impl World {
                 map: &self.map,
                 targets: &self.targets,
                 owner_team: core::array::from_fn(|o| self.team_of(o as u8)),
+                owner_aim: core::array::from_fn(|o| self.players.get(o).map_or(Vec2::ZERO, |p| if p.alive { p.aim } else { Vec2::ZERO })),
                 friendly_fire: self.ruleset.friendly_fire_bullets,
                 fields: &self.fields,
                 props: &self.prop_rects,
@@ -1054,7 +1072,16 @@ impl World {
         }
         p.ghost_cooldown = 6.0;
         let pos = input.cursor(self.map.size);
-        self.add_field(Field { kind: FieldKind::SlowPlayers, owner: i as u8, pos, radius: 2.2, strength: 0.4, timer: 3.0, duration: 3.0 });
+        self.add_field(Field {
+            kind: FieldKind::SlowPlayers,
+            owner: i as u8,
+            pos,
+            radius: 2.2,
+            strength: 0.4,
+            timer: 3.0,
+            duration: 3.0,
+            follow: false,
+        });
         self.visuals.push(self.tick, VisualKind::Deploy, i as u8, pos, Vec2::Y, 2.2);
     }
 
@@ -1073,6 +1100,104 @@ impl World {
         if s2 > 30.0 * 30.0 {
             p.vel *= 30.0 / s2.sqrt();
         }
+    }
+
+    /// `ChaseSpeed` cards: running toward the nearest visible opponent is a short haste.
+    fn chase(&mut self, i: usize, move_x: i8) {
+        let chase = self.loadouts[i].chase;
+        if chase <= 0.0 || move_x == 0 {
+            return;
+        }
+        // Leave a haste from another card alone until it runs out.
+        let p = &self.players[i];
+        if p.haste_timer > DT * 1.5 {
+            return;
+        }
+        let mut best = (f32::INFINITY, 0.0);
+        for (j, q) in self.players.iter().enumerate() {
+            let d2 = q.pos.distance_squared(p.pos);
+            if q.alive && self.enemies(i, j) && d2 < best.0 && q.visible_at(d2) {
+                best = (d2, q.pos.x - p.pos.x);
+            }
+        }
+        if best.0.is_finite() && best.1 * move_x as f32 > 0.0 {
+            let p = &mut self.players[i];
+            p.haste = chase;
+            p.haste_timer = DT * 2.0;
+        }
+    }
+
+    /// Per-tick upkeep of card states: temporary HP, free blocks, pulses, standing still.
+    fn card_timers(&mut self, i: usize, input: PlayerInput) {
+        let mask = self.loadouts[i].mask;
+        let p = &mut self.players[i];
+        if p.temp_hp > 0.0 {
+            p.temp_hp_timer -= DT;
+            if p.temp_hp_timer <= 0.0 {
+                p.temp_hp = 0.0;
+                p.temp_hp_timer = 0.0;
+            }
+        }
+        if p.auto_block > 0.0 {
+            p.auto_block = (p.auto_block - DT).max(0.0);
+        }
+        let mut auto_guard = false;
+        if p.auto_block_delay > 0.0 {
+            p.auto_block_delay -= DT;
+            if p.auto_block_delay <= 0.0 {
+                p.auto_block_delay = 0.0;
+                p.auto_block = p.auto_block.max(p.auto_block_next);
+                p.auto_block_next = 0.0;
+                auto_guard = true;
+            }
+        }
+        let mut still = false;
+        if mask & On::Still.bit() != 0 {
+            let idle = input.move_x == 0 && p.grounded && p.vel.length_squared() < 0.25;
+            let was = p.still;
+            p.still = if idle { was + DT } else { 0.0 };
+            still = p.still >= crate::cards::STILL_SECS && p.still.floor() > was.floor();
+        }
+        if auto_guard {
+            self.auto_guard_event(i);
+        }
+        if still {
+            self.push_player_event(EventKind::Still, i, 0.0);
+        }
+        if mask & On::Pulse.bit() != 0 && self.round_ticks.is_multiple_of(PULSE_TICKS) {
+            let n = self.round_ticks / PULSE_TICKS;
+            let p = &self.players[i];
+            self.events.push(SimEvent {
+                kind: EventKind::Pulse,
+                depth: 0,
+                source: n,
+                target: u32::MAX,
+                pos: p.pos,
+                value: 0.0,
+                actor: i as u8,
+                arch: player_arch(i),
+                dir: p.aim,
+            });
+        }
+    }
+
+    /// A free block starts: `Guard` triggers fire like for a held one, one effect
+    /// generation deeper so they can't queue another free block.
+    fn auto_guard_event(&mut self, i: usize) {
+        let p = &self.players[i];
+        let (pos, dir) = (p.pos, p.aim);
+        self.visuals.push(self.tick, VisualKind::Block, i as u8, pos, dir, 10.0);
+        self.events.push(SimEvent {
+            kind: EventKind::Guard,
+            depth: 1,
+            source: i as u32,
+            target: u32::MAX,
+            pos,
+            value: 0.0,
+            actor: i as u8,
+            arch: player_arch(i),
+            dir,
+        });
     }
 
     fn statuses(&mut self, i: usize) {
@@ -1179,7 +1304,12 @@ impl World {
         let arch_i = gun.archetype;
         let base = p.aim;
         let origin = p.pos + base * 0.75;
-        let (charge_dmg, charge_size) = (p.charge_damage, p.charge_size);
+        let (mut charge_dmg, mut charge_size) = (p.charge_damage, p.charge_size);
+        let crit = self.loadouts[pi].crit;
+        if crit > 0.0 && self.rng.range(0.0, 1.0) < crit {
+            charge_dmg *= crate::cards::CRIT_MUL;
+            charge_size *= 1.3;
+        }
         let a = &self.archetypes[arch_i as usize];
         let (dmg, speed) = (a.damage * charge_dmg, a.speed);
         let n = gun.bullets_per_shot.max(1) as u32;
@@ -1283,6 +1413,7 @@ impl World {
                     strength: PULSE_STRENGTH,
                     timer: PULSE_TIME,
                     duration: PULSE_TIME,
+                    follow: false,
                 });
                 for j in 0..self.players.len() {
                     if !self.enemies(i, j) {
@@ -1331,6 +1462,7 @@ impl World {
                     strength: 0.0,
                     timer: NULLIFY_TIME,
                     duration: NULLIFY_TIME,
+                    follow: false,
                 });
                 self.visuals.push(tick, VisualKind::Pulse, owner, start, Vec2::ZERO, r);
             }
@@ -1378,6 +1510,16 @@ impl World {
     }
 
     fn add_field(&mut self, f: Field) {
+        // One following field per holder and kind: a new one refreshes it.
+        if f.follow
+            && let Some(o) = self.fields.iter_mut().find(|o| o.follow && o.owner == f.owner && o.kind == f.kind)
+        {
+            o.radius = o.radius.max(f.radius);
+            o.strength = o.strength.max(f.strength);
+            o.timer = o.timer.max(f.timer);
+            o.duration = o.duration.max(f.duration);
+            return;
+        }
         if self.fields.len() < MAX_FIELDS {
             self.fields.push(f);
         }
@@ -1471,6 +1613,12 @@ impl World {
         for f in &mut self.fields {
             f.timer -= DT;
         }
+        for f in self.fields.iter_mut().filter(|f| f.follow) {
+            match self.players.get(f.owner as usize) {
+                Some(p) if p.alive => f.pos = p.pos,
+                _ => f.timer = 0.0,
+            }
+        }
         self.fields.retain(|f| f.timer > 0.0);
         // Slow zones act on enemy players.
         let teams = self.owner_teams();
@@ -1483,6 +1631,32 @@ impl World {
                 if j as u8 != f.owner && p.team != team && p.alive && p.pos.distance_squared(f.pos) < f.radius * f.radius {
                     p.slow = p.slow.max(f.strength);
                     p.slow_timer = p.slow_timer.max(0.15);
+                }
+            }
+        }
+        // Harmful and healing zones.
+        for k in 0..self.fields.len() {
+            let f = self.fields[k];
+            if !matches!(f.kind, FieldKind::Harm | FieldKind::Mend) {
+                continue;
+            }
+            let team = teams[f.owner as usize];
+            for j in 0..self.players.len() {
+                let p = &mut self.players[j];
+                let reach = f.radius + p.hit_radius();
+                if !p.alive || p.pos.distance_squared(f.pos) >= reach * reach {
+                    continue;
+                }
+                let friendly = j as u8 == f.owner || p.team == team;
+                if f.kind == FieldKind::Mend && friendly {
+                    p.hp = (p.hp + f.strength * DT).min(p.max_hp.max(p.hp));
+                } else if f.kind == FieldKind::Harm && !friendly && p.intangible <= 0.0 {
+                    p.last_hit_by = f.owner;
+                    if self.tick.is_multiple_of(20) {
+                        let pos = p.pos;
+                        self.visuals.push(self.tick, VisualKind::Status, f.owner, pos, Vec2::Y, 1.0);
+                    }
+                    self.damage_player(j, f.strength * DT, f.owner, Vec2::ZERO, 0, Dmg::Hazard);
                 }
             }
         }
@@ -1548,7 +1722,7 @@ impl World {
         let blocked = match kind {
             Dmg::Area => p.aoe_immune > 0.0 || p.blocking(),
             Dmg::Direct => p.blocking(),
-            Dmg::Hazard => p.guarding,
+            Dmg::Hazard => p.guard_up(),
             Dmg::Bullet { .. } | Dmg::Unblockable => false,
         };
         if blocked {
@@ -1577,12 +1751,17 @@ impl World {
         let l = &self.loadouts[pi];
         // Skipped at 1.0 so damage outside Hot Potato is bit-identical to before modes.
         let taken = if mode_taken != 1.0 { l.damage_taken * mode_taken } else { l.damage_taken };
+        let taken = if l.healthy_armor > 0.0 && p.hp >= p.max_hp * 0.9 { taken * (1.0 - l.healthy_armor) } else { taken };
         let dmg = (dmg * taken).min(l.damage_cap * p.max_hp);
         p.vel += knock;
         if by != NO_PLAYER && by as usize != pi {
             p.last_hit_by = by;
         }
+        // Temporary HP soaks damage first.
+        let soaked = if invulnerable { 0.0 } else { dmg.min(p.temp_hp) };
+        p.temp_hp -= soaked;
         if !invulnerable {
+            let dmg = dmg - soaked;
             // Delayed Damage cards: part of the hit is queued and drained in `statuses`.
             if l.delayed > 0.0 && kind != Dmg::Hazard {
                 let later = dmg * l.delayed;
@@ -2009,6 +2188,7 @@ impl World {
         let tick = self.tick;
         let np = self.players.len();
         self.dead.clear();
+        self.bounce_seeks = 0;
         for fi in 0..self.flagged.len() {
             let iu = self.flagged[fi];
             let i = iu as usize;
@@ -2016,7 +2196,7 @@ impl World {
             let f = pool.flags[i];
             let m = pool.meta[i];
             let (owner, arch, depth) = (meta_owner(m), meta_arch(m), meta_depth(m));
-            let (pos, vel, mut dmg, r, id) = (pool.pos[i], pool.vel[i], pool.damage[i], pool.radius[i], pool.id[i]);
+            let (pos, mut vel, mut dmg, r, id) = (pool.pos[i], pool.vel[i], pool.damage[i], pool.radius[i], pool.id[i]);
             let mut dead = f & flag::DEAD != 0;
             if let Some(a) = self.archetypes.get(arch as usize)
                 && a.growth > 0.0
@@ -2024,6 +2204,9 @@ impl World {
                 dmg *= a.growth_factor(pool.life[i]);
             }
             if f & flag::BOUNCED != 0 {
+                if f & flag::DEAD == 0 {
+                    (vel, dmg) = self.bounce_cards(i, dmg);
+                }
                 self.stats.bounces += 1;
                 self.events.push(SimEvent {
                     kind: EventKind::Bounce,
@@ -2067,7 +2250,7 @@ impl World {
                     if self.players[ti].parrying() {
                         self.reflect(i, ti, owner);
                         reflected = true;
-                    } else if self.players[ti].guarding {
+                    } else if self.players[ti].guard_up() {
                         self.damage_player(ti, dmg, owner, knock, depth, Dmg::Direct);
                         dead = true; // a held block stops piercing bullets too
                     } else {
@@ -2104,6 +2287,49 @@ impl World {
                 self.dead.push(iu);
             }
         }
+    }
+
+    /// `BounceDamage` and `BounceSeek`: a bullet that just bounced hits harder and may turn
+    /// at the nearest opponent in sight. Returns its velocity and damage (`dmg` = damage of
+    /// this hit, growth included).
+    fn bounce_cards(&mut self, i: usize, dmg: f32) -> (Vec2, f32) {
+        let m = self.projectiles.meta[i];
+        let (owner, vel) = (meta_owner(m), self.projectiles.vel[i]);
+        let Some(a) = self.archetypes.get(meta_arch(m) as usize) else { return (vel, dmg) };
+        let (gain, seek, base) = (a.bounce_damage, a.bounce_seek, a.damage);
+        let mut out = (vel, dmg);
+        if gain > 0.0 {
+            let was = self.projectiles.damage[i];
+            // Charged and merged shots may start above the cap: they keep what they have.
+            let cap = (base * crate::cards::BOUNCE_DAMAGE_MAX * self.projectiles.merged[i] as f32).max(was);
+            let now = (was * (1.0 + gain)).min(cap);
+            self.projectiles.damage[i] = now;
+            out.1 = dmg * (now / was.max(1e-6));
+        }
+        if seek && self.bounce_seeks < MAX_BOUNCE_SEEKS {
+            self.bounce_seeks += 1;
+            let pos = self.projectiles.pos[i];
+            let team = self.team_of(owner);
+            let mut best = (BOUNCE_SEEK_RANGE * BOUNCE_SEEK_RANGE, Vec2::ZERO);
+            for q in &self.players {
+                let d2 = q.pos.distance_squared(pos);
+                let foe = q.index != owner && q.team != team && q.alive && q.intangible <= 0.0;
+                if foe && d2 < best.0 && q.visible_at(d2) && self.clear_line(pos, q.pos) {
+                    best = (d2, q.pos - pos);
+                }
+            }
+            if best.1 != Vec2::ZERO {
+                out.0 = dmath::normalize_or(best.1, vel) * vel.length();
+                self.projectiles.vel[i] = out.0;
+            }
+        }
+        out
+    }
+
+    /// No wall between `a` and `b` (sampled finer than the thinnest wall).
+    fn clear_line(&self, a: Vec2, b: Vec2) -> bool {
+        let n = ((b - a).length() / 0.2).ceil().max(1.0) as u32;
+        (1..n).all(|k| !self.map.aabb_hits(a.lerp(b, k as f32 / n as f32), Vec2::splat(0.02)))
     }
 
     /// Parry: send projectile `i` back at its shooter, owned by the parrier.
@@ -2365,7 +2591,7 @@ impl World {
             return;
         }
         let kind_bit = e.bit();
-        let n = self.loadouts[a].triggers.iter().filter(|(on, _)| on.bit() == kind_bit).count() as u32;
+        let n = self.loadouts[a].triggers.iter().filter(|b| b.reacts(kind_bit, e.source)).count() as u32;
         if n > *budget {
             if self.deferred.len() < self.deferred.capacity() {
                 self.deferred.push(e);
@@ -2377,10 +2603,10 @@ impl World {
         }
         *budget -= n;
         for t in 0..self.loadouts[a].triggers.len() {
-            let (on, act) = self.loadouts[a].triggers[t];
-            if on.bit() == kind_bit {
+            let b = self.loadouts[a].triggers[t];
+            if b.reacts(kind_bit, e.source) {
                 self.stats.triggers += 1;
-                self.execute(a, act, &e);
+                self.execute(a, b.act, &e);
             }
         }
     }
@@ -2478,8 +2704,17 @@ impl World {
                     self.fuses.push(Fuse { pos: e.pos, owner, timer: delay, radius, damage, depth: d });
                 }
             }
-            Action::Field { field, radius, seconds, strength } => {
-                self.add_field(Field { kind: field.kind(), owner, pos: e.pos, radius, strength, timer: seconds, duration: seconds });
+            Action::Field { field, radius, seconds, strength, follow } => {
+                self.add_field(Field {
+                    kind: field.kind(),
+                    owner,
+                    pos: e.pos,
+                    radius,
+                    strength,
+                    timer: seconds,
+                    duration: seconds,
+                    follow,
+                });
                 self.visuals.push(tick, VisualKind::Deploy, owner, e.pos, Vec2::ZERO, radius);
             }
             Action::Freeze { seconds } => {
@@ -2506,6 +2741,97 @@ impl World {
                 self.visuals.push(tick, VisualKind::Pulse, owner, e.pos, Vec2::X, r);
             }
             Action::Blink { distance } => self.blink(a, distance),
+            Action::Pull { radius, speed } => {
+                let r = soft_cap(radius, AOE_KNEE, PULL_MAX_RADIUS);
+                for j in 0..self.players.len() {
+                    if self.in_reach(a, j, e.pos, r) {
+                        let q = &mut self.players[j];
+                        q.vel += dmath::normalize_or(e.pos - q.pos, Vec2::Y) * speed.min(crate::cards::MAX_PULL);
+                        q.last_hit_by = owner;
+                    }
+                }
+                self.visuals.push(tick, VisualKind::Pulse, owner, e.pos, Vec2::X, r);
+            }
+            Action::Silence { radius, seconds } => {
+                let secs = seconds.min(crate::cards::MAX_SILENCE);
+                let r = soft_cap(radius, AOE_KNEE, AOE_MAX);
+                for j in 0..self.players.len() {
+                    let hit = if radius > 0.0 {
+                        self.in_reach(a, j, e.pos, r)
+                    } else {
+                        e.target as usize == j && self.can_affect(a, j) && self.players[j].alive
+                    };
+                    if hit {
+                        let q = &mut self.players[j];
+                        q.silence = q.silence.max(secs);
+                        let pos = q.pos;
+                        self.visuals.push(tick, VisualKind::Status, owner, pos, Vec2::Y, 0.0);
+                    }
+                }
+                if radius > 0.0 {
+                    self.visuals.push(tick, VisualKind::Pulse, owner, e.pos, Vec2::X, r);
+                }
+            }
+            Action::SlowArea { radius, amount, seconds } => {
+                let r = soft_cap(radius, AOE_KNEE, AOE_MAX);
+                for j in 0..self.players.len() {
+                    if self.in_reach(a, j, e.pos, r) {
+                        let q = &mut self.players[j];
+                        q.slow = q.slow.max(amount.min(0.9));
+                        q.slow_timer = q.slow_timer.max(seconds);
+                        let pos = q.pos;
+                        self.visuals.push(tick, VisualKind::Status, owner, pos, Vec2::Y, 0.0);
+                    }
+                }
+            }
+            Action::Drain { radius, damage, max_hp_frac, heal } => {
+                let r = soft_cap(radius, AOE_KNEE, AOE_MAX);
+                let dmg = damage + max_hp_frac * self.players[a].max_hp;
+                let mut dealt = 0.0;
+                for j in 0..self.players.len() {
+                    if self.in_reach(a, j, e.pos, r) {
+                        let to = self.players[j].pos - e.pos;
+                        let before = self.players[j].hp;
+                        self.visuals.push(tick, VisualKind::Zap, owner, e.pos, to, dmg);
+                        self.damage_player(j, dmg, owner, Vec2::ZERO, d, Dmg::Area);
+                        dealt += (before - self.players[j].hp).max(0.0);
+                    }
+                }
+                let p = &mut self.players[a];
+                if heal > 0.0 && dealt > 0.0 && p.alive {
+                    p.hp = (p.hp + dealt * heal).min(p.max_hp.max(p.hp));
+                    let pos = p.pos;
+                    self.visuals.push(tick, VisualKind::Heal, owner, pos, Vec2::Y, 1.0);
+                }
+            }
+            Action::Shield { amount, seconds } => {
+                // The strongest grant applies; refreshing extends it (no endless stacking).
+                let p = &mut self.players[a];
+                if p.alive {
+                    p.temp_hp = p.temp_hp.max(amount.min(crate::cards::MAX_TEMP_HP));
+                    p.temp_hp_timer = p.temp_hp_timer.max(seconds.min(crate::cards::MAX_TEMP_HP_SECS));
+                }
+            }
+            Action::AutoBlock { delay, seconds } => {
+                // Effects can't queue blocks (depth > 0), or an echo would echo forever.
+                let p = &mut self.players[a];
+                if e.depth == 0 && p.alive {
+                    let secs = seconds.min(crate::cards::MAX_AUTO_BLOCK);
+                    if delay > 0.0 {
+                        p.auto_block_delay = delay.min(crate::cards::MAX_AUTO_BLOCK_DELAY);
+                        p.auto_block_next = p.auto_block_next.max(secs);
+                    } else {
+                        p.auto_block = p.auto_block.max(secs);
+                        self.auto_guard_event(a);
+                    }
+                }
+            }
+            Action::HurtSelf { hp } => {
+                let p = &mut self.players[a];
+                if p.alive && p.hp > 1.0 {
+                    p.hp = (p.hp - hp).max(1.0);
+                }
+            }
             Action::Cloak { seconds } => {
                 let p = &mut self.players[a];
                 if p.alive {
@@ -2595,6 +2921,13 @@ impl World {
                 self.visuals.push_custom(tick, name, owner, e.pos, e.dir, magnitude);
             }
         }
+    }
+
+    /// Is player `j` an opponent of `a` within `r` metres of `at` (body included)?
+    fn in_reach(&self, a: usize, j: usize, at: Vec2, r: f32) -> bool {
+        let q = &self.players[j];
+        let reach = r + q.hit_radius();
+        q.alive && q.intangible <= 0.0 && self.enemies(a, j) && q.pos.distance_squared(at) < reach * reach
     }
 
     /// Teleport player `i` up to `distance` m along their aim. Walks the line in
@@ -2820,6 +3153,27 @@ impl World {
     pub fn give_card(&mut self, i: usize, card: u16) {
         self.players[i].cards.push(card);
         self.recompile(i);
+    }
+
+    /// A drafted card with [`crate::cards::Card::grants`] hands out random cards: any
+    /// generic card the player is eligible for, except other granting cards.
+    fn grant_cards(&mut self, i: usize, card: u16) {
+        let n = self.cards.get(card).map_or(0, |c| c.grants);
+        for _ in 0..n {
+            let l = &self.loadouts[i];
+            let held = &self.players[i].cards;
+            let ok = |k: u16| {
+                let c = &self.cards.cards[k as usize];
+                c.grants == 0 && c.kind == crate::cards::CardKind::Generic && self.cards.eligible(k, l.ability, held)
+            };
+            let total = (0..self.cards.len() as u16).filter(|&k| ok(k)).count();
+            if total == 0 {
+                return;
+            }
+            let pick = self.rng.next_u32() as usize % total;
+            let Some(k) = (0..self.cards.len() as u16).filter(|&k| ok(k)).nth(pick) else { return };
+            self.give_card(i, k);
+        }
     }
 
     /// Remove the most recently added copy of `card` from player `i` (offline card
@@ -3215,6 +3569,7 @@ impl World {
             if ps.chosen_ticks >= PICK_REVEAL {
                 let picker = ps.picker as usize;
                 self.give_card(picker, ps.offers[c as usize]);
+                self.grant_cards(picker, ps.offers[c as usize]);
                 let held = self.players[picker].cards.len() as u32;
                 let cr = &mut self.career[picker];
                 cr.cards_picked += 1;
@@ -3525,6 +3880,10 @@ impl World {
                 h.f32s(&[p.size, p.cloak, p.pending_dmg]);
                 h.u32(p.revives as u32 | (p.revives_left as u32) << 8 | (p.pending_by as u32) << 16);
             }
+            // SIM_VERSION 13 card states, likewise only when in use.
+            if p.has_card_state() {
+                h.f32s(&[p.temp_hp, p.temp_hp_timer, p.auto_block_delay, p.auto_block_next, p.auto_block, p.silence, p.still]);
+            }
             for &c in &p.cards {
                 h.u32(c as u32);
             }
@@ -3823,6 +4182,12 @@ impl World {
             if l.arch.pierce != 0 || l.arch.growth != 0.0 || l.size != 1.0 || l.regen != 0.0 || l.delayed != 0.0 || l.revives != 0 {
                 h.f32s(&[l.arch.growth, l.size, l.regen, l.delayed]);
                 h.u32(l.arch.pierce as u32 | (l.revives as u32) << 8);
+            }
+            let a = &l.arch;
+            let new = [a.bounce_damage, a.drill, a.steer, l.crit, l.healthy_armor, l.chase];
+            if a.bounce_seek || a.skim || new.iter().any(|v| *v != 0.0) {
+                h.f32s(&new);
+                h.u32(a.bounce_seek as u32 | (a.skim as u32) << 1);
             }
         }
         h.finish()

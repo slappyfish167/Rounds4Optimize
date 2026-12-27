@@ -24,6 +24,10 @@ pub enum EventKind {
     Hurt,
     Reload,
     Jump,
+    /// Once a second per living player with a pulse card (`source` = pulse number this round).
+    Pulse,
+    Still,
+    Empty,
 }
 
 #[derive(Clone, Copy, Debug)]
