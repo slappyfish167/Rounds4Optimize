@@ -707,7 +707,7 @@
       triggers: [
         (on: Guard, actions: [Fuse(delay: 0.5, radius: 1.8, damage: 14.0), Fuse(delay: 0.9, radius: 2.2, damage: 14.0), Fuse(delay: 1.3, radius: 2.6, damage: 14.0)]),
       ],
-      visuals: (color: "#FF8A3D", icon: Burst),
+      visuals: (color: "#FF8A3D", icon: Burst, summary: "On guard: drop 3 bombs"),
     ),
     (
       id: "classic_arsenal:say_it_again",
@@ -755,7 +755,7 @@
       triggers: [
         (on: Guard, actions: [Blink(distance: 4.5), Explode(radius: 2.2, damage: 12.0, knockback: 14.0), AutoBlock(delay: 0.4, seconds: 0.4)]),
       ],
-      visuals: (color: "#FFC46B", icon: Dash),
+      visuals: (color: "#FFC46B", icon: Dash, summary: "On guard: charge, then block again"),
     ),
     (
       id: "classic_arsenal:shush",
@@ -779,7 +779,7 @@
       triggers: [
         (on: Guard, actions: [Field(field: Harm, radius: 2.6, seconds: 3.0, strength: 14.0), Field(field: SlowPlayers, radius: 2.6, seconds: 3.0, strength: 0.35)]),
       ],
-      visuals: (color: "#6FD3FF", icon: Bolt),
+      visuals: (color: "#6FD3FF", icon: Bolt, summary: "On guard: harmful, slowing zone"),
     ),
     (
       id: "classic_arsenal:ripsaw_waltz",
@@ -791,7 +791,7 @@
       triggers: [
         (on: Guard, actions: [Field(field: Harm, radius: 2.0, seconds: 3.5, strength: 26.0, follow: true)]),
       ],
-      visuals: (color: "#D8DDE6", icon: Ring),
+      visuals: (color: "#D8DDE6", icon: Ring, summary: "On guard: circling blades"),
     ),
     (
       id: "classic_arsenal:dying_star",
@@ -803,7 +803,7 @@
       triggers: [
         (on: Guard, actions: [Pull(radius: 9.0, speed: 18.0), Fuse(delay: 0.7, radius: 3.2, damage: 18.0), Field(field: SlowPlayers, radius: 3.4, seconds: 1.6, strength: 0.7), FreezeArea(radius: 2.4, seconds: 0.5)]),
       ],
-      visuals: (color: "#FFB0F0", icon: Burst),
+      visuals: (color: "#FFB0F0", icon: Burst, summary: "On guard: pull, slow, blast"),
     ),
     (
       id: "classic_arsenal:second_dinner",
@@ -847,7 +847,7 @@
         (on: Guard, actions: [ChargeShot(damage_mul: 1.8, size_mul: 1.5)]),
         (on: Hit, actions: [Explode(radius: 1.8, damage: 8.0, knockback: 6.0)]),
       ],
-      visuals: (color: "#FF5C8A", icon: Target),
+      visuals: (color: "#FF5C8A", icon: Target, summary: "On guard: charge shot. Hits explode"),
     ),
     (
       id: "classic_arsenal:deep_breath",
@@ -859,7 +859,7 @@
       triggers: [
         (on: Still, actions: [Shield(amount: 40.0, seconds: 1.5), Pull(radius: 9.0, speed: 9.0), Drain(radius: 5.5, damage: 14.0)]),
       ],
-      visuals: (color: "#3D2B7A", icon: Dome),
+      visuals: (color: "#3D2B7A", icon: Dome, summary: "Stand still: bonus HP, pull, drain"),
     ),
     (
       id: "classic_arsenal:cold_company",
@@ -896,7 +896,7 @@
         (on: Empty, actions: [Drain(radius: 4.0, damage: 8.0)]),
         (on: Reload, actions: [Drain(radius: 6.0, damage: 12.0)]),
       ],
-      visuals: (color: "#FFE27A", icon: Ring),
+      visuals: (color: "#FFE27A", icon: Ring, summary: "On empty and reload: hurt nearby"),
     ),
     (
       id: "classic_arsenal:last_word",

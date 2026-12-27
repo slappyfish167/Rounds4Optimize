@@ -151,7 +151,7 @@ impl Stat {
             Stat::BulletGrowth => "Bullet growth/s",
             Stat::PlayerSize => "Body size",
             Stat::Regen => "HP/s regen",
-            Stat::DelayedDamage => "of damage taken slowly",
+            Stat::DelayedDamage => "damage delayed",
             Stat::Revives => "Revive",
             Stat::FullAuto => "Full auto",
             Stat::BounceDamage => "Damage per bounce",
@@ -1134,6 +1134,9 @@ impl Card {
                 AbilityKind::PhaseAnchor => "Rewind a lethal hit",
             };
             return (what.to_string(), down);
+        }
+        if self.grants > 0 {
+            return (format!("+{} random card{}", self.grants, if self.grants == 1 { "" } else { "s" }), down);
         }
         let trig = self.triggers.iter().find_map(|t| {
             let a = t.actions.iter().find_map(|a| a.short())?;

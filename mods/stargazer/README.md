@@ -80,8 +80,8 @@ cargo run --release -- --cards0 stargazer:pocket_sun,stargazer:event_barrier
 | Grand Conjunction | Utility | Rare | Mul(Damage, 1.1), Mul(MaxHp, 1.1), Mul(FireRate, 1.1), Mul(BulletSpeed, 1.1), Mul(RunSpeed, 1.1), Mul(ReloadTime, 0.9), Mul(BlockCooldown, 0.9), Add(Regen, 1.0) |
 | Aurora | Chaos | Rare | Mul(MaxHp, 1.1); On Pulse (every 8 s): ChargeShot(damage_mul: 2.0, size_mul: 1.3); On Pulse (every 8 s): Reload(bullets: 0); On Pulse (every 8 s): Haste(amount: 0.8, seconds: 2.0); On Pulse (every 8 s): Shield(amount: 40.0, seconds: 2.0), Heal(flat: 10.0) |
 | Ignition Sequence | Offense | Rare | Mul(BlockCooldown, 1.15); On Hit: Burn(dps: 9.0, seconds: 3.0); On Guard: Field(field: Harm, radius: 3.0, seconds: 1.5, strength: 20.0) |
-| Pulsar | Offense | Rare | Mul(Damage, 0.9); On Hit: Explode(radius: 2.0, damage: 10.0, knockback: 2.0), Slow(amount: 0.3, seconds: 1.0); On Expire: Explode(radius: 2.0, damage: 10.0, knockback: 2.0) |
-| Quasar | Defense | Rare | On Hit: Field(field: Harm, radius: 2.2, seconds: 1.5, strength: 10.0); On Guard: Drain(radius: 4.0, damage: 10.0, heal: 1.5) |
+| Lighthouse Star | Offense | Rare | Mul(Damage, 0.9); On Hit: Explode(radius: 2.0, damage: 10.0, knockback: 2.0), Slow(amount: 0.3, seconds: 1.0); On Expire: Explode(radius: 2.0, damage: 10.0, knockback: 2.0) |
+| Bright Core | Defense | Rare | On Hit: Field(field: Harm, radius: 2.2, seconds: 1.5, strength: 10.0); On Guard: Drain(radius: 4.0, damage: 10.0, heal: 1.5) |
 | Photosynthesis | Defense | Rare | Mul(RunSpeed, 1.15); On Still: Heal(max_hp_frac: 0.08); On Pulse (every 3 s): Heal(flat: 4.0) |
 | Hornet's Nest | Chaos | Rare | Add(Homing, 1.5), Mul(BlockCooldown, 1.25); On Guard: Ring(count: 6, damage_mul: 0.35, speed_mul: 0.6) |
 | Heart Shield | Defense | Rare | Mul(BlockCooldown, 1.2); On Guard: Heal(max_hp_frac: 0.12), Field(field: Erase, radius: 1.7, seconds: 0.9, strength: 0.0, follow: true) |
@@ -90,7 +90,7 @@ cargo run --release -- --cards0 stargazer:pocket_sun,stargazer:event_barrier
 | Bass Drop | Defense | Rare | Mul(MaxHp, 1.1); On Hit: Heal(fraction: 0.15), Explode(radius: 1.8, damage: 5.0, knockback: 10.0) |
 | Resonant Heart | Utility | Rare | On Pulse (every 3 s): FreezeArea(radius: 3.0, seconds: 0.25), Silence(radius: 3.0, seconds: 0.6) |
 | Honey Trap | Defense | Rare | Mul(MaxHp, 1.1); On Hit: Heal(fraction: 0.5), Pull(radius: 2.5, speed: 7.0) |
-| Dark Matter | Offense | Rare | Mul(BulletSpeed, 0.45), Mul(Lifetime, 2.0), Mul(BulletSize, 1.8), Mul(BulletGravity, 0.1); On Hit: Field(field: Harm, radius: 2.0, seconds: 2.5, strength: 16.0) |
+| Missing Mass | Offense | Rare | Mul(BulletSpeed, 0.45), Mul(Lifetime, 2.0), Mul(BulletSize, 1.8), Mul(BulletGravity, 0.1); On Hit: Field(field: Harm, radius: 2.0, seconds: 2.5, strength: 16.0) |
 | Carrion Call | Defense | Rare | Mul(Damage, 0.85); On Pulse (every 2 s): Drain(radius: 4.0, damage: 8.0, heal: 1.0); On Kill: Heal(max_hp_frac: 0.5) |
 | Frozen Comet | Utility | Rare | Mul(Damage, 0.8); On Hit: Slow(amount: 0.4, seconds: 1.2); On Bounce: Split(count: 3, spread_deg: 40.0, damage_mul: 0.3, speed_mul: 0.9) |
 | Pumpkin Patch | Chaos | Rare | Add(Bounces, 4.0), Mul(BulletSize, 1.4), Mul(Damage, 0.8), Mul(BulletSpeed, 0.85); On Expire: Explode(radius: 2.2, damage: 14.0, knockback: 7.0) |

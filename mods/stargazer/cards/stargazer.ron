@@ -347,7 +347,7 @@
       triggers: [
         (on: Hit, actions: [Heal(fraction: 0.25), Silence(seconds: 0.8)]),
       ],
-      visuals: (color: "#4361EE", icon: Hook),
+      visuals: (color: "#4361EE", icon: Hook, summary: "On hit: heal and silence"),
     ),
     (
       id: "stargazer:show_of_force",
@@ -480,7 +480,7 @@
       triggers: [
         (on: Reload, actions: [Field(field: Harm, radius: 2.2, seconds: 2.5, strength: 16.0, follow: true)]),
       ],
-      visuals: (color: "#8D99AE", icon: Ring),
+      visuals: (color: "#8D99AE", icon: Ring, summary: "On reload: circling blades"),
     ),
     (
       id: "stargazer:space_glue",
@@ -505,7 +505,7 @@
       triggers: [
         (on: Guard, actions: [Field(field: Mend, radius: 1.6, seconds: 4.0, strength: 7.0, follow: true)]),
       ],
-      visuals: (color: "#00B4D8", icon: Ring),
+      visuals: (color: "#00B4D8", icon: Ring, summary: "On guard: healing aura"),
     ),
     (
       id: "stargazer:event_barrier",
@@ -517,7 +517,7 @@
       triggers: [
         (on: Guard, actions: [Field(field: Erase, radius: 1.9, seconds: 1.2, strength: 0.0, follow: true)]),
       ],
-      visuals: (color: "#90E0EF", icon: Dome),
+      visuals: (color: "#90E0EF", icon: Dome, summary: "On guard: erase shots near you"),
     ),
     (
       id: "stargazer:ring_around",
@@ -575,7 +575,7 @@
         (on: Empty, actions: [Zap(range: 7.0, damage: 9.0)]),
         (on: Reload, actions: [Zap(range: 7.0, damage: 9.0)]),
       ],
-      visuals: (color: "#FFDD00", icon: Clock),
+      visuals: (color: "#FFDD00", icon: Clock, summary: "On empty and reload: zap"),
     ),
     (
       id: "stargazer:solar_flare",
@@ -600,7 +600,7 @@
         (on: Hurt, actions: [Blink(distance: 3.5)]),
         (on: Guard, actions: [Blink(distance: 5.5)]),
       ],
-      visuals: (color: "#7B2CBF", icon: Ghost),
+      visuals: (color: "#7B2CBF", icon: Ghost, summary: "On guard or when hit: teleport"),
     ),
     (
       id: "stargazer:photocopy",
@@ -642,7 +642,7 @@
       triggers: [
         (on: Guard, actions: [Zap(range: 6.0, damage: 8.0), FreezeArea(radius: 3.0, seconds: 0.5)]),
       ],
-      visuals: (color: "#F5EE9E", icon: Bolt),
+      visuals: (color: "#F5EE9E", icon: Bolt, summary: "On guard: zap and freeze"),
     ),
     (
       id: "stargazer:quick_holster",
@@ -654,7 +654,7 @@
       triggers: [
         (on: Guard, actions: [Bolt(damage_frac: 0.7, speed: 34.0), Reload(bullets: 1)]),
       ],
-      visuals: (color: "#9C6644", icon: Bullets),
+      visuals: (color: "#9C6644", icon: Bullets, summary: "On guard: free bolt, +1 ammo"),
     ),
     (
       id: "stargazer:sparkler",
@@ -691,7 +691,7 @@
         (on: Pulse, every: 8, phase: 4, actions: [Haste(amount: 0.8, seconds: 2.0)]),
         (on: Pulse, every: 8, phase: 6, actions: [Shield(amount: 40.0, seconds: 2.0), Heal(flat: 10.0)]),
       ],
-      visuals: (color: "#FF70A6", icon: Ring),
+      visuals: (color: "#FF70A6", icon: Ring, summary: "Every 2s: a new power-up"),
     ),
     (
       id: "stargazer:ignition_sequence",
@@ -707,8 +707,8 @@
       visuals: (color: "#FF4800", icon: Flame),
     ),
     (
-      id: "stargazer:pulsar",
-      name: "Pulsar",
+      id: "stargazer:lighthouse_star",
+      name: "Lighthouse Star",
       category: Offense,
       rarity: Rare,
       text: "Every shot ends in a beat.",
@@ -717,11 +717,11 @@
         (on: Hit, actions: [Explode(radius: 2.0, damage: 10.0, knockback: 2.0), Slow(amount: 0.3, seconds: 1.0)]),
         (on: Expire, actions: [Explode(radius: 2.0, damage: 10.0, knockback: 2.0)]),
       ],
-      visuals: (color: "#8338EC", icon: Ring),
+      visuals: (color: "#8338EC", icon: Ring, summary: "On hit or fizzle: slowing blast"),
     ),
     (
-      id: "stargazer:quasar",
-      name: "Quasar",
+      id: "stargazer:bright_core",
+      name: "Bright Core",
       category: Defense,
       rarity: Rare,
       unique: true,
@@ -730,7 +730,7 @@
         (on: Hit, actions: [Field(field: Harm, radius: 2.2, seconds: 1.5, strength: 10.0)]),
         (on: Guard, actions: [Drain(radius: 4.0, damage: 10.0, heal: 1.5)]),
       ],
-      visuals: (color: "#3A86FF", icon: Dome),
+      visuals: (color: "#3A86FF", icon: Dome, summary: "On hit: burning zone. Guard: drain"),
     ),
     (
       id: "stargazer:photosynthesis",
@@ -768,7 +768,7 @@
       triggers: [
         (on: Guard, actions: [Heal(max_hp_frac: 0.12), Field(field: Erase, radius: 1.7, seconds: 0.9, strength: 0.0, follow: true)]),
       ],
-      visuals: (color: "#FF758F", icon: Heart),
+      visuals: (color: "#FF758F", icon: Heart, summary: "On guard: heal, erase shots"),
     ),
     (
       id: "stargazer:steady_pulse",
@@ -780,7 +780,7 @@
       triggers: [
         (on: Pulse, every: 6, actions: [Heal(flat: 20.0), ReduceCooldown(block_frac: 1.0)]),
       ],
-      visuals: (color: "#FF4D6D", icon: Heart),
+      visuals: (color: "#FF4D6D", icon: Heart, summary: "Every 6s: heal, reset block"),
     ),
     (
       id: "stargazer:second_helping",
@@ -804,7 +804,7 @@
       triggers: [
         (on: Hit, actions: [Heal(fraction: 0.15), Explode(radius: 1.8, damage: 5.0, knockback: 10.0)]),
       ],
-      visuals: (color: "#A4133C", icon: Weight),
+      visuals: (color: "#A4133C", icon: Weight, summary: "On hit: heal and knock away"),
     ),
     (
       id: "stargazer:resonant_heart",
@@ -816,7 +816,7 @@
       triggers: [
         (on: Pulse, every: 3, actions: [FreezeArea(radius: 3.0, seconds: 0.25), Silence(radius: 3.0, seconds: 0.6)]),
       ],
-      visuals: (color: "#FFB3C1", icon: Ring),
+      visuals: (color: "#FFB3C1", icon: Ring, summary: "Every 3s: freeze and silence"),
     ),
     (
       id: "stargazer:honey_trap",
@@ -828,11 +828,11 @@
       triggers: [
         (on: Hit, actions: [Heal(fraction: 0.5), Pull(radius: 2.5, speed: 7.0)]),
       ],
-      visuals: (color: "#FF8FA3", icon: Heart),
+      visuals: (color: "#FF8FA3", icon: Heart, summary: "On hit: heal and pull in"),
     ),
     (
-      id: "stargazer:dark_matter",
-      name: "Dark Matter",
+      id: "stargazer:missing_mass",
+      name: "Missing Mass",
       category: Offense,
       rarity: Rare,
       text: "You can't see what's hurting you.",
@@ -853,7 +853,7 @@
         (on: Pulse, every: 2, actions: [Drain(radius: 4.0, damage: 8.0, heal: 1.0)]),
         (on: Kill, actions: [Heal(max_hp_frac: 0.5)]),
       ],
-      visuals: (color: "#582F0E", icon: Ghost),
+      visuals: (color: "#582F0E", icon: Ghost, summary: "Every 2s: drain. On kill: feast"),
     ),
     (
       id: "stargazer:frozen_comet",
@@ -889,7 +889,7 @@
       triggers: [
         (on: Hit, actions: [Heal(fraction: 0.25), Field(field: SlowPlayers, radius: 2.4, seconds: 2.0, strength: 0.5), Field(field: Mend, radius: 2.4, seconds: 2.0, strength: 5.0)]),
       ],
-      visuals: (color: "#2A9D8F", icon: Snow),
+      visuals: (color: "#2A9D8F", icon: Snow, summary: "On hit: heal, cold healing patch"),
     ),
     (
       id: "stargazer:cupids_aim",
@@ -915,7 +915,7 @@
         (on: Guard, actions: [ClearEnemyProjectiles]),
         (on: RoundStart, actions: [Shield(amount: 50.0, seconds: 8.0)]),
       ],
-      visuals: (color: "#EDF2F4", icon: Mirror),
+      visuals: (color: "#EDF2F4", icon: Mirror, summary: "On guard: wipe shots. Start: bonus HP"),
     ),
     (
       id: "stargazer:solar_battery",
@@ -928,7 +928,7 @@
         (on: Empty, actions: [FreezeArea(radius: 2.8, seconds: 0.4)]),
         (on: Reload, actions: [FreezeArea(radius: 2.8, seconds: 0.4), Zap(range: 5.0, damage: 8.0)]),
       ],
-      visuals: (color: "#D9ED92", icon: Bolt),
+      visuals: (color: "#D9ED92", icon: Bolt, summary: "On empty and reload: freeze nearby"),
     ),
     (
       id: "stargazer:boarding_party",
@@ -941,7 +941,7 @@
         (on: Empty, actions: [Shield(amount: 20.0, seconds: 2.0)]),
         (on: Reload, actions: [Ring(count: 5, damage_mul: 0.25, speed_mul: 0.9)]),
       ],
-      visuals: (color: "#6C757D", icon: Shield),
+      visuals: (color: "#6C757D", icon: Shield, summary: "Empty: bonus HP, reload: nova"),
     ),
     (
       id: "stargazer:enchanted_rounds",
@@ -963,7 +963,7 @@
         (on: Hit, actions: [Silence(seconds: 0.8), Slow(amount: 0.3, seconds: 1.5)]),
         (on: Hurt, actions: [Cloak(seconds: 1.0), Haste(amount: 0.4, seconds: 1.0)]),
       ],
-      visuals: (color: "#22223B", icon: Ghost),
+      visuals: (color: "#22223B", icon: Ghost, summary: "On hit: silence. When hit: vanish"),
     ),
     (
       id: "stargazer:sympathetic_hum",
@@ -1081,7 +1081,7 @@
       triggers: [
         (on: Hurt, actions: [Field(field: Harm, radius: 1.8, seconds: 1.5, strength: 14.0, follow: true)]),
       ],
-      visuals: (color: "#E9C46A", icon: Shield),
+      visuals: (color: "#E9C46A", icon: Shield, summary: "When hit: circling blades"),
     ),
     (
       id: "stargazer:full_moon",
@@ -1095,7 +1095,7 @@
         (on: Pulse, every: 4, actions: [Pull(radius: 8.0, speed: 10.0)]),
         (on: Pulse, every: 4, phase: 1, actions: [Drain(radius: 4.0, damage: 14.0)]),
       ],
-      visuals: (color: "#DEE2FF", icon: Dome),
+      visuals: (color: "#DEE2FF", icon: Dome, summary: "Every 4s: pull in, then hurt"),
     ),
   ],
 )

@@ -1556,7 +1556,11 @@ mod tests {
     /// line has to be squeezed much to fit the width.
     #[test]
     fn card_faces_hold_their_text() {
-        let pool = ss_sim::cards::CardPool::builtin();
+        let mut pool = ss_sim::cards::CardPool::builtin();
+        for src in [include_str!("../../mods/classic_arsenal/cards/arsenal.ron"), include_str!("../../mods/stargazer/cards/stargazer.ron")]
+        {
+            pool.extend(ss_sim::cards::parse_cards(src).unwrap()).unwrap();
+        }
         let inner = CARD_HALF.x * 2.0 - 14.0;
         let check = |f: Face| {
             let desc = wrap_px(&f.headline, CARD_TEXT, inner);
